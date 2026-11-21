@@ -1522,3 +1522,15 @@ class StockMarketAdapter(MarketAdapter):
    - P2 单因子实验室探针 (`POST /api/{market}/probe`) 新增尾部窗口快速求值，输出求值耗时 (`elapsed_ms`)、有效覆盖率 (`coverage`)、`NaN` 率及 20 分箱截面分位数分布直方图 SVG；
    - A 股工作台仅预置 **`Volume_Price_2_H5_2`** (`bt_bb3a04da6b20456ab444dcb7e5450949`) 作为跨数据源与 MCP 算子/数据对齐的**唯一黄金基准因子模板**（Phase 3 P0 已清理其余 4 个云端草稿因子），默认启用 10 分组 (`G1..G10`) 评价，并在 P3 回测结果页展示「本地 `open_adj` 无前视主口径 vs 本地 `vwap_adj` 对照口径 vs FactorLab MCP 线上 `vwap30` 基准」同屏对账表与多空/多头组合汇总表；
    - 清理过渡期空壳 `markets/stocks/adapter.py` 与 `workbench.py` 中已废弃同步入口 `run_e2e_pipeline`，统一收敛至 `StocksProfile` 与异步子进程派发架构。
+
+---
+
+## 25. A 股六阶闭环极简零预设工作台重构
+
+面向 A 股双数据源（`rq` + `barra`）全流程研发，平台将前端工作台重构为严格遵循「**投资研究（1. Data → 2. Factors → 3. Predictions → 4. Positions）→ 交易执行（5. Orders）→ 绩效监控与反馈调优（6. Returns & Adjustment）**」的零外部依赖、零强制预设单页工作台（`factor_lab_a.html` 与 `python/factorlib/frontend/index.html`），并由 `markets/stocks/closed_loop.py` 提供 `/api/stocks/closed-loop/*` 真实后端接口：
+
+1. **1. Data（双源底座与桥接设定）**：实时探测 `rq` 与 `barra` 派生面板元数据、`RiskView` 跨源只读挂载、`BarraRiskModelStore` (`42×42` COV) 与本地 `MOSEK` 求解器状态，支持 8 类总收益/纯特质收益标签（`y_1/2/5/10`、`y_idio_1/2/5/10`）与 `SignalBridge`（`T_close` / `T_exec`、`min_symbol_match_ratio`）。
+2. **2. Factors（双模态因子、12 步声明式后处理与真实探针）**：右侧词典动态加载全量 50+ A 股字段与 106 个 Rust 算子；后处理管线初始完全空白，支持自由组合 12 个声明式后处理算子；调用真实 `POST /api/stocks/probe` 输出 4 级预热窗口与 20 分箱分布直方图，并与本地 SQLite 因子库双向互通。
+3. **3. Predictions（四模态信号合成与跨源桥接）**：打通直接透传/自定义线性加权、Purged Walk-Forward ML（`LightGBM` / `Ridge`）、PyTorch `1d` DL（`st_attention` / `gated_mlp` / `gru` / `tcn`）后台训练及外部 Parquet 导入，统一经 `SignalBridge` 投影至 `barra` 并输出覆盖率与特质 RankIC。
+4. **4. Positions（零默认风格约束的 Barra 凸优化与规则构建）**：默认无隐藏风格限制、扩展模块（`SignalShaper`、`Horizon Mode`、`Asymmetric Trade Penalty`、`DynamicRiskGuard`）默认全关，支持一键执行「单日 MOSEK 求解快速诊断 (`solve_one_day`)」；规则构建模式扩展支持分位分层、`Top-N`、信号加权、调仓周期、行业中性选股与换手缓冲带。
+5. **5. Orders & 6. Returns / Adjustment**：严格锁定 `vwap_open_30m_adj` / `open_adj` 无前视成交价与 `asymmetric` / `flat` 双费率模型，调用 Rust `run_stock_backtest` 状态机生成净值/水下回撤、成本拆解、五分位收益、Barra CNE5 10 维风格暴露与分年度超额绩效表，支持任意历史 Run 锁定为 Adjustment 基线对比，并一键导出 `backtest.yaml`、`fees.yaml`、CLI 复现命令与 `factorsim` 兼容 `strategy.py`。

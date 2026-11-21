@@ -21,13 +21,24 @@ from typing import Any
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from factorlib.core.workbench import FactorWorkbenchService
+from factorlib.markets.stocks.closed_loop import StocksClosedLoopController
 
 DEFAULT_SERVICE: FactorWorkbenchService | None = None
+_CLOSED_LOOP_CONTROLLERS: dict[int, StocksClosedLoopController] = {}
+
+
+def _get_closed_loop_controller(svc: FactorWorkbenchService) -> StocksClosedLoopController:
+    key = id(svc)
+    ctrl = _CLOSED_LOOP_CONTROLLERS.get(key)
+    if ctrl is None:
+        ctrl = StocksClosedLoopController(svc)
+        _CLOSED_LOOP_CONTROLLERS[key] = ctrl
+    return ctrl
 
 
 class MarketName(StrEnum):
@@ -393,6 +404,54 @@ def create_app(service: FactorWorkbenchService | None = None) -> FastAPI:
         if not html:
             raise HTTPException(status_code=404, detail="Report not found")
         return html
+
+    # ------------------------------------------------------------------
+    # A 股六阶闭环工作台专属 API (/api/stocks/closed-loop/...)
+    # ------------------------------------------------------------------
+    @fastapi_app.get("/api/stocks/closed-loop/status")
+    def api_stocks_closed_loop_status(
+        rq_path: str | None = None,
+        barra_path: str | None = None,
+    ) -> dict[str, Any]:
+        return _get_closed_loop_controller(_svc()).get_status(
+            rq_path=rq_path, barra_path=barra_path
+        )
+
+    @fastapi_app.post("/api/stocks/closed-loop/reload")
+    async def api_stocks_closed_loop_reload(req: Request) -> dict[str, Any]:
+        body = await _read_json_dict(req)
+        return _get_closed_loop_controller(_svc()).reload_panels(body)
+
+    @fastapi_app.post("/api/stocks/closed-loop/predictions")
+    async def api_stocks_closed_loop_predictions(req: Request) -> dict[str, Any]:
+        body = await _read_json_dict(req)
+        return _get_closed_loop_controller(_svc()).synthesize_prediction(body)
+
+    @fastapi_app.post("/api/stocks/closed-loop/solve-day")
+    async def api_stocks_closed_loop_solve_day(req: Request) -> dict[str, Any]:
+        body = await _read_json_dict(req)
+        return _get_closed_loop_controller(_svc()).solve_one_day_diagnostic(body)
+
+    @fastapi_app.post("/api/stocks/closed-loop/backtest")
+    async def api_stocks_closed_loop_backtest(req: Request) -> dict[str, Any]:
+        body = await _read_json_dict(req)
+        return _get_closed_loop_controller(_svc()).run_backtest(body)
+
+    @fastapi_app.post("/api/stocks/closed-loop/export")
+    async def api_stocks_closed_loop_export(req: Request) -> dict[str, Any]:
+        body = await _read_json_dict(req)
+        return _get_closed_loop_controller(_svc()).export_artifacts(body)
+
+    @fastapi_app.get("/api/stocks/closed-loop/runs/{run_id}/daily_equity.csv")
+    def api_stocks_closed_loop_csv(run_id: str) -> FileResponse:
+        csv_path = _get_closed_loop_controller(_svc()).get_run_csv_path(run_id)
+        if csv_path is None:
+            raise HTTPException(status_code=404, detail="daily_equity.csv not found")
+        return FileResponse(
+            path=str(csv_path),
+            media_type="text/csv",
+            filename=f"{run_id}_daily_equity.csv",
+        )
 
     frontend_path = resolve_frontend_dir()
     if frontend_path.exists():

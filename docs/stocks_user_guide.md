@@ -329,3 +329,19 @@ res = run_stock_backtest_pipeline(barra_panel, weights, config=bt_cfg, fees=fees
 print(res.summary())
 generate_html_report(res, Path("runs/sdk_demo/report.html"), v4_stats=v4_stats, probe_report=probe_rep)
 ```
+
+---
+
+## 7. Web 六阶闭环交互式工作台（`scripts/run_web.py` / `factor_lab_a.html`）
+
+平台提供零外部依赖、零强制预设的 A 股六阶闭环 Web 工作台，直连 FastAPI + Rust 计算内核与本地 MOSEK 求解器：
+
+```bash
+# 启动 A 股六阶闭环 Web 工作台服务（默认监听 http://127.0.0.1:8080）
+.venv/bin/python scripts/run_web.py --market stocks --host 127.0.0.1 --port 8080
+```
+
+工作台严格对应 **1. Data → 2. Factors → 3. Predictions → 4. Positions → 5. Orders → 6. Returns & Adjustment**：
+- **零预设高自由度**：初始后处理链、因子暂存池、Barra 风格偏离硬约束均为空白，4 大组合增强模块（`SignalShaper`、`Horizon Mode`、`Asymmetric Trade Penalty`、`DynamicRiskGuard`）默认全部关闭，所有算子与约束均由用户按需显式开启；
+- **全链路真实后端驱动**：支持在网页端实时校验 `rq`/`barra` 双源面板与 `RiskStore`、检索 50+ 字段与 106 个算子、运行 Rust 静态探针、执行四模态信号合成与 `SignalBridge` 覆盖率审计、单日 `MOSEK` 求解诊断（`solve_one_day`）及 Rust 状态机全链路回测；
+- **Adjustment 闭环调优与一键导出**：在 `6. Returns` 中可将任意历史 Run 锁定为对比基线，查看 Barra CNE5 10 维风格暴露与分年度超额表现，点击回跳至 `2. Factors` ~ `5. Orders` 调参复测，并在顶栏一键导出 `backtest.yaml`、`fees.yaml`、CLI 复现命令与 `factorsim` 兼容 `strategy.py`。

@@ -91,6 +91,10 @@ def run_stock_backtest_pipeline(
     config: StockBacktestConfig | None = None,
     fees: StockFeesConfig | None = None,
     benchmark_returns: np.ndarray | None = None,
+    *,
+    respect_lot_size: bool = True,
+    block_suspended: bool = True,
+    block_limit: bool = True,
 ) -> BacktestResult:
     """执行 A 股 T+1 整手持仓级回测并返回统一 `BacktestResult`。"""
     bt_cfg = config if config is not None else StockBacktestConfig()
@@ -106,30 +110,36 @@ def run_stock_backtest_pipeline(
         entry_window=bt_cfg.execution.entry_window,
     )
 
-    if panel.has_any_field("is_suspended"):
+    if block_suspended and panel.has_any_field("is_suspended"):
         is_susp = panel.get_any_field("is_suspended") > 0.5
     else:
         is_susp = np.zeros((T, N), dtype=bool, order="F")
 
-    if panel.has_any_field("can_buy_mask"):
-        can_buy = panel.get_any_field("can_buy_mask") > 0.5
-    elif "limit_mask" in panel.fields:
-        can_buy = np.isfinite(panel.fields["limit_mask"])
-    else:
+    if not block_limit:
         can_buy = np.ones((T, N), dtype=bool, order="F")
-
-    if panel.has_any_field("can_sell_mask"):
-        can_sell = panel.get_any_field("can_sell_mask") > 0.5
-    elif "limit_mask" in panel.fields:
-        can_sell = np.isfinite(panel.fields["limit_mask"])
-    else:
         can_sell = np.ones((T, N), dtype=bool, order="F")
+    else:
+        if panel.has_any_field("can_buy_mask"):
+            can_buy = panel.get_any_field("can_buy_mask") > 0.5
+        elif "limit_mask" in panel.fields:
+            can_buy = np.isfinite(panel.fields["limit_mask"])
+        else:
+            can_buy = np.ones((T, N), dtype=bool, order="F")
+
+        if panel.has_any_field("can_sell_mask"):
+            can_sell = panel.get_any_field("can_sell_mask") > 0.5
+        elif "limit_mask" in panel.fields:
+            can_sell = np.isfinite(panel.fields["limit_mask"])
+        else:
+            can_sell = np.ones((T, N), dtype=bool, order="F")
 
     bench_arr = benchmark_returns
     if bench_arr is None and panel.has_any_field("bench_ret"):
         cand = panel.get_any_field("bench_ret")[:, 0]
         if np.any(np.isfinite(cand)):
             bench_arr = np.ascontiguousarray(cand, dtype=np.float64)
+
+    eff_lot_size = int(bt_cfg.execution.lot_size) if respect_lot_size else 1
 
     raw_res = factorlib_core.run_stock_backtest(
         target_weights=np.asfortranarray(weights, dtype=np.float64),
@@ -142,7 +152,7 @@ def run_stock_backtest_pipeline(
         if bench_arr is not None
         else None,
         init_cash=float(bt_cfg.capital.init_cash),
-        lot_size=int(bt_cfg.execution.lot_size),
+        lot_size=eff_lot_size,
         t_plus_one=bool(bt_cfg.execution.t_plus_one),
         allow_short=bool(bt_cfg.execution.allow_short),
         commission_rate=float(fee_cfg.commission_rate),

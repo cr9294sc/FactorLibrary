@@ -372,3 +372,129 @@ def test_workbench_probe_quantile_hist_and_mcp_stock_templates(
     assert "portfolio_summary" in wf_data["v4_stats"]
     assert "long_short" in wf_data["v4_stats"]["portfolio_summary"]
     assert wf_data["v4_stats"]["group_analysis"]["n_quantiles"] == 10
+
+
+def test_stocks_six_stage_closed_loop_endpoints(tmp_path: Path) -> None:
+    """验证 A 股六阶闭环工作台 API (1.Data -> 2.Factors -> 3.Predictions -> 4.Positions -> 5.Orders -> 6.Returns & Export)。"""
+    svc = FactorWorkbenchService(
+        db_path=tmp_path / "wb_closed_loop.sqlite",
+        runs_dir=tmp_path / "runs",
+        force_synthetic=True,
+        market="stocks",
+    )
+    client = TestClient(create_app(svc))
+
+    # Stage 1: Status & Reload
+    r_st = client.get("/api/stocks/closed-loop/status")
+    assert r_st.status_code == 200
+    st_data = r_st.json()
+    assert st_data["status"] == "ok"
+    assert "rq" in st_data and "barra" in st_data
+
+    r_rel = client.post(
+        "/api/stocks/closed-loop/reload",
+        json={"rq_path": "data/derived/stocks/rq", "barra_path": "data/derived/stocks/barra"},
+    )
+    assert r_rel.status_code == 200
+    assert r_rel.json()["action_result"]["status"] == "loaded"
+
+    # Stage 3: Synthesize Prediction Signal (from Stage 2 staged factors)
+    pred_payload = {
+        "data": {
+            "target_label": "y_5",
+            "bridge_alignment": "T_close",
+            "min_symbol_match_ratio": 0.90,
+        },
+        "method": "direct",
+        "factors": [
+            {
+                "id": 1,
+                "name": "rev_5d",
+                "type": "expression",
+                "code": "-ts_sum(c2c_ret, 5)",
+                "postprocess": [{"op": "MAD", "param": "3.0"}, {"op": "zScore", "param": ""}],
+            }
+        ],
+        "direct": {"weights": {"1": 1.0}, "zscore": True},
+    }
+    r_pred = client.post("/api/stocks/closed-loop/predictions", json=pred_payload)
+    assert r_pred.status_code == 200
+    pred_data = r_pred.json()
+    assert pred_data["status"] == "ok"
+    assert pred_data["signal_id"].startswith("sig_")
+    assert pred_data["symbol_match_ratio"] >= 90.0
+
+    # Stage 4: Single-Day Solve Diagnostic
+    r_solve = client.post(
+        "/api/stocks/closed-loop/solve-day",
+        json={
+            "data": pred_payload["data"],
+            "signal_id": pred_data["signal_id"],
+            "positions": {
+                "mode": "qp",
+                "solver_priority": "MOSEK, CLARABEL, OSQP",
+                "risk_aversion": 1.5,
+                "turnover_penalty": 0.0015,
+                "style_bounds": [{"factor": "SIZE", "bound": 0.15}],
+            },
+        },
+    )
+    assert r_solve.status_code == 200
+    solve_data = r_solve.json()
+    assert solve_data["status"] == "ok"
+    assert solve_data["n_pos"] > 0
+
+    # Stage 5 & 6: Full Backtest (Rule Mode & QP Mode) + CSV download
+    bt_payload = {
+        **pred_payload,
+        "signal_id": pred_data["signal_id"],
+        "positions": {
+            "mode": "rule",
+            "rule": {
+                "method": "topn",
+                "param_n": 10,
+                "weighting": "signal",
+                "rebal_days": 2,
+                "industry_neutral": True,
+                "max_single_weight": 0.15,
+                "rebalance_buffer": 0.0002,
+            },
+        },
+        "orders": {
+            "exec_price": "open_adj",
+            "price_basis": "hfq",
+            "initial_capital": 10000000,
+            "reserve_cash": 0.02,
+            "t_plus_1": True,
+            "lot_100": True,
+            "block_suspended": True,
+            "block_limit": True,
+            "fee_mode": "asymmetric",
+            "commission_bps": 1.0,
+            "min_commission": 5.0,
+            "stamp_duty_bps": 5.0,
+            "transfer_fee_bps": 0.1,
+            "slippage_bps": 1.0,
+            "slip_ticks": 1.0,
+        },
+    }
+    r_bt = client.post("/api/stocks/closed-loop/backtest", json=bt_payload)
+    assert r_bt.status_code == 200
+    bt_data = r_bt.json()
+    assert bt_data["status"] == "ok"
+    assert len(bt_data["series"]["nav"]) > 10
+    assert len(bt_data["quantiles"]) == 5
+    assert len(bt_data["barraStyles"]) == 10
+    assert len(bt_data["yearlyStats"]) >= 1
+
+    r_csv = client.get(bt_data["csvUrl"])
+    assert r_csv.status_code == 200
+    assert "trading_date,equity" in r_csv.text
+
+    # Top Header Export (YAML + CLI + strategy.py)
+    r_exp = client.post("/api/stocks/closed-loop/export", json=bt_payload)
+    assert r_exp.status_code == 200
+    exp_data = r_exp.json()
+    assert "backtest.yaml" in exp_data["combined_yaml"]
+    assert "run_stocks_backtest.py" in exp_data["cli_command"]
+    assert "def " in exp_data["strategy_py"] or "class " in exp_data["strategy_py"]

@@ -490,6 +490,7 @@ def test_stocks_six_stage_closed_loop_endpoints(tmp_path: Path) -> None:
     r_csv = client.get(bt_data["csvUrl"])
     assert r_csv.status_code == 200
     assert "trading_date,equity" in r_csv.text
+    assert "attachment;" in r_csv.headers.get("content-disposition", "")
 
     # Top Header Export (YAML + CLI + strategy.py)
     r_exp = client.post("/api/stocks/closed-loop/export", json=bt_payload)
@@ -498,3 +499,202 @@ def test_stocks_six_stage_closed_loop_endpoints(tmp_path: Path) -> None:
     assert "backtest.yaml" in exp_data["combined_yaml"]
     assert "run_stocks_backtest.py" in exp_data["cli_command"]
     assert "def " in exp_data["strategy_py"] or "class " in exp_data["strategy_py"]
+
+
+def test_stocks_closed_loop_11_fixes(tmp_path: Path) -> None:
+    """回归验证前端测试报告暴露的 11 项问题修复（异步任务队列、Custom StrategyBase、LP+Hysteresis、对齐透传、G1-G5、CSV下载头、UI控件）。"""
+    svc = FactorWorkbenchService(
+        db_path=tmp_path / "wb_fixes.sqlite",
+        runs_dir=tmp_path / "runs",
+        force_synthetic=True,
+        market="stocks",
+    )
+    client = TestClient(create_app(svc))
+
+    # 1. Stage 3 signal synthesis
+    pred_payload = {
+        "data": {
+            "target_label": "y_5",
+            "bridge_alignment": "T_close",
+            "min_symbol_match_ratio": 0.90,
+        },
+        "method": "direct",
+        "factors": [
+            {
+                "id": 1,
+                "name": "rev_5d",
+                "type": "expression",
+                "code": "-ts_sum(c2c_ret, 5)",
+                "postprocess": [{"op": "zScore", "param": ""}],
+            }
+        ],
+        "direct": {"weights": {"1": 1.0}, "zscore": True},
+    }
+    r_pred = client.post("/api/stocks/closed-loop/predictions", json=pred_payload)
+    assert r_pred.status_code == 200
+    sig_id = r_pred.json()["signal_id"]
+
+    # 2. BUG-02: Pure LP mode + hysteresis_band in solve-day & backtest
+    lp_payload = {
+        **pred_payload,
+        "signal_id": sig_id,
+        "positions": {
+            "mode": "qp",
+            "optimization_mode": "lp",
+            "risk_aversion": 2.5,
+            "turnover_penalty": 0.002,
+            "hysteresis_band": 0.002,
+            "max_single_weight": 0.15,
+            "max_daily_turnover": 0.5,
+            "extensions": {"horizon": {"persistence": 0.35, "discount": 0.8}},
+        },
+        "orders": {
+            "exec_price": "open_adj",
+            "price_basis": "hfq",
+            "initial_capital": 10_000_000,
+            "invest_ratio": 0.90,
+            "fee_mode": "flat",
+            "flat_fee_rate": 0.003,
+        },
+    }
+    r_lp_day = client.post("/api/stocks/closed-loop/solve-day", json=lp_payload)
+    assert r_lp_day.status_code == 200
+    lp_day = r_lp_day.json()
+    assert lp_day["status"] == "ok"
+    # BUG-04: invest_ratio=0.90 must result in ~90% sum_weights, NOT clamped to 98%
+    assert 0.85 <= lp_day["sum_weights"] <= 0.92, lp_day["sum_weights"]
+
+    # 3. BUG-02: Custom StrategyBase execution (1-day diagnostic & async backtest task)
+    custom_code = """
+import numpy as np
+import pandas as pd
+from factorsim.pcmaster.StrategyBase import StrategyBase
+
+class PatientRebalancer(StrategyBase):
+    def generate_positions(self, signals, last_hold):
+        cap = float(self.config.get("h_max", 0.15))
+        s = pd.Series(signals).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        ranks = s.rank(pct=True)
+        w = (ranks ** 2).clip(lower=0.0)
+        if float(w.sum()) <= 1e-12:
+            w = pd.Series(1.0 / max(1, len(s)), index=s.index)
+        w = (w / float(w.sum())).clip(upper=cap)
+        return w / float(w.sum())
+"""
+    custom_payload = {
+        **pred_payload,
+        "signal_id": sig_id,
+        "positions": {
+            "mode": "custom",
+            "custom": {
+                "strategy_class": "PatientRebalancer",
+                "code": custom_code,
+                "config": {"h_max": 0.15},
+            },
+        },
+        "orders": {
+            "exec_price": "open_adj",
+            "price_basis": "hfq",
+            "initial_capital": 10_000_000,
+            "invest_ratio": 0.90,
+            "fee_mode": "flat",
+            "flat_fee_rate": 0.003,
+        },
+    }
+    r_cust_day = client.post("/api/stocks/closed-loop/solve-day", json=custom_payload)
+    assert r_cust_day.status_code == 200
+    assert r_cust_day.json()["solver_used"] == "StrategyBase:PatientRebalancer"
+    assert abs(r_cust_day.json()["sum_weights"] - 0.90) <= 0.02
+
+    # Also verify local_backtest/strategy.py (LowVolIndustryNeutralStrategy) loads and solves via shim
+    local_strat = Path("local_backtest/strategy.py")
+    if local_strat.is_file():
+        r_src = client.get(
+            "/api/stocks/closed-loop/strategy-source", params={"path": "local_backtest/strategy.py"}
+        )
+        assert r_src.status_code == 200
+        local_payload = {
+            **pred_payload,
+            "signal_id": sig_id,
+            "positions": {
+                "mode": "custom",
+                "custom": {
+                    "strategy_class": "LowVolIndustryNeutralStrategy",
+                    "code": r_src.json()["code"],
+                    "config": {"h_max": 0.10, "tvr": 0.5, "mode": "horizon"},
+                },
+            },
+            "orders": {"invest_ratio": 0.90},
+        }
+        r_local_day = client.post("/api/stocks/closed-loop/solve-day", json=local_payload)
+        assert r_local_day.status_code == 200
+        assert r_local_day.json()["solver_used"] == "StrategyBase:LowVolIndustryNeutralStrategy"
+
+    # 4. BUG-01 & BUG-08: Async backtest task queue (202 Accepted -> task polling -> completed)
+    r_start = client.post("/api/stocks/closed-loop/backtest/start", json=custom_payload)
+    assert r_start.status_code == 202
+    task_id = r_start.json()["task_id"]
+    assert task_id.startswith("bt_task_")
+
+    # Concurrent status & export must respond immediately while task runs
+    assert client.get("/api/stocks/closed-loop/status").status_code == 200
+
+    task_final = None
+    for _ in range(100):
+        r_t = client.get(f"/api/stocks/closed-loop/tasks/{task_id}")
+        assert r_t.status_code == 200
+        snap = r_t.json()
+        if snap["status"] in ("completed", "failed"):
+            task_final = snap
+            break
+        time.sleep(0.1)
+
+    assert task_final is not None
+    assert task_final["status"] == "completed", task_final.get("error")
+    bt_res = task_final["result"]
+    assert "PatientRebalancer" in bt_res["posSummary"]
+    # BUG-04: average position should stay near 90%
+    assert 0.80 <= bt_res["execStats"]["avgPos"] <= 0.95, bt_res["execStats"]
+    # BUG-05: G1-G5 quantile returns must be populated from v4_stats.group_analysis.summary
+    assert len(bt_res["quantiles"]) == 5
+    assert any(abs(q) > 1e-6 for q in bt_res["quantiles"]), bt_res["quantiles"]
+
+    # 5. BUG-03: Export YAML & CLI preserves Stage 3 ext_align_override=T_exec
+    exp_payload = {
+        "data": {
+            "bridge_alignment": "T_close",
+            "start_date": "2024-01-01",
+            "end_date": "2025-07-02",
+        },
+        "factors": {"pool": [], "current_postprocess": []},
+        "predictions": {
+            "method": "ext",
+            "ext_parquet_path": "data/raw/stocks/barra/combo/signal/signal_data/shifted_signal.parquet",
+            "ext_align_override": "T_exec",
+        },
+        "ext": {
+            "parquet_path": "data/raw/stocks/barra/combo/signal/signal_data/shifted_signal.parquet",
+            "align_override": "T_exec",
+        },
+        "positions": lp_payload["positions"],
+        "orders": lp_payload["orders"],
+    }
+    r_exp = client.post("/api/stocks/closed-loop/export", json=exp_payload)
+    assert r_exp.status_code == 200
+    exp = r_exp.json()
+    assert "input_signal_alignment: T_exec" in exp["backtest_yaml"]
+    assert "--align T_exec" in exp["cli_command"]
+    assert "optimization_mode: lp" in exp["backtest_yaml"]
+    assert "hysteresis_band: 0.002" in exp["backtest_yaml"]
+
+    # 6. BUG-07, BUG-09, BUG-10, BUG-11: HTML/JS structural regression checks
+    html = (resolve_frontend_dir() / "index.html").read_text(encoding="utf-8")
+    assert 'id="btnDownloadCsv" href="#" download="daily_equity.csv"' in html
+    assert "top: 64px;" in html
+    assert "toast-close" in html
+    assert 'id="btnVerifyPanels"' in html
+    assert 'id="cashModeSelect"' in html
+    assert 'id="postab-custom"' in html
+    assert 'id="optModeSelect"' in html
+    assert 'id="hysteresisBandInput"' in html
+    assert "/api/stocks/closed-loop/backtest/start" in html

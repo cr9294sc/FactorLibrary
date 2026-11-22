@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import json
 import logging
 import sys
 from enum import StrEnum
@@ -21,7 +23,7 @@ from typing import Any
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -420,37 +422,84 @@ def create_app(service: FactorWorkbenchService | None = None) -> FastAPI:
     @fastapi_app.post("/api/stocks/closed-loop/reload")
     async def api_stocks_closed_loop_reload(req: Request) -> dict[str, Any]:
         body = await _read_json_dict(req)
-        return _get_closed_loop_controller(_svc()).reload_panels(body)
+        return await asyncio.to_thread(_get_closed_loop_controller(_svc()).reload_panels, body)
 
     @fastapi_app.post("/api/stocks/closed-loop/predictions")
     async def api_stocks_closed_loop_predictions(req: Request) -> dict[str, Any]:
         body = await _read_json_dict(req)
-        return _get_closed_loop_controller(_svc()).synthesize_prediction(body)
+        return await asyncio.to_thread(
+            _get_closed_loop_controller(_svc()).synthesize_prediction, body
+        )
 
     @fastapi_app.post("/api/stocks/closed-loop/solve-day")
     async def api_stocks_closed_loop_solve_day(req: Request) -> dict[str, Any]:
         body = await _read_json_dict(req)
-        return _get_closed_loop_controller(_svc()).solve_one_day_diagnostic(body)
+        return await asyncio.to_thread(
+            _get_closed_loop_controller(_svc()).solve_one_day_diagnostic, body
+        )
 
     @fastapi_app.post("/api/stocks/closed-loop/backtest")
-    async def api_stocks_closed_loop_backtest(req: Request) -> dict[str, Any]:
+    async def api_stocks_closed_loop_backtest(req: Request) -> JSONResponse:
         body = await _read_json_dict(req)
-        return _get_closed_loop_controller(_svc()).run_backtest(body)
+        ctrl = _get_closed_loop_controller(_svc())
+        if body.get("async"):
+            accepted = ctrl.start_backtest_task(body)
+            return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=accepted)
+        res = await asyncio.to_thread(ctrl.run_backtest, body)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=res)
+
+    @fastapi_app.post(
+        "/api/stocks/closed-loop/backtest/start", status_code=status.HTTP_202_ACCEPTED
+    )
+    async def api_stocks_closed_loop_backtest_start(req: Request) -> dict[str, Any]:
+        body = await _read_json_dict(req)
+        return _get_closed_loop_controller(_svc()).start_backtest_task(body)
+
+    @fastapi_app.get("/api/stocks/closed-loop/tasks/{task_id}")
+    def api_stocks_closed_loop_task_status(task_id: str) -> dict[str, Any]:
+        task = _get_closed_loop_controller(_svc()).get_task_status(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail=f"Task not found: {task_id}")
+        return task
+
+    @fastapi_app.get("/api/stocks/closed-loop/tasks/{task_id}/stream")
+    async def api_stocks_closed_loop_task_stream(task_id: str) -> StreamingResponse:
+        ctrl = _get_closed_loop_controller(_svc())
+        if ctrl.get_task_status(task_id) is None:
+            raise HTTPException(status_code=404, detail=f"Task not found: {task_id}")
+
+        async def _event_gen():
+            while True:
+                snap = ctrl.get_task_status(task_id)
+                if snap is None:
+                    break
+                yield f"data: {json.dumps(snap, ensure_ascii=False)}\n\n"
+                if snap.get("status") in ("completed", "failed"):
+                    break
+                await asyncio.sleep(0.5)
+
+        return StreamingResponse(_event_gen(), media_type="text/event-stream")
+
+    @fastapi_app.get("/api/stocks/closed-loop/strategy-source")
+    def api_stocks_closed_loop_strategy_source(path: str) -> dict[str, Any]:
+        return _get_closed_loop_controller(_svc()).read_strategy_source(path)
 
     @fastapi_app.post("/api/stocks/closed-loop/export")
     async def api_stocks_closed_loop_export(req: Request) -> dict[str, Any]:
         body = await _read_json_dict(req)
-        return _get_closed_loop_controller(_svc()).export_artifacts(body)
+        return await asyncio.to_thread(_get_closed_loop_controller(_svc()).export_artifacts, body)
 
     @fastapi_app.get("/api/stocks/closed-loop/runs/{run_id}/daily_equity.csv")
     def api_stocks_closed_loop_csv(run_id: str) -> FileResponse:
         csv_path = _get_closed_loop_controller(_svc()).get_run_csv_path(run_id)
         if csv_path is None:
             raise HTTPException(status_code=404, detail="daily_equity.csv not found")
+        dl_name = f"{Path(run_id).name}_daily_equity.csv"
         return FileResponse(
             path=str(csv_path),
-            media_type="text/csv",
-            filename=f"{run_id}_daily_equity.csv",
+            media_type="text/csv; charset=utf-8",
+            filename=dl_name,
+            headers={"Content-Disposition": f'attachment; filename="{dl_name}"'},
         )
 
     frontend_path = resolve_frontend_dir()

@@ -968,21 +968,59 @@
 
     .toast-stack {
       position: fixed;
+      top: 64px;
       right: 18px;
-      bottom: 18px;
+      bottom: auto;
       z-index: 70;
       display: flex;
       flex-direction: column;
       gap: 8px;
-      max-width: 360px;
+      max-width: 380px;
+      pointer-events: none;
     }
 
     .toast-item {
+      pointer-events: auto;
       background-color: var(--bg-card);
       border: var(--border-navy);
       border-left: 3px solid var(--ink-navy);
       padding: 9px 12px;
       font-size: 12.5px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      box-shadow: 0 2px 8px rgba(28, 43, 69, 0.12);
+    }
+
+    .toast-close {
+      background: transparent;
+      border: none;
+      color: var(--ink-sub);
+      cursor: pointer;
+      font-size: 14px;
+      line-height: 1;
+      padding: 0 2px;
+    }
+
+    .toast-close:hover {
+      color: var(--accent-red);
+    }
+
+    .spin-dot {
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border: 2px solid var(--ink-navy);
+      border-top-color: transparent;
+      border-radius: 50%;
+      animation: spinAnim 0.75s linear infinite;
+      vertical-align: middle;
+      margin-right: 5px;
+    }
+
+    @keyframes spinAnim {
+      to { transform: rotate(360deg); }
     }
 
     .toast-item.ok { border-left-color: var(--ok-green); }
@@ -1183,9 +1221,9 @@
             </div>
             <div class="row-inline">
               <span id="dataSyncStatus" class="mono muted" style="font-size:11.5px;">待探测</span>
-              <button class="btn btn-sm" onclick="syncDataPanels('verify')">校验 / 加载面板</button>
-              <button class="btn btn-sm" onclick="syncDataPanels('rebuild_rq')" title="后台执行 scripts/build_panel.py --market stocks --version rq">重建 rq</button>
-              <button class="btn btn-sm" onclick="syncDataPanels('rebuild_barra')" title="后台执行 scripts/build_stocks_lb_barra.py">重建 barra</button>
+              <button id="btnVerifyPanels" class="btn btn-sm" onclick="syncDataPanels('verify')">校验 / 加载面板</button>
+              <button id="btnRebuildRq" class="btn btn-sm" onclick="syncDataPanels('rebuild_rq')" title="后台执行 scripts/build_panel.py --market stocks --version rq">重建 rq</button>
+              <button id="btnRebuildBarra" class="btn btn-sm" onclick="syncDataPanels('rebuild_barra')" title="后台执行 scripts/build_stocks_lb_barra.py">重建 barra</button>
             </div>
           </div>
 
@@ -1617,7 +1655,7 @@ def compute(context):
           <div class="grid-2">
             <div>
               <label class="field-label" for="extParquetPath">信号文件路径</label>
-              <input id="extParquetPath" type="text" class="mono" value="data/raw/stocks/barra/combo/signal/signal_data/shifted_signal.parquet" />
+              <input id="extParquetPath" type="text" class="mono" value="data/raw/stocks/barra/combo/signal/signal_data/shifted_signal.parquet" oninput="syncExtQuickSelectWithPath()" />
             </div>
             <div>
               <label class="field-label" for="extAlignOverride">对齐方式覆盖 (Alignment Override)</label>
@@ -1669,11 +1707,12 @@ def compute(context):
 
       <div class="card">
         <div class="tab-bar">
-          <button class="tab-btn active" id="postab-qp" onclick="switchPosTab('qp')">Barra 凸优化 (BarraPortfolioOptimizer QP)</button>
+          <button class="tab-btn active" id="postab-qp" onclick="switchPosTab('qp')">Barra 凸优化 (QP / 纯 LP)</button>
           <button class="tab-btn" id="postab-rule" onclick="switchPosTab('rule')">简单规则构建 (分位 / Top-N / 信号加权)</button>
+          <button class="tab-btn" id="postab-custom" onclick="switchPosTab('custom')">自定义 StrategyBase (Python 脚本)</button>
         </div>
 
-        <!-- Mode A: Barra Convex QP -->
+        <!-- Mode A: Barra Convex QP / LP -->
         <div id="pospanel-qp">
           <!-- Solver + 1-Day Diagnostic -->
           <div class="card-section">
@@ -1706,9 +1745,16 @@ def compute(context):
 
           <!-- Objective -->
           <div class="card-section">
-            <h2 class="section-title">目标函数 (Objective)</h2>
-            <p class="section-desc">直接设定日频方差风险厌恶与单边换手惩罚系数，填 0 表示不施加该惩罚项。</p>
-            <div class="grid-3">
+            <h2 class="section-title">优化模式与目标函数 (Optimization Mode &amp; Objective)</h2>
+            <p class="section-desc">支持 Barra 协方差二次规划 (<span class="mono">QP</span>) 与纯线性信号最大化 (<span class="mono">LP</span>，自动关闭风险惩罚并激活 <span class="mono">Horizon</span> 双期规划)。</p>
+            <div class="grid-4">
+              <div>
+                <label class="field-label" for="optModeSelect">优化模式 (optimization_mode)</label>
+                <select id="optModeSelect" class="mono" onchange="onOptModeChange()">
+                  <option value="qp">QP (Barra 风险模型二次规划)</option>
+                  <option value="lp">LP (纯线性最大化 · 无方差项)</option>
+                </select>
+              </div>
               <div>
                 <label class="field-label" for="riskAversionInput">risk_aversion (风险厌恶 λ)</label>
                 <input id="riskAversionInput" type="number" class="mono" step="0.1" value="1.5" placeholder="例如 1.5 或 2.5" />
@@ -1720,7 +1766,7 @@ def compute(context):
               <div style="display:flex; align-items:flex-end; padding-bottom:6px;">
                 <label class="row-inline" style="cursor:pointer; font-size:12.5px;">
                   <input id="specificRiskCheck" type="checkbox" checked />
-                  <span>include_specific_risk (纳入 Barra 特质方差)</span>
+                  <span>include_specific_risk (特质方差)</span>
                 </label>
               </div>
             </div>
@@ -1750,7 +1796,7 @@ def compute(context):
               </div>
             </div>
 
-            <div class="grid-3">
+            <div class="grid-4">
               <div>
                 <label class="field-label" for="maxSingleW">max_single_weight (单票上限)</label>
                 <input id="maxSingleW" type="number" class="mono" step="0.005" placeholder="留空表示不限制，如 0.03" />
@@ -1762,6 +1808,10 @@ def compute(context):
               <div>
                 <label class="field-label" for="maxDailyTo">max_daily_turnover (日换手硬上限)</label>
                 <input id="maxDailyTo" type="number" class="mono" step="0.05" placeholder="留空表示不限制，如 0.15" />
+              </div>
+              <div>
+                <label class="field-label" for="hysteresisBandInput">hysteresis_band (调仓迟滞带)</label>
+                <input id="hysteresisBandInput" type="number" class="mono" step="0.0005" min="0" max="0.5" placeholder="0 或留空关闭，如 0.001" />
               </div>
             </div>
           </div>
@@ -1947,6 +1997,82 @@ def compute(context):
             </label>
           </div>
         </div>
+
+        <!-- Mode C: Custom StrategyBase (Python Script) -->
+        <div id="pospanel-custom" class="card-section hidden">
+          <div class="row-between" style="margin-bottom:8px;">
+            <div>
+              <h2 class="section-title">自定义 StrategyBase 策略类 (factorsim 兼容 Python 脚本)</h2>
+              <p class="section-desc" style="margin-bottom:0;">支持上传本地 <span class="mono">strategy.py</span>（如 <span class="mono">LowVolIndustryNeutralStrategy</span> / <span class="mono">PatientRebalancer</span>）或在线编辑 <span class="mono">generate_positions(signals, last_hold)</span>，系统提供严格因果的 <span class="mono">dataloader.get_Barra(...)</span> 视图。</p>
+            </div>
+            <button id="testCustomSolveBtn" class="btn btn-sm btn-navy" onclick="runOneDaySolveDiagnostic()">⚡ 单日 StrategyBase 诊断</button>
+          </div>
+
+          <div class="grid-3" style="margin:12px 0;">
+            <div>
+              <label class="field-label" for="customStratQuickSelect">从工作区快速加载本地策略文件</label>
+              <select id="customStratQuickSelect" class="mono" onchange="loadWorkspaceStrategyFile(this.value)">
+                <option value="">-- 选择本地策略文件或下方上传/粘贴 --</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="customStratFileInput">上传本地 .py 文件</label>
+              <input id="customStratFileInput" type="file" accept=".py" onchange="onUploadStrategyFile(this)" style="padding:4px 6px;" />
+            </div>
+            <div>
+              <label class="field-label" for="customStrategyClass">策略类名 (留空自动探测子类)</label>
+              <input id="customStrategyClass" type="text" class="mono" placeholder="例如 LowVolIndustryNeutralStrategy 或 PatientRebalancer" />
+            </div>
+          </div>
+
+          <div style="margin-bottom:12px;">
+            <label class="field-label" for="customStrategyConfig">策略配置参数 JSON (注入 self.config)</label>
+            <textarea id="customStrategyConfig" rows="3" class="mono" spellcheck="false" placeholder='{"h_max": 0.00625, "tvr": 0.3, "mode": "horizon", "trade_penalty": 0.7}'>{
+  "h_max": 0.00625,
+  "tvr": 0.3,
+  "mode": "horizon",
+  "trade_penalty": 0.7
+}</textarea>
+          </div>
+
+          <div>
+            <label class="field-label" for="customStrategyCode">StrategyBase Python 源码</label>
+            <textarea id="customStrategyCode" rows="12" class="mono" spellcheck="false" placeholder="from factorsim.pcmaster.StrategyBase import StrategyBase&#10;import cvxpy as cp&#10;import pandas as pd&#10;...">import cvxpy as cp
+import numpy as np
+import pandas as pd
+from factorsim.pcmaster.StrategyBase import StrategyBase
+
+
+class CustomRebalanceStrategy(StrategyBase):
+    def generate_positions(self, signals, last_hold):
+        index = signals.index
+        n = len(index)
+        cap = float(self.config.get("h_max", 0.02))
+        limit = float(self.config.get("tvr", 0.3))
+        trade_pen = float(self.config.get("trade_penalty", 0.5))
+
+        s = pd.Series(signals).replace([np.inf, -np.inf], np.nan)
+        k = int(s.count())
+        score = ((s.rank() - (k + 1) / 2.0) * (2.0 / max(1, k - 1))).fillna(0.0).to_numpy()
+
+        w = cp.Variable(n)
+        constraints = [w >= 0, w <= cap, cp.sum(w) == 1]
+        obj = score @ w
+        if last_hold is not None:
+            prev = last_hold.reindex(index).fillna(0.0).astype(float)
+            if float(prev.sum()) > 1e-12:
+                prev = prev / float(prev.sum())
+            turnover = cp.norm1(w - prev.to_numpy())
+            constraints.append(turnover <= limit)
+            obj -= trade_pen * turnover
+
+        prob = cp.Problem(cp.Maximize(obj), constraints)
+        prob.solve(solver=cp.MOSEK, mosek_params={"MSK_IPAR_NUM_THREADS": 1})
+        res = pd.Series(np.asarray(w.value, dtype=float), index=index).clip(lower=0.0, upper=cap)
+        return res / float(res.sum())</textarea>
+          </div>
+          <div id="customSolveResultBox" class="hidden probe-result-box" style="margin-top:12px;"></div>
+        </div>
       </div>
 
       <div class="footer-bar">
@@ -1989,9 +2115,15 @@ def compute(context):
               <input id="initCapitalInput" type="number" class="mono" value="10000000" step="1000000" />
             </div>
             <div>
-              <label class="field-label" for="reserveCashInput">保留现金比例 / 仓位系数</label>
-              <input id="reserveCashInput" type="number" class="mono" value="0.02" step="0.01" min="0" max="1.0" />
-              <div class="field-hint">填 0.02 表示预留 2% 现金(98%仓位)；填 0.90 表示 90% 仓位上限。</div>
+              <label class="field-label" for="cashModeSelect">仓位 / 现金语义</label>
+              <div class="row-inline" style="flex-wrap:nowrap; gap:6px;">
+                <select id="cashModeSelect" class="mono" style="width:128px; flex-shrink:0;" onchange="onCashModeChange()">
+                  <option value="invest_ratio">目标仓位比例</option>
+                  <option value="cash_reserve">保留现金比例</option>
+                </select>
+                <input id="reserveCashInput" type="number" class="mono" value="0.98" step="0.01" min="0.01" max="1.0" oninput="updateCashHint()" />
+              </div>
+              <div id="cashSemanticsHint" class="field-hint mono">当前设定: 98.0% 目标仓位 · 预留 2.0% 现金</div>
             </div>
           </div>
         </div>
@@ -2138,6 +2270,14 @@ def compute(context):
         <span class="stage-tag">Monitor &amp; Adjustment / Closed-Loop Iteration</span>
       </div>
 
+      <!-- Live Backtest Running Banner on Stage 6 -->
+      <div id="stage6RunningBanner" class="hidden role-callout" style="border-left-color:var(--ink-navy); margin-bottom:14px;">
+        <div class="row-between">
+          <span class="mono"><span class="spin-dot"></span><strong id="stage6RunningLabel">后台回测执行中...</strong></span>
+          <span id="stage6RunningPct" class="mono">0%</span>
+        </div>
+      </div>
+
       <!-- Empty State before first run -->
       <div id="returnsEmptyState" class="card">
         <div class="card-section" style="text-align:center; padding:42px 20px;">
@@ -2164,7 +2304,7 @@ def compute(context):
             <button class="adj-btn" onclick="enterAdjustment(4)">↩ 调优 4. Positions</button>
             <button class="adj-btn" onclick="enterAdjustment(5)">↩ 调优 5. Orders</button>
             <a id="btnOpenReportHtml" href="#" target="_blank" class="adj-btn" style="text-decoration:none;border-color:#F5B7AE;color:#F5B7AE;">独立 report.html ↗</a>
-            <a id="btnDownloadCsv" href="#" target="_blank" class="adj-btn" style="text-decoration:none;">下载 daily_equity.csv ↓</a>
+            <a id="btnDownloadCsv" href="#" download="daily_equity.csv" class="adj-btn" style="text-decoration:none;">下载 daily_equity.csv ↓</a>
           </div>
         </div>
 
@@ -2503,9 +2643,19 @@ def compute(context):
         const stack = document.getElementById('toastStack');
         const el = document.createElement('div');
         el.className = 'toast-item' + (type ? ' ' + type : '');
-        el.textContent = msg;
+        const span = document.createElement('span');
+        span.textContent = msg;
+        const closeBtn = document.createElement('button');
+        closeBtn.className = 'toast-close';
+        closeBtn.type = 'button';
+        closeBtn.setAttribute('aria-label', '关闭提示');
+        closeBtn.textContent = '×';
+        closeBtn.onclick = () => el.remove();
+        el.appendChild(span);
+        el.appendChild(closeBtn);
         stack.appendChild(el);
         setTimeout(() => {
+          if (!el.parentNode) return;
           el.style.opacity = '0';
           el.style.transition = 'opacity 0.25s ease';
           setTimeout(() => el.remove(), 260);
@@ -2595,33 +2745,66 @@ def compute(context):
         const pqs = st.available_parquets || [];
         document.getElementById('stParquetCount').textContent = pqs.length + ' 个可用信号文件';
         populateDiscoveredParquetSelects(pqs);
+        populateDiscoveredStrategiesSelect(st.available_strategies || []);
 
         const now = new Date();
         const tStr = now.toTimeString().slice(0, 8);
         document.getElementById('dataSyncStatus').textContent = '已同步 (' + tStr + ')';
       }
 
+      function populateDiscoveredStrategiesSelect(strategies) {
+        const sel = document.getElementById('customStratQuickSelect');
+        if (!sel) return;
+        const prev = sel.value;
+        sel.innerHTML = '<option value="">-- 选择本地策略文件或下方上传/粘贴 (' + strategies.length + ') --</option>' +
+          strategies.map(s => '<option value="' + escapeHtml(s.path) + '">' + escapeHtml(s.label) + '</option>').join('');
+        if (prev && strategies.some(s => s.path === prev)) {
+          sel.value = prev;
+        }
+      }
+
       function populateDiscoveredParquetSelects(parquets) {
         const extSel = document.getElementById('extQuickSelect');
         const mlSel = document.getElementById('mlExistingParquet');
         const dlSel = document.getElementById('dlExistingParquet');
+        const currentExtPath = document.getElementById('extParquetPath').value.trim();
+        const prevExt = extSel.value || currentExtPath;
+        const prevMl = mlSel.value;
+        const prevDl = dlSel.value;
 
         extSel.innerHTML = '<option value="">-- 选择本地已发现的 Parquet 信号文件 (' + parquets.length + ' 个) --</option>' +
           parquets.map(p => '<option value="' + escapeHtml(p.path) + '" data-align="' + escapeHtml(p.default_align || 'inherit') + '">' + escapeHtml(p.label) + '</option>').join('');
+        if (prevExt && parquets.some(p => p.path === prevExt)) {
+          extSel.value = prevExt;
+        }
 
         const mlItems = parquets.filter(p => p.kind === 'ml' || p.kind === 'run');
         mlSel.innerHTML = '<option value="">-- 使用上方因子池在线合成 --</option>' +
           mlItems.map(p => '<option value="' + escapeHtml(p.path) + '">' + escapeHtml(p.label) + '</option>').join('');
+        if (prevMl && mlItems.some(p => p.path === prevMl)) {
+          mlSel.value = prevMl;
+        }
 
         const dlItems = parquets.filter(p => p.kind === 'dl' || p.kind === 'run');
         dlSel.innerHTML = '<option value="">-- 使用上方因子池在线合成 --</option>' +
           dlItems.map(p => '<option value="' + escapeHtml(p.path) + '">' + escapeHtml(p.label) + '</option>').join('');
+        if (prevDl && dlItems.some(p => p.path === prevDl)) {
+          dlSel.value = prevDl;
+        }
       }
+
+      window.syncExtQuickSelectWithPath = function () {
+        const pathVal = document.getElementById('extParquetPath').value.trim();
+        const sel = document.getElementById('extQuickSelect');
+        const match = Array.from(sel.options).find(o => o.value && o.value === pathVal);
+        sel.value = match ? match.value : '';
+      };
 
       window.onSelectDiscoveredParquet = function (val) {
         if (!val) return;
         document.getElementById('extParquetPath').value = val;
         const sel = document.getElementById('extQuickSelect');
+        sel.value = val;
         const opt = sel.options[sel.selectedIndex];
         const align = opt ? opt.getAttribute('data-align') : null;
         if (align) {
@@ -2763,15 +2946,36 @@ def compute(context):
         document.getElementById('mlTargetInput').value = lbl;
       };
 
+      let isSyncingPanels = false;
       window.syncDataPanels = async function (action) {
+        if (isSyncingPanels) return;
         const act = action || 'verify';
         const st = document.getElementById('dataSyncStatus');
-        st.textContent = act === 'verify' ? '校验加载中...' : '正在启动构建任务...';
+        const btnVerify = document.getElementById('btnVerifyPanels');
+        const btnRq = document.getElementById('btnRebuildRq');
+        const btnBr = document.getElementById('btnRebuildBarra');
         const rqPath = document.getElementById('rqPathInput').value.trim();
         const barraPath = document.getElementById('barraPathInput').value.trim();
 
-        if (state.backendOnline) {
-          try {
+        isSyncingPanels = true;
+        if (btnVerify) btnVerify.disabled = true;
+        if (btnRq) btnRq.disabled = true;
+        if (btnBr) btnBr.disabled = true;
+        const origVerifyTxt = btnVerify ? btnVerify.textContent : '校验 / 加载面板';
+        const t0 = Date.now();
+        const renderLoading = () => {
+          const sec = ((Date.now() - t0) / 1000).toFixed(1);
+          const msg = act === 'verify' ? ('加载双源面板中 (' + sec + 's)...') : ('正在启动构建任务 (' + sec + 's)...');
+          st.innerHTML = '<span class="spin-dot"></span>' + msg;
+          if (btnVerify && act === 'verify') {
+            btnVerify.textContent = '加载中 (' + sec + 's)...';
+          }
+        };
+        renderLoading();
+        const timer = setInterval(renderLoading, 300);
+
+        try {
+          if (state.backendOnline) {
             const res = await apiFetch('/api/stocks/closed-loop/reload', {
               method: 'POST',
               body: JSON.stringify({ rq_path: rqPath, barra_path: barraPath, action: act })
@@ -2781,16 +2985,27 @@ def compute(context):
             if (res.action_result && res.action_result.status === 'spawned') {
               showToast('已启动后台构建进程 PID=' + res.action_result.pid + ' (' + res.action_result.command + ')', 'ok');
             } else {
-              showToast('已完成 rq 与 barra 面板加载与 RiskView 挂载校验', 'ok');
+              const ms = res.action_result && res.action_result.elapsed_ms ? (' (' + (res.action_result.elapsed_ms / 1000).toFixed(1) + 's)') : '';
+              showToast('已完成 rq 与 barra 面板加载与 RiskView 挂载校验' + ms, 'ok');
             }
             return;
-          } catch (err) {
-            showToast('面板校验异常: ' + err.message, 'warn');
           }
+          const now = new Date();
+          st.textContent = '已校验 (' + now.toTimeString().slice(0, 8) + ')';
+          showToast('已完成 rq 与 barra 本地面板参数校验', 'ok');
+        } catch (err) {
+          st.textContent = '校验异常';
+          showToast('面板校验异常: ' + err.message, 'warn');
+        } finally {
+          clearInterval(timer);
+          isSyncingPanels = false;
+          if (btnVerify) {
+            btnVerify.disabled = false;
+            btnVerify.textContent = origVerifyTxt;
+          }
+          if (btnRq) btnRq.disabled = false;
+          if (btnBr) btnBr.disabled = false;
         }
-        const now = new Date();
-        st.textContent = '已校验 (' + now.toTimeString().slice(0, 8) + ')';
-        showToast('已完成 rq 与 barra 本地面板参数校验', 'ok');
       };
 
       window.saveDataAndNext = function () {
@@ -3537,11 +3752,68 @@ def compute(context):
          --------------------------------------------------------------------- */
       window.switchPosTab = function (tab) {
         state.posTab = tab;
-        document.getElementById('postab-qp').classList.toggle('active', tab === 'qp');
-        document.getElementById('postab-rule').classList.toggle('active', tab === 'rule');
-        document.getElementById('pospanel-qp').classList.toggle('hidden', tab !== 'qp');
-        document.getElementById('pospanel-rule').classList.toggle('hidden', tab !== 'rule');
+        ['qp', 'rule', 'custom'].forEach(t => {
+          const tb = document.getElementById('postab-' + t);
+          const pn = document.getElementById('pospanel-' + t);
+          if (tb) tb.classList.toggle('active', t === tab);
+          if (pn) pn.classList.toggle('hidden', t !== tab);
+        });
       };
+
+      window.onOptModeChange = function () {
+        const mode = document.getElementById('optModeSelect').value;
+        const isLp = mode === 'lp';
+        const raInput = document.getElementById('riskAversionInput');
+        const srCheck = document.getElementById('specificRiskCheck');
+        raInput.disabled = isLp;
+        srCheck.disabled = isLp;
+        if (isLp) {
+          raInput.dataset.prevVal = raInput.value;
+          raInput.value = '0';
+          srCheck.checked = false;
+        } else if (raInput.dataset.prevVal != null) {
+          raInput.value = raInput.dataset.prevVal;
+          srCheck.checked = true;
+        }
+      };
+
+      window.loadWorkspaceStrategyFile = async function (pathVal) {
+        if (!pathVal) return;
+        if (!state.backendOnline) {
+          showToast('离线模式下请使用本地文件上传或手动粘贴源码', 'warn');
+          return;
+        }
+        try {
+          const res = await apiFetch('/api/stocks/closed-loop/strategy-source?path=' + encodeURIComponent(pathVal));
+          document.getElementById('customStrategyCode').value = res.code || '';
+          showToast('已加载策略源码: ' + (res.path || pathVal), 'ok');
+        } catch (err) {
+          showToast('加载策略文件失败: ' + err.message, 'warn');
+        }
+      };
+
+      window.onUploadStrategyFile = function (inputEl) {
+        const file = inputEl && inputEl.files && inputEl.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = function (ev) {
+          document.getElementById('customStrategyCode').value = String(ev.target.result || '');
+          showToast('已读取本地策略文件: ' + file.name, 'ok');
+        };
+        reader.readAsText(file, 'utf-8');
+      };
+
+      function parseCustomStrategyConfigJson() {
+        const raw = (document.getElementById('customStrategyConfig').value || '').trim();
+        if (!raw) return {};
+        try {
+          const parsed = JSON.parse(raw);
+          return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
+        } catch (err) {
+          showToast('策略配置 JSON 格式错误，将使用空字典: ' + err.message, 'warn');
+          return {};
+        }
+      }
 
       window.toggleBenchProxyFields = function () {
         const mode = document.getElementById('benchModeSelect').value;
@@ -3596,12 +3868,13 @@ def compute(context):
         }).join('');
       }
 
-      /* Single-Day MOSEK / Convex QP Solve Diagnostic */
+      /* Single-Day MOSEK / Convex QP / LP / Custom StrategyBase Solve Diagnostic */
       window.runOneDaySolveDiagnostic = async function () {
-        const box = document.getElementById('oneDaySolveResultBox');
-        const btn = document.getElementById('testSolveDayBtn');
+        const isCustom = state.posTab === 'custom';
+        const box = document.getElementById(isCustom ? 'customSolveResultBox' : 'oneDaySolveResultBox');
+        const btn = document.getElementById(isCustom ? 'testCustomSolveBtn' : 'testSolveDayBtn');
         box.classList.remove('hidden');
-        box.innerHTML = '<span class="mono muted">正在调用 BarraPortfolioOptimizer.solve_one_day 进行单截面日求解诊断...</span>';
+        box.innerHTML = '<span class="mono muted"><span class="spin-dot"></span>正在执行单截面日求解诊断...</span>';
 
         const cfg = captureConfigSnapshot();
         if (state.backendOnline) {
@@ -3612,6 +3885,7 @@ def compute(context):
               body: JSON.stringify({
                 data: cfg.data,
                 positions: cfg.positions,
+                orders: cfg.orders,
                 signal_id: state.predictionSignal ? state.predictionSignal.signal_id : null
               })
             });
@@ -3645,6 +3919,40 @@ def compute(context):
       /* ---------------------------------------------------------------------
          10. STAGE 5: ORDERS & FULL-PIPELINE BACKTEST
          --------------------------------------------------------------------- */
+      window.onCashModeChange = function () {
+        const mode = document.getElementById('cashModeSelect').value;
+        const inp = document.getElementById('reserveCashInput');
+        const cur = parseFloat(inp.value);
+        if (!Number.isNaN(cur)) {
+          if (mode === 'cash_reserve' && cur > 0.45) {
+            inp.value = Math.max(0, 1.0 - cur).toFixed(2);
+          } else if (mode === 'invest_ratio' && cur <= 0.45) {
+            inp.value = Math.min(1.0, 1.0 - cur).toFixed(2);
+          }
+        }
+        updateCashHint();
+      };
+
+      function resolveInvestRatioFromUI() {
+        const mode = document.getElementById('cashModeSelect').value;
+        const raw = parseFloat(document.getElementById('reserveCashInput').value);
+        if (Number.isNaN(raw)) return 0.98;
+        if (mode === 'cash_reserve') {
+          return Math.max(0.05, Math.min(1.0, 1.0 - raw));
+        }
+        return Math.max(0.05, Math.min(1.0, raw));
+      }
+
+      window.updateCashHint = function () {
+        const inv = resolveInvestRatioFromUI();
+        const cashPct = ((1.0 - inv) * 100).toFixed(1);
+        const invPct = (inv * 100).toFixed(1);
+        const el = document.getElementById('cashSemanticsHint');
+        if (el) {
+          el.textContent = '当前设定: ' + invPct + '% 目标仓位 · 预留 ' + cashPct + '% 现金';
+        }
+      };
+
       window.onFeeModeChange = function () {
         const mode = document.querySelector('input[name="feeModeRadio"]:checked').value;
         document.getElementById('feeAsymmetricFields').classList.toggle('hidden', mode !== 'asymmetric');
@@ -3702,17 +4010,26 @@ def compute(context):
           predictions: {
             method: state.predTab,
             ext_parquet_path: document.getElementById('extParquetPath').value.trim(),
+            ext_align_override: document.getElementById('extAlignOverride').value,
             signal: state.predictionSignal ? { ...state.predictionSignal } : null
           },
           positions: {
             mode: state.posTab,
+            optimization_mode: document.getElementById('optModeSelect').value,
             solver_priority: document.getElementById('solverPriority').value.trim(),
             solver_threads: parseInt(document.getElementById('solverThreads').value, 10) || 1,
             allow_slack: document.getElementById('allowSlackCheck').checked,
             slack_penalty: parseFloat(document.getElementById('slackPenalty').value) || 1000,
-            risk_aversion: parseFloat(document.getElementById('riskAversionInput').value) || 0,
+            risk_aversion: document.getElementById('optModeSelect').value === 'lp'
+              ? 0
+              : (parseFloat(document.getElementById('riskAversionInput').value) || 0),
             turnover_penalty: parseFloat(document.getElementById('turnoverPenaltyInput').value) || 0,
-            include_specific_risk: document.getElementById('specificRiskCheck').checked,
+            include_specific_risk: document.getElementById('optModeSelect').value === 'lp'
+              ? false
+              : document.getElementById('specificRiskCheck').checked,
+            hysteresis_band: document.getElementById('hysteresisBandInput').value
+              ? (parseFloat(document.getElementById('hysteresisBandInput').value) || 0)
+              : 0,
             benchmark_mode: document.getElementById('benchModeSelect').value,
             proxy_rank_start: parseInt(document.getElementById('proxyRankStart').value, 10) || 301,
             proxy_rank_end: parseInt(document.getElementById('proxyRankEnd').value, 10) || 800,
@@ -3754,13 +4071,19 @@ def compute(context):
               max_single_weight: parseFloat(document.getElementById('ruleMaxSingleW').value) || 0.05,
               rebalance_buffer: parseFloat(document.getElementById('ruleRebalBuf').value) || 0.0002,
               industry_neutral: document.getElementById('ruleIndNeutralCheck').checked
+            },
+            custom: {
+              strategy_class: document.getElementById('customStrategyClass').value.trim(),
+              code: document.getElementById('customStrategyCode').value,
+              config: parseCustomStrategyConfigJson()
             }
           },
           orders: {
             exec_price: document.getElementById('execPriceSelect').value,
             price_basis: document.getElementById('priceBasisSelect').value,
             initial_capital: parseFloat(document.getElementById('initCapitalInput').value) || 10000000,
-            reserve_cash: parseFloat(document.getElementById('reserveCashInput').value) || 0.02,
+            invest_ratio: resolveInvestRatioFromUI(),
+            reserve_cash: resolveInvestRatioFromUI(),
             t_plus_1: document.getElementById('ruleT1Check').checked,
             lot_100: document.getElementById('ruleLotCheck').checked,
             block_suspended: document.getElementById('ruleSuspCheck').checked,
@@ -3780,6 +4103,29 @@ def compute(context):
       }
 
       let isRunningBacktest = false;
+      let activePollTimer = null;
+
+      function updateBacktestProgressUI(pct, label) {
+        const pFill = document.getElementById('btProgressFill');
+        const pLbl = document.getElementById('btProgressLabel');
+        const pPct = document.getElementById('btProgressPct');
+        const pctClamped = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+        if (pFill) pFill.style.width = pctClamped + '%';
+        if (pPct) pPct.textContent = pctClamped + '%';
+        if (pLbl) pLbl.textContent = label;
+
+        const s6Banner = document.getElementById('stage6RunningBanner');
+        const s6Lbl = document.getElementById('stage6RunningLabel');
+        const s6Pct = document.getElementById('stage6RunningPct');
+        if (s6Banner && isRunningBacktest) {
+          s6Banner.classList.remove('hidden');
+          if (s6Lbl) s6Lbl.textContent = label;
+          if (s6Pct) s6Pct.textContent = pctClamped + '%';
+        } else if (s6Banner) {
+          s6Banner.classList.add('hidden');
+        }
+      }
+
       window.executeFullBacktest = async function () {
         if (isRunningBacktest) return;
         const cfg = captureConfigSnapshot();
@@ -3798,63 +4144,80 @@ def compute(context):
         isRunningBacktest = true;
         const btn = document.getElementById('runBacktestBtn');
         btn.disabled = true;
+        btn.textContent = '回测任务运行中...';
         const pBox = document.getElementById('btProgressBox');
-        const pFill = document.getElementById('btProgressFill');
-        const pLbl = document.getElementById('btProgressLabel');
-        const pPct = document.getElementById('btProgressPct');
         pBox.classList.remove('hidden');
+        updateBacktestProgressUI(2, '正在提交异步回测任务...');
 
         if (state.backendOnline) {
-          pFill.style.width = '25%';
-          pPct.textContent = '25%';
-          pLbl.textContent = '1/3 正在桥接信号并构建目标组合权重 (Barra QP / 规则)...';
-          const animTimer = setInterval(() => {
-            const curW = parseInt(pFill.style.width, 10) || 25;
-            if (curW < 85) {
-              const nextW = curW + 12;
-              pFill.style.width = nextW + '%';
-              pPct.textContent = nextW + '%';
-              pLbl.textContent = nextW < 60
-                ? '2/3 正在求解逐日目标持仓权重...'
-                : '3/3 正在执行 Rust 股票状态机撮合与 v4 归因...';
-            }
-          }, 450);
-
           try {
-            const res = await apiFetch('/api/stocks/closed-loop/backtest', {
+            const accepted = await apiFetch('/api/stocks/closed-loop/backtest/start', {
               method: 'POST',
               body: JSON.stringify(cfg)
             });
-            clearInterval(animTimer);
-            pFill.style.width = '100%';
-            pPct.textContent = '100%';
-            pLbl.textContent = '回测完成 (耗时 ' + res.elapsed_sec + 's)';
+            const taskId = accepted.task_id;
+            updateBacktestProgressUI(4, '任务已启动 (' + taskId + ')，正在等待服务端进度推送...');
 
-            const newId = state.runs.length + 1;
-            res.id = newId;
-            state.runs.push(res);
-            state.currentRunId = newId;
+            await new Promise((resolve, reject) => {
+              if (activePollTimer) clearInterval(activePollTimer);
+              const pollOnce = async () => {
+                try {
+                  const snap = await apiFetch('/api/stocks/closed-loop/tasks/' + encodeURIComponent(taskId));
+                  const prog = snap.progress || {};
+                  const elapsedTxt = prog.elapsed_sec != null ? (' · 已耗时 ' + prog.elapsed_sec + 's') : '';
+                  const msg = (prog.stage || '正在执行回测...') + elapsedTxt;
+                  updateBacktestProgressUI(prog.pct || 5, msg);
 
-            renderStage5ExecSummary(res);
-            updateStepCompletionDots();
-            showToast('Run #' + newId + ' 全链路真实回测完成！', 'ok');
+                  if (snap.status === 'completed') {
+                    clearInterval(activePollTimer);
+                    activePollTimer = null;
+                    const res = snap.result;
+                    const newId = state.runs.length + 1;
+                    res.id = newId;
+                    state.runs.push(res);
+                    state.currentRunId = newId;
+
+                    isRunningBacktest = false;
+                    updateBacktestProgressUI(100, '回测完成 (耗时 ' + res.elapsed_sec + 's)');
+                    renderStage5ExecSummary(res);
+                    updateStepCompletionDots();
+                    // 无论用户当前停留在 Stage 5 还是已切换至 Stage 6，均自动重绘 Stage 6 看板
+                    renderReturnsView();
+                    showToast('Run #' + newId + ' 全链路真实回测完成！', 'ok');
+                    resolve(res);
+                  } else if (snap.status === 'failed') {
+                    clearInterval(activePollTimer);
+                    activePollTimer = null;
+                    reject(new Error(snap.error || '后台回测任务执行失败'));
+                  }
+                } catch (pollErr) {
+                  clearInterval(activePollTimer);
+                  activePollTimer = null;
+                  reject(pollErr);
+                }
+              };
+              pollOnce();
+              activePollTimer = setInterval(pollOnce, 600);
+            });
           } catch (err) {
-            clearInterval(animTimer);
-            pLbl.textContent = '回测失败: ' + err.message;
+            isRunningBacktest = false;
+            updateBacktestProgressUI(0, '回测失败: ' + err.message);
             showToast('回测执行失败: ' + err.message, 'warn');
           } finally {
             isRunningBacktest = false;
             btn.disabled = false;
+            btn.textContent = '运行全链路回测 (Execute Backtest)';
+            const s6Banner = document.getElementById('stage6RunningBanner');
+            if (s6Banner) s6Banner.classList.add('hidden');
           }
           return;
         }
 
         // Offline fallback simulation if backend is not running
-        pFill.style.width = '100%';
-        pPct.textContent = '100%';
-        pLbl.textContent = '离线仿真完成';
         isRunningBacktest = false;
+        updateBacktestProgressUI(100, '离线仿真完成');
         btn.disabled = false;
+        btn.textContent = '运行全链路回测 (Execute Backtest)';
         showToast('请启动 scripts/run_web.py 以执行真实 Rust 回测', 'warn');
       };
 
@@ -3901,6 +4264,7 @@ def compute(context):
         }
         if (cur.csvUrl) {
           csvBtn.href = state.apiBase + cur.csvUrl;
+          csvBtn.setAttribute('download', (cur.run_folder || ('run_' + cur.id)) + '_daily_equity.csv');
           csvBtn.classList.remove('hidden');
         }
 
@@ -4244,6 +4608,7 @@ def compute(context):
                 data: cfg.data,
                 factors: cfg.factors_meta || { pool: cfg.factors || [], current_postprocess: cfg.current_postprocess || [] },
                 predictions: cfg.predictions,
+                ext: cfg.ext,
                 positions: cfg.positions,
                 orders: cfg.orders
               })
@@ -4324,13 +4689,20 @@ def compute(context):
         document.getElementById('maxSingleW').value = '';
         document.getElementById('maxActiveW').value = '';
         document.getElementById('maxDailyTo').value = '';
+        document.getElementById('hysteresisBandInput').value = '';
         document.getElementById('industryDevInput').value = '';
+        document.getElementById('optModeSelect').value = 'qp';
+        onOptModeChange();
+        document.getElementById('cashModeSelect').value = 'invest_ratio';
+        document.getElementById('reserveCashInput').value = '0.98';
+        updateCashHint();
 
         ['extShaperCheck', 'extHorizonCheck', 'extAsymToCheck', 'extStressCheck'].forEach(id => {
           document.getElementById(id).checked = false;
         });
-        ['extShaperBody', 'extHorizonBody', 'extAsymToBody', 'extStressBody', 'signalReadyArea', 'execSummaryBox', 'btProgressBox', 'oneDaySolveResultBox'].forEach(id => {
-          document.getElementById(id).classList.add('hidden');
+        ['extShaperBody', 'extHorizonBody', 'extAsymToBody', 'extStressBody', 'signalReadyArea', 'execSummaryBox', 'btProgressBox', 'oneDaySolveResultBox', 'customSolveResultBox', 'stage6RunningBanner'].forEach(id => {
+          const el = document.getElementById(id);
+          if (el) el.classList.add('hidden');
         });
 
         document.getElementById('probeResultArea').innerHTML =

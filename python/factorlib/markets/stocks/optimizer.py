@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import contextlib
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from typing import Any
 
@@ -693,6 +693,7 @@ class ConvexOptimizerConfig:
     buy_hurdle: bool = True
     hurdle_penalty: float = 0.45
     asymmetric_trade_penalty: tuple[float, float] = (1.00, 0.45)
+    hysteresis_band: float = 0.0
     solver_priority: tuple[str, ...] = ("MOSEK", "CLARABEL", "OSQP")
     mosek_license_file: str | None = None
     slack_penalty: float = 1000.0
@@ -749,6 +750,8 @@ class ConvexOptimizerConfig:
             raise ValueError("optimizer.asymmetric_trade_penalty 必须为二元组 (buy, sell)")
         if min(float(trade_pen[0]), float(trade_pen[1])) < 0.0:
             raise ValueError("optimizer.asymmetric_trade_penalty 两个分量都必须 >= 0")
+        if float(self.hysteresis_band) < 0.0:
+            raise ValueError(f"optimizer.hysteresis_band 必须 >= 0, 实际 {self.hysteresis_band}")
         object.__setattr__(
             self, "asymmetric_trade_penalty", (float(trade_pen[0]), float(trade_pen[1]))
         )
@@ -1135,6 +1138,7 @@ class ConvexOptimizer:
         w = np.clip(np.where(np.isfinite(w), w, 0.0), 0.0, ctx.max_single)
         if np.any(ctx.mask_locked):
             w[ctx.mask_locked] = ctx.w_prev[ctx.mask_locked]
+        w = self._apply_hysteresis_band(ctx, w, cash)
         w = np.ascontiguousarray(w, dtype=np.float64)
         return OptimizerResult(
             weights=w,
@@ -1176,6 +1180,7 @@ class ConvexOptimizer:
                 if status in ("optimal", "optimal_inaccurate"):
                     cash = self._cash_value(variables, ctx)
                     weights = self._postprocess_weights(variables["w"].value, ctx)
+                    weights = self._apply_hysteresis_band(ctx, weights, cash)
                     tolerance = 1e-4
                     if level == 1 and not self._feasible_within_tolerance(
                         ctx, weights, cash, tol=tolerance
@@ -1206,6 +1211,43 @@ class ConvexOptimizer:
                     )
                 last_error = f"{solver}: status={status}"
         return self._fallback_result(ctx, reason=last_error, attempts=tuple(attempts))
+
+    def _apply_hysteresis_band(
+        self,
+        ctx: _SolveContext,
+        weights: np.ndarray,
+        cash: float,
+    ) -> np.ndarray:
+        """若启用 `hysteresis_band > 0`，将微幅调仓 (`|w - w_prev| < band`) 吸回旧持仓并重分配剩余权重。"""
+        band = float(self.cfg.hysteresis_band)
+        if band <= 0.0 or ctx.initial_build:
+            return weights
+        free = ~ctx.mask_locked
+        hold_mask = free & (np.abs(weights - ctx.w_prev) < band)
+        if not np.any(hold_mask):
+            return weights
+        trade_mask = free & (~hold_mask)
+        if not np.any(trade_mask):
+            return weights
+        out = weights.copy()
+        out[hold_mask] = np.clip(ctx.w_prev[hold_mask], 0.0, ctx.max_single)
+        target_total = max(0.0, 1.0 - float(cash))
+        fixed_sum = float(np.sum(out[~trade_mask]))
+        rem_target = target_total - fixed_sum
+        n_trade = int(np.count_nonzero(trade_mask))
+        if rem_target < -1e-6 or rem_target > n_trade * ctx.max_single + 1e-6:
+            return weights
+        rem_target = max(0.0, min(rem_target, n_trade * ctx.max_single))
+        pref = np.clip(weights[trade_mask], 0.0, None)
+        if float(np.sum(pref)) <= _EPS:
+            pref = np.ones(n_trade, dtype=np.float64)
+        out[trade_mask] = _allocate_with_bounds(
+            pref,
+            np.zeros(n_trade, dtype=np.float64),
+            np.full(n_trade, ctx.max_single, dtype=np.float64),
+            rem_target,
+        )
+        return np.ascontiguousarray(out, dtype=np.float64)
 
     def _solver_order(self) -> list[str]:
         """按配置优先级筛选当前环境已安装的 cvxpy 求解器。"""
@@ -1762,6 +1804,7 @@ class BarraPortfolioOptimizer:
         dates: Sequence[Any] | None = None,
         last_hold: np.ndarray | None = None,
         reserve_cash: float = 1.0,
+        progress_cb: Callable[[int, int, str], None] | None = None,
     ) -> np.ndarray:
         """逐日滚动求解目标权重矩阵 ``(T, N, order='F')``。
 
@@ -1850,6 +1893,8 @@ class BarraPortfolioOptimizer:
             )
             weights[t] = result.weights
             prev = result.weights
+            if progress_cb is not None:
+                progress_cb(t + 1, n_days, date_list[t][:10])
         return np.asfortranarray(weights, dtype=np.float64)
 
     def solve_one_day(

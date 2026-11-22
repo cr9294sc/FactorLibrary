@@ -16,7 +16,10 @@ import logging
 import math
 import subprocess
 import sys
+import threading
 import time
+import uuid
+from collections.abc import Callable, Mapping
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -47,6 +50,10 @@ from factorlib.markets.profile import PanelSpec
 from factorlib.markets.stocks.ares_bridge import BARRA_STYLE_FACTORS
 from factorlib.markets.stocks.backtest import run_stock_backtest_pipeline
 from factorlib.markets.stocks.bridge import BridgeAuditReport, SignalBridge
+from factorlib.markets.stocks.custom_strategy import (
+    run_custom_strategy_day,
+    run_custom_strategy_weights,
+)
 from factorlib.markets.stocks.optimizer import (
     BarraOptimizerConfig,
     BarraPortfolioOptimizer,
@@ -217,6 +224,22 @@ def _slice_panel(
     return sliced, sliced_scores, keep
 
 
+def _resolve_invest_ratio(ord_cfg: Mapping[str, Any]) -> float:
+    """无歧义解析目标仓位比例 `(0, 1]`。
+
+    优先读取显式 `invest_ratio`（如 `0.90` 表示 90% 仓位）；若仅提供旧版 `reserve_cash`，
+    则按 `<= 0.45` 视为留存现金 (`1 - v`)、`> 0.45` 视为目标仓位 (`v`) 兼容。
+    """
+    raw_ir = ord_cfg.get("invest_ratio")
+    if raw_ir not in (None, ""):
+        return max(0.05, min(1.0, float(raw_ir)))
+    raw_reserve = ord_cfg.get("reserve_cash")
+    if raw_reserve in (None, ""):
+        return 0.98
+    val_rc = float(raw_reserve)
+    return (1.0 - val_rc) if (0.0 <= val_rc <= 0.45) else max(0.05, min(1.0, val_rc))
+
+
 class StocksClosedLoopController:
     """A 股六阶闭环工作台后端控制器。"""
 
@@ -230,6 +253,9 @@ class StocksClosedLoopController:
         self._barra_path_loaded: Path | None = None
         self._signal_cache: dict[str, dict[str, Any]] = {}
         self._run_records: list[dict[str, Any]] = []
+        self._panel_lock = threading.Lock()
+        self._task_lock = threading.Lock()
+        self._tasks: dict[str, dict[str, Any]] = {}
 
     def _resolve_path(self, p_str: str | None, default_rel: str) -> Path:
         raw = (p_str or "").strip() or default_rel
@@ -341,38 +367,44 @@ class StocksClosedLoopController:
         barra_dir = self._resolve_path(barra_path, "data/derived/stocks/barra")
 
         if self.svc.force_synthetic:
-            syn = self.svc._ensure_market_loaded("stocks")
-            self._rq_panel = syn
-            self._barra_panel = syn
-            self._rq_path_loaded = rq_dir
-            self._barra_path_loaded = barra_dir
-            return syn, syn
-
-        if force_reload or self._rq_panel is None or self._rq_path_loaded != rq_dir:
-            if (rq_dir / "panel_daily.parquet").exists():
-                self._rq_panel = self.profile.load_panel(PanelSpec(version="rq", panel_dir=rq_dir))
+            with self._panel_lock:
+                syn = self.svc._ensure_market_loaded("stocks")
+                self._rq_panel = syn
+                self._barra_panel = syn
                 self._rq_path_loaded = rq_dir
-                # 同步刷新工作台 stocks catalog，确保词典包含全部真实字段
-                self.svc._panels["stocks"] = self._rq_panel
-                self.svc._panel_sources["stocks"] = "real"
-                self.svc._catalogs["stocks"] = FactorCatalog(
-                    panel_dir=rq_dir, panel=self._rq_panel, market="stocks"
-                )
-            else:
-                self._rq_panel = create_synthetic_stocks_panel(n_days=240, n_symbols=40, seed=108)
-                self._rq_path_loaded = rq_dir
-
-        if force_reload or self._barra_panel is None or self._barra_path_loaded != barra_dir:
-            if (barra_dir / "panel_daily.parquet").exists():
-                self._barra_panel = self.profile.load_panel(
-                    PanelSpec(version="barra", panel_dir=barra_dir)
-                )
                 self._barra_path_loaded = barra_dir
-            else:
-                self._barra_panel = self._rq_panel
-                self._barra_path_loaded = barra_dir
+                return syn, syn
 
-        return self._rq_panel, self._barra_panel
+        with self._panel_lock:
+            if force_reload or self._rq_panel is None or self._rq_path_loaded != rq_dir:
+                if (rq_dir / "panel_daily.parquet").exists():
+                    self._rq_panel = self.profile.load_panel(
+                        PanelSpec(version="rq", panel_dir=rq_dir)
+                    )
+                    self._rq_path_loaded = rq_dir
+                    # 同步刷新工作台 stocks catalog，确保词典包含全部真实字段
+                    self.svc._panels["stocks"] = self._rq_panel
+                    self.svc._panel_sources["stocks"] = "real"
+                    self.svc._catalogs["stocks"] = FactorCatalog(
+                        panel_dir=rq_dir, panel=self._rq_panel, market="stocks"
+                    )
+                else:
+                    self._rq_panel = create_synthetic_stocks_panel(
+                        n_days=240, n_symbols=40, seed=108
+                    )
+                    self._rq_path_loaded = rq_dir
+
+            if force_reload or self._barra_panel is None or self._barra_path_loaded != barra_dir:
+                if (barra_dir / "panel_daily.parquet").exists():
+                    self._barra_panel = self.profile.load_panel(
+                        PanelSpec(version="barra", panel_dir=barra_dir)
+                    )
+                    self._barra_path_loaded = barra_dir
+                else:
+                    self._barra_panel = self._rq_panel
+                    self._barra_path_loaded = barra_dir
+
+            return self._rq_panel, self._barra_panel
 
     def get_status(
         self,
@@ -452,6 +484,25 @@ class StocksClosedLoopController:
         mosek_lic = self.root / "configs" / "stocks" / "mosek.lic"
         solvers = list(available_cvxpy_solvers())
 
+        available_strategies: list[dict[str, str]] = []
+        strat_candidates = [
+            self.root / "local_backtest" / "strategy.py",
+            *sorted((self.root / "configs" / "stocks").glob("*strategy*.py")),
+        ]
+        for s_file in strat_candidates:
+            if s_file.is_file():
+                rel_s = (
+                    str(s_file.relative_to(self.root))
+                    if s_file.is_relative_to(self.root)
+                    else str(s_file)
+                )
+                available_strategies.append(
+                    {
+                        "label": rel_s,
+                        "path": rel_s,
+                    }
+                )
+
         return _sanitize_json_value(
             {
                 "status": "ok",
@@ -479,8 +530,27 @@ class StocksClosedLoopController:
                     "mosek_license_path": "configs/stocks/mosek.lic",
                 },
                 "available_parquets": available_parquets,
+                "available_strategies": available_strategies,
             }
         )
+
+    def read_strategy_source(self, path_str: str) -> dict[str, Any]:
+        """读取工作区内本地 StrategyBase Python 文件源码。"""
+        raw = (path_str or "").strip()
+        if not raw:
+            raise ValueError("策略文件路径不能为空")
+        p = Path(raw)
+        resolved = (p if p.is_absolute() else (self.root / p)).resolve()
+        root_resolved = self.root.resolve()
+        if not resolved.is_relative_to(root_resolved):
+            raise ValueError("禁止读取工作区目录之外的文件")
+        if not resolved.is_file():
+            raise ValueError(f"策略文件不存在: {raw}")
+        return {
+            "status": "ok",
+            "path": str(resolved.relative_to(root_resolved)),
+            "code": resolved.read_text(encoding="utf-8"),
+        }
 
     def reload_panels(self, body: dict[str, Any]) -> dict[str, Any]:
         """Stage 1: 校验并加载双源面板至内存，或触发后台面板构建脚本。"""
@@ -875,8 +945,10 @@ class StocksClosedLoopController:
         self,
         pos_cfg: dict[str, Any],
         barra_panel: Panel,
+        *,
+        invest_ratio: float = 0.98,
     ) -> BarraPortfolioOptimizer:
-        """从 Stage 4 前端零预设表单构建 `BarraPortfolioOptimizer`。
+        """从 Stage 4 前端零预设表单构建 `BarraPortfolioOptimizer`（支持 QP / 纯 LP 与 hysteresis_band）。
 
         严格遵循「留空即不限制、扩展模块未勾选即完全关闭」。
         """
@@ -955,28 +1027,39 @@ class StocksClosedLoopController:
             else {"enabled": False}
         )
 
+        to_pen = max(0.0, float(pos_cfg.get("turnover_penalty") or 0.0))
         asym_tuple = (
             (
                 max(0.0, float(asym_ext.get("buy_penalty", 1.0))),
                 max(0.0, float(asym_ext.get("sell_penalty", 0.45))),
             )
             if isinstance(asym_ext, dict)
-            else (1.0, 1.0)
+            else (to_pen, to_pen)
         )
         buy_hurdle_flag = (
             isinstance(asym_ext, dict) and float(asym_ext.get("buy_hurdle", 0.0)) > 0.0
         )
         hurdle_pen = float(asym_ext.get("buy_hurdle", 0.0)) if isinstance(asym_ext, dict) else 0.0
 
+        opt_mode = str(pos_cfg.get("optimization_mode") or "qp").strip().lower()
+        eff_risk_aversion = (
+            0.0 if opt_mode == "lp" else max(0.0, float(pos_cfg.get("risk_aversion") or 0.0))
+        )
+        eff_spec_risk = (
+            False if opt_mode == "lp" else bool(pos_cfg.get("include_specific_risk", True))
+        )
+        eff_cash_buffer_max = min(0.95, max(0.02, round(1.0 - float(invest_ratio), 6)))
+        hyst_band = max(0.0, float(pos_cfg.get("hysteresis_band") or 0.0))
+
         mosek_lic = self.root / "configs" / "stocks" / "mosek.lic"
         opt_raw: dict[str, Any] = {
             "benchmark_weight_mode": bench_mode,
             "proxy_rank_range": proxy_range,
             "alpha_scale": 1.0,
-            "risk_aversion": max(0.0, float(pos_cfg.get("risk_aversion") or 0.0)),
-            "turnover_penalty": max(0.0, float(pos_cfg.get("turnover_penalty") or 0.0)),
-            "include_specific_risk": bool(pos_cfg.get("include_specific_risk", True)),
-            "cash_buffer_max": 0.02,
+            "risk_aversion": eff_risk_aversion,
+            "turnover_penalty": to_pen,
+            "include_specific_risk": eff_spec_risk,
+            "cash_buffer_max": eff_cash_buffer_max,
             "max_single_weight": min(1.0, max(0.001, eff_max_single)),
             "max_active_weight": max(0.0, eff_max_active),
             "max_daily_turnover": max(0.001, eff_max_to),
@@ -994,6 +1077,7 @@ class StocksClosedLoopController:
             "buy_hurdle": buy_hurdle_flag,
             "hurdle_penalty": max(0.0, hurdle_pen),
             "asymmetric_trade_penalty": asym_tuple,
+            "hysteresis_band": hyst_band,
             "solver_priority": priority,
             "mosek_license_file": str(mosek_lic) if mosek_lic.exists() else None,
             "mosek_num_threads": max(1, int(pos_cfg.get("solver_threads") or 1)),
@@ -1018,9 +1102,12 @@ class StocksClosedLoopController:
         return BarraPortfolioOptimizer(opt_cfg, risk_store=risk_store)
 
     def solve_one_day_diagnostic(self, body: dict[str, Any]) -> dict[str, Any]:
-        """Stage 4: 单截面日 Barra 凸优化 (MOSEK / CLARABEL) 快速求解与约束满足度诊断。"""
+        """Stage 4: 单截面日 Barra 凸优化 (MOSEK / CLARABEL) 或自定义 StrategyBase 快速求解诊断。"""
         data_cfg = dict(body.get("data") or {})
         pos_cfg = dict(body.get("positions") or {})
+        ord_cfg = dict(body.get("orders") or {})
+        invest_ratio = _resolve_invest_ratio(ord_cfg)
+
         _, barra_panel = self._ensure_panels_loaded(
             rq_path=data_cfg.get("rq_path"),
             barra_path=data_cfg.get("barra_path"),
@@ -1034,7 +1121,7 @@ class StocksClosedLoopController:
         t_idx = sliced_panel.T - 1
         target_date = _iso_str(sliced_panel.dates[t_idx])
 
-        opt = self._build_barra_optimizer_from_ui(pos_cfg, sliced_panel)
+        opt = self._build_barra_optimizer_from_ui(pos_cfg, sliced_panel, invest_ratio=invest_ratio)
 
         # 取最新一日信号（若已生成预测信号则取该日信号，否则使用当日截面反转信号做求解测试）
         sig_id = body.get("signal_id")
@@ -1081,28 +1168,60 @@ class StocksClosedLoopController:
                 exp_cols.append(np.zeros(sliced_panel.N, dtype=np.float64))
         exposures = np.stack(exp_cols, axis=1) if exp_cols else None
 
-        ind_key = (
-            "barra_industry"
-            if "barra_industry" in sliced_panel.fields
-            else ("sector" if "sector" in sliced_panel.fields else None)
-        )
-        industry = sliced_panel.fields[ind_key][t_idx] if ind_key else None
-        is_susp = (
-            (sliced_panel.get_any_field("is_suspended")[t_idx] > 0.5)
-            if sliced_panel.has_any_field("is_suspended")
-            else np.zeros(sliced_panel.N, dtype=bool)
-        )
+        pos_mode = str(pos_cfg.get("mode") or "qp").strip().lower()
         t0 = time.perf_counter()
-        res = opt.solve_one_day(
-            alpha_1d,
-            exposures=exposures,
-            industry=industry,
-            mask_active=sliced_panel.mask[t_idx],
-            mask_suspend=is_susp,
-        )
-        solve_ms = (time.perf_counter() - t0) * 1000.0
+        if pos_mode == "custom":
+            custom_cfg = dict(pos_cfg.get("custom") or {})
+            code_str = str(custom_cfg.get("code") or "").strip()
+            strat_cls = str(custom_cfg.get("strategy_class") or "").strip() or None
+            strat_params = dict(custom_cfg.get("config") or {})
+            mosek_lic = self.root / "configs" / "stocks" / "mosek.lic"
+            w, cls_name = run_custom_strategy_day(
+                code_str,
+                sliced_panel,
+                alpha_1d,
+                t_idx,
+                strategy_class=strat_cls,
+                strategy_config=strat_params,
+                risk_store=getattr(opt, "risk_store", None),
+                mosek_license_file=mosek_lic,
+                invest_ratio=invest_ratio,
+            )
+            solve_ms = (time.perf_counter() - t0) * 1000.0
+            solver_used = f"StrategyBase:{cls_name}"
+            solve_status = "optimal"
+            fallback_level = 1
+            objective = float(np.dot(np.nan_to_num(alpha_1d, nan=0.0), w))
+            diagnostics: dict[str, Any] = {"strategy_class": cls_name, "invest_ratio": invest_ratio}
+        else:
+            ind_key = (
+                "barra_industry"
+                if "barra_industry" in sliced_panel.fields
+                else ("sector" if "sector" in sliced_panel.fields else None)
+            )
+            industry = sliced_panel.fields[ind_key][t_idx] if ind_key else None
+            is_susp = (
+                (sliced_panel.get_any_field("is_suspended")[t_idx] > 0.5)
+                if sliced_panel.has_any_field("is_suspended")
+                else np.zeros(sliced_panel.N, dtype=bool)
+            )
+            cash_buf = max(0.0, min(1.0 - invest_ratio, float(opt.cfg.cash_buffer_max)))
+            res = opt.solve_one_day(
+                alpha_1d,
+                exposures=exposures,
+                industry=industry,
+                mask_active=sliced_panel.mask[t_idx],
+                mask_suspend=is_susp,
+                cash_buffer=cash_buf,
+            )
+            solve_ms = (time.perf_counter() - t0) * 1000.0
+            w = np.asarray(res.weights, dtype=np.float64)
+            solver_used = res.solver_used
+            solve_status = res.status
+            fallback_level = res.fallback_level
+            objective = float(res.objective)
+            diagnostics = res.diagnostics
 
-        w = np.asarray(res.weights, dtype=np.float64)
         n_pos = int(np.sum(w > 1e-6))
         max_w = float(np.max(w)) if w.size else 0.0
         sum_w = float(np.sum(w))
@@ -1133,32 +1252,160 @@ class StocksClosedLoopController:
             {
                 "status": "ok",
                 "date": target_date,
-                "solver_used": res.solver_used,
-                "solve_status": res.status,
-                "fallback_level": res.fallback_level,
+                "solver_used": solver_used,
+                "solve_status": solve_status,
+                "fallback_level": fallback_level,
                 "solve_ms": round(solve_ms, 1),
                 "n_pos": n_pos,
                 "max_weight": round(max_w, 5),
                 "sum_weights": round(sum_w, 4),
-                "objective": round(float(res.objective), 6),
+                "objective": round(float(objective), 6),
                 "style_exposures": style_check,
-                "diagnostics": res.diagnostics,
+                "diagnostics": diagnostics,
             }
         )
 
-    def run_backtest(self, body: dict[str, Any]) -> dict[str, Any]:
+    def _resolve_extended_benchmark_returns(
+        self,
+        exec_panel: Panel,
+        rq_panel: Panel | None = None,
+    ) -> np.ndarray | None:
+        """解析并补齐基准日收益率 (T,)，自动使用 rq 000905.XSHG 延展 2025-07 之后的基准曲线。"""
+        T = exec_panel.T
+        if T == 0:
+            return None
+        iso_dates = [_iso_str(d) for d in exec_panel.dates]
+        bench_arr = np.full(T, np.nan, dtype=np.float64)
+
+        if exec_panel.has_any_field("bench_c2c"):
+            cand = exec_panel.get_any_field("bench_c2c")[:, 0]
+            ok = np.isfinite(cand)
+            bench_arr[ok] = cand[ok]
+        elif exec_panel.has_any_field("bench_ret"):
+            cand = exec_panel.get_any_field("bench_ret")[:, 0]
+            ok = np.isfinite(cand)
+            bench_arr[ok] = cand[ok]
+
+        # 优先使用 rq 原始指数行情中的 000905.XSHG 补齐 2025-07 之后的缺口
+        idx_pq = self.root / "data" / "raw" / "stocks" / "rq" / "benchmark" / "index_bar_1d.parquet"
+        if idx_pq.exists() and not np.all(np.isfinite(bench_arr)):
+            try:
+                df_idx = (
+                    pl.read_parquet(idx_pq)
+                    .filter(pl.col("order_book_id") == "000905.XSHG")
+                    .sort("trading_date")
+                )
+                ret_map: dict[str, float] = {}
+                prev_c: float | None = None
+                cols = set(df_idx.columns)
+                has_prev = "prev_close" in cols
+                sel_cols = (
+                    ["trading_date", "close", "prev_close"]
+                    if has_prev
+                    else ["trading_date", "close"]
+                )
+                for row in df_idx.select(sel_cols).iter_rows():
+                    td_s = _iso_str(row[0])
+                    cl = float(row[1]) if row[1] is not None else float("nan")
+                    pc = float(row[2]) if (has_prev and row[2] is not None) else prev_c
+                    if (
+                        np.isfinite(cl)
+                        and cl > 0.0
+                        and pc is not None
+                        and np.isfinite(pc)
+                        and pc > 0.0
+                    ):
+                        ret_map[td_s] = (cl / pc) - 1.0
+                    if np.isfinite(cl) and cl > 0.0:
+                        prev_c = cl
+                for i, d_s in enumerate(iso_dates):
+                    if not np.isfinite(bench_arr[i]) and d_s in ret_map:
+                        bench_arr[i] = ret_map[d_s]
+            except Exception:
+                pass
+
+        # 若仍存在缺口且已加载 rq_panel，尝试从 rq_panel 的 bench_ret 补齐
+        if (
+            rq_panel is not None
+            and rq_panel.has_any_field("bench_ret")
+            and not np.all(np.isfinite(bench_arr))
+        ):
+            try:
+                rq_dates = [_iso_str(d) for d in rq_panel.dates]
+                rq_b = rq_panel.get_any_field("bench_ret")[:, 0]
+                rq_map = {
+                    d: float(v) for d, v in zip(rq_dates, rq_b, strict=False) if np.isfinite(v)
+                }
+                for i, d_s in enumerate(iso_dates):
+                    if not np.isfinite(bench_arr[i]) and d_s in rq_map:
+                        bench_arr[i] = rq_map[d_s]
+            except Exception:
+                pass
+
+        # 极端尾部（如指数库尚缺最后 1~2 日）以截面等权市场日收益补齐，杜绝水平假死直线
+        if not np.all(np.isfinite(bench_arr)):
+            close_key = (
+                "close_hfq"
+                if exec_panel.has_any_field("close_hfq")
+                else ("close_adj" if exec_panel.has_any_field("close_adj") else None)
+            )
+            if close_key is not None and T >= 2:
+                c_mat = exec_panel.get_any_field(close_key)
+                for i in range(1, T):
+                    if not np.isfinite(bench_arr[i]):
+                        ok = (
+                            exec_panel.mask[i]
+                            & np.isfinite(c_mat[i])
+                            & np.isfinite(c_mat[i - 1])
+                            & (c_mat[i - 1] > 0.0)
+                        )
+                        if int(np.sum(ok)) >= 10:
+                            r_vec = (c_mat[i, ok] / c_mat[i - 1, ok]) - 1.0
+                            r_vec = r_vec[np.abs(r_vec) <= 0.25]
+                            if r_vec.size > 0:
+                                bench_arr[i] = float(np.mean(r_vec))
+
+        return bench_arr if np.any(np.isfinite(bench_arr)) else None
+
+    def run_backtest(
+        self,
+        body: dict[str, Any],
+        *,
+        progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
         """Stage 5 & Stage 6: 执行全链路 A 股回测（Data → Factors → Predictions → Positions → Rust Orders → Returns）。"""
         t_start = time.perf_counter()
         data_cfg = dict(body.get("data") or {})
         pos_cfg = dict(body.get("positions") or {})
         ord_cfg = dict(body.get("orders") or {})
 
-        _, barra_panel = self._ensure_panels_loaded(
+        def _report(
+            pct: float,
+            stage: str,
+            current_day: int = 0,
+            total_days: int = 0,
+            current_date: str = "",
+        ) -> None:
+            if progress_cb is not None:
+                progress_cb(
+                    {
+                        "pct": round(float(pct), 1),
+                        "stage": stage,
+                        "current_day": int(current_day),
+                        "total_days": int(total_days),
+                        "current_date": current_date,
+                        "elapsed_sec": round(time.perf_counter() - t_start, 1),
+                    }
+                )
+
+        _report(2.0, "正在校验并加载双源面板...")
+        rq_panel, barra_panel = self._ensure_panels_loaded(
             rq_path=data_cfg.get("rq_path"),
             barra_path=data_cfg.get("barra_path"),
         )
 
         # 1. 获取或现场合成 Stage 3 预测信号
+        _report(6.0, "正在准备 / 投影 Stage 3 预测信号...")
         sig_id = body.get("signal_id")
         if sig_id and sig_id in self._signal_cache:
             sig_entry = self._signal_cache[sig_id]
@@ -1179,18 +1426,68 @@ class StocksClosedLoopController:
         )
         assert exec_scores is not None
 
+        # 解析撮合窗口与复权口径（同时用于 custom StrategyBase 持仓漂移）
+        raw_exec_price = str(ord_cfg.get("exec_price") or "vwap_open_30m_adj").strip()
+        price_basis = str(ord_cfg.get("price_basis") or "hfq").strip().lower()
+        if price_basis not in ("hfq", "raw"):
+            price_basis = "hfq"
+        if "open" in raw_exec_price and "vwap" not in raw_exec_price:
+            entry_window = "open"
+        else:
+            entry_window = (
+                "vwap_open_30m"
+                if (
+                    exec_panel.has_any_field("vwap_open_30m_adj")
+                    or exec_panel.has_any_field("vwap_open_30m_raw")
+                )
+                else "open"
+            )
+
         # 3. Stage 4: 构建组合目标权重矩阵 W (T x N)
         pos_mode = str(pos_cfg.get("mode") or "qp").strip().lower()
-        raw_reserve = ord_cfg.get("reserve_cash")
-        # 兼容两种用户输入习惯：若输入 0.02 (<= 0.45) 表示保留 2% 现金即仓位系数 0.98；若输入 0.90 (> 0.45) 表示 90% 仓位系数
-        val_rc = float(raw_reserve) if raw_reserve not in (None, "") else 0.98
-        eff_invest_ratio = (1.0 - val_rc) if (0.0 <= val_rc < 0.45) else max(0.5, min(1.0, val_rc))
+        eff_invest_ratio = _resolve_invest_ratio(ord_cfg)
+        custom_cls_used = ""
 
-        if pos_mode == "qp":
-            # 若面板无 Barra 风格字段（如合成面板），自动降级使用 force_numpy 或分位模式
+        def _day_progress(day_idx: int, total_days: int, day_str: str) -> None:
+            pct = 10.0 + 75.0 * (float(day_idx) / float(max(1, total_days)))
+            _report(
+                pct,
+                f"正在求解目标组合 {day_str} [{day_idx}/{total_days}]...",
+                current_day=day_idx,
+                total_days=total_days,
+                current_date=day_str,
+            )
+
+        _report(10.0, f"开始构建组合目标权重 (模式: {pos_mode}, {exec_panel.T} 个交易日)...")
+        if pos_mode == "custom":
+            custom_cfg = dict(pos_cfg.get("custom") or {})
+            code_str = str(custom_cfg.get("code") or "").strip()
+            strat_cls = str(custom_cfg.get("strategy_class") or "").strip() or None
+            strat_params = dict(custom_cfg.get("config") or {})
+            opt_rs = self._build_barra_optimizer_from_ui(
+                pos_cfg, exec_panel, invest_ratio=eff_invest_ratio
+            )
+            mosek_lic = self.root / "configs" / "stocks" / "mosek.lic"
+            weights, custom_cls_used = run_custom_strategy_weights(
+                code_str,
+                exec_panel,
+                exec_scores,
+                strategy_class=strat_cls,
+                strategy_config=strat_params,
+                risk_store=getattr(opt_rs, "risk_store", None),
+                mosek_license_file=mosek_lic,
+                invest_ratio=eff_invest_ratio,
+                price_basis=price_basis,
+                entry_window=entry_window,
+                progress_cb=_day_progress,
+            )
+        elif pos_mode == "qp":
+            # 若面板无 Barra 风格字段（如合成面板），自动降级使用分位模式
             has_barra = any(f"barra_{s.lower()}" in exec_panel.fields for s in BARRA_STYLE_FACTORS)
             if has_barra:
-                opt = self._build_barra_optimizer_from_ui(pos_cfg, exec_panel)
+                opt = self._build_barra_optimizer_from_ui(
+                    pos_cfg, exec_panel, invest_ratio=eff_invest_ratio
+                )
                 fr = None
                 if getattr(opt, "risk_store", None) is not None:
                     try:
@@ -1203,6 +1500,7 @@ class StocksClosedLoopController:
                     factor_returns=fr,
                     dates=list(exec_panel.dates),
                     reserve_cash=eff_invest_ratio,
+                    progress_cb=_day_progress,
                 )
             else:
                 max_sw = float(pos_cfg.get("max_single_weight") or 0.05)
@@ -1253,22 +1551,8 @@ class StocksClosedLoopController:
         weights = np.asfortranarray(np.asarray(weights, dtype=np.float64), dtype=np.float64)
 
         # 4. Stage 5: Rust 状态机撮合执行
-        raw_exec_price = str(ord_cfg.get("exec_price") or "vwap_open_30m_adj").strip()
-        price_basis = str(ord_cfg.get("price_basis") or "hfq").strip().lower()
-        if price_basis not in ("hfq", "raw"):
-            price_basis = "hfq"
-
-        if "open" in raw_exec_price and "vwap" not in raw_exec_price:
-            entry_window = "open"
-        else:
-            entry_window = (
-                "vwap_open_30m"
-                if (
-                    exec_panel.has_any_field("vwap_open_30m_adj")
-                    or exec_panel.has_any_field("vwap_open_30m_raw")
-                )
-                else "open"
-            )
+        _report(88.0, "正在执行 Rust 股票状态机撮合与交易成本核算...", exec_panel.T, exec_panel.T)
+        ext_bench = self._resolve_extended_benchmark_returns(exec_panel, rq_panel=rq_panel)
 
         init_cash = max(10000.0, float(ord_cfg.get("initial_capital") or 10000000.0))
         t_plus_1 = bool(ord_cfg.get("t_plus_1", True))
@@ -1321,13 +1605,17 @@ class StocksClosedLoopController:
             weights,
             config=bt_cfg,
             fees=fees_cfg,
+            benchmark_returns=ext_bench,
             respect_lot_size=lot_100,
             block_suspended=block_susp,
             block_limit=block_lim,
         )
 
         # 5. 计算 v4 分层统计、风格暴露与分年表现
-        v4_stats = evaluate_factor_v4_stats(exec_scores, exec_panel, n_quantiles=5)
+        _report(94.0, "正在计算 v4 五分位分层与 Barra 风险归因...", exec_panel.T, exec_panel.T)
+        v4_stats = evaluate_factor_v4_stats(
+            exec_scores, exec_panel, n_quantiles=5, benchmark_rets=ext_bench
+        )
         sum_metrics = summary_dict(bt_res)
 
         # 落盘至 runs/stocks_bt_YYYYMMDD_HHMMSS/
@@ -1442,11 +1730,18 @@ class StocksClosedLoopController:
         running_peak = np.maximum.accumulate(np.maximum(nav_arr, 1e-8))
         dd_arr = (nav_arr / running_peak) - 1.0
 
-        # 五分位年化收益 (G1 ~ G5)
-        grp_stats = (v4_stats.get("group_analysis") or {}).get("groups") or []
+        # 五分位年化收益 (G1 ~ G5) — 正确读取 v4_stats.group_analysis.summary["G1".."G5"]
+        ga = v4_stats.get("group_analysis") or {}
+        grp_summary = ga.get("summary")
         quantiles_5: list[float] = []
-        for g in grp_stats[:5]:
-            quantiles_5.append(round(float(g.get("annual_return") or 0.0), 4))
+        if isinstance(grp_summary, dict) and grp_summary:
+            for q in range(1, 6):
+                g_info = grp_summary.get(f"G{q}") or {}
+                quantiles_5.append(round(float(g_info.get("annual_return") or 0.0), 4))
+        else:
+            grp_stats = ga.get("groups") or []
+            for g in grp_stats[:5]:
+                quantiles_5.append(round(float(g.get("annual_return") or 0.0), 4))
         while len(quantiles_5) < 5:
             quantiles_5.append(0.0)
 
@@ -1516,6 +1811,17 @@ class StocksClosedLoopController:
             encoding="utf-8",
         )
 
+        opt_mode_lbl = str(pos_cfg.get("optimization_mode") or "qp").strip().upper()
+        if pos_mode == "custom":
+            pos_summary = f"自定义 StrategyBase ({custom_cls_used or 'Strategy'})"
+        elif pos_mode == "qp":
+            pos_summary = (
+                f"Barra {opt_mode_lbl} (λ={0 if opt_mode_lbl == 'LP' else pos_cfg.get('risk_aversion', 0)}, "
+                f"γ={pos_cfg.get('turnover_penalty', 0)})"
+            )
+        else:
+            pos_summary = f"规则: {(pos_cfg.get('rule') or {}).get('method', 'quantile')}({(pos_cfg.get('rule') or {}).get('param_n', 10)})"
+
         elapsed_sec = round(time.perf_counter() - t_start, 2)
         record = {
             "status": "ok",
@@ -1524,11 +1830,7 @@ class StocksClosedLoopController:
             "timestamp": datetime.now().strftime("%H:%M:%S"),
             "elapsed_sec": elapsed_sec,
             "signalSummary": sig_entry["source"],
-            "posSummary": (
-                f"Barra QP (λ={pos_cfg.get('risk_aversion', 0)}, γ={pos_cfg.get('turnover_penalty', 0)})"
-                if pos_mode == "qp"
-                else f"规则: {(pos_cfg.get('rule') or {}).get('method', 'quantile')}({(pos_cfg.get('rule') or {}).get('param_n', 10)})"
-            ),
+            "posSummary": pos_summary,
             "feeSummary": f"{fee_mode} ({flat_rate * 10000:.0f}bps)"
             if fee_mode == "flat"
             else f"asymmetric ({comm_bps}+{stamp_bps}bps)",
@@ -1573,7 +1875,59 @@ class StocksClosedLoopController:
             "config": body,
         }
         self._run_records.append(record)
+        _report(100.0, f"回测完成 (耗时 {elapsed_sec}s)", exec_panel.T, exec_panel.T)
         return _sanitize_json_value(record)
+
+    def start_backtest_task(self, body: dict[str, Any]) -> dict[str, Any]:
+        """异步派发后台线程执行全链路回测，立即返回 `task_id` 避免阻塞 FastAPI 事件循环。"""
+        task_id = f"bt_task_{uuid.uuid4().hex[:12]}"
+        with self._task_lock:
+            self._tasks[task_id] = {
+                "task_id": task_id,
+                "status": "running",
+                "progress": {
+                    "pct": 0.0,
+                    "stage": "任务已入队，准备启动...",
+                    "current_day": 0,
+                    "total_days": 0,
+                    "current_date": "",
+                    "elapsed_sec": 0.0,
+                },
+                "result": None,
+                "error": None,
+                "created_at": datetime.now().isoformat(timespec="seconds"),
+            }
+
+        def _on_progress(prog: dict[str, Any]) -> None:
+            with self._task_lock:
+                if task_id in self._tasks:
+                    self._tasks[task_id]["progress"] = prog
+
+        def _worker() -> None:
+            try:
+                res = self.run_backtest(body, progress_cb=_on_progress)
+                with self._task_lock:
+                    if task_id in self._tasks:
+                        self._tasks[task_id]["status"] = "completed"
+                        self._tasks[task_id]["result"] = res
+            except Exception as exc:  # noqa: BLE001 - 捕获全链路异常回传前端
+                logger.exception("后台闭环回测任务 %s 失败: %s", task_id, exc)
+                with self._task_lock:
+                    if task_id in self._tasks:
+                        self._tasks[task_id]["status"] = "failed"
+                        self._tasks[task_id]["error"] = str(exc)
+
+        th = threading.Thread(target=_worker, name=f"stocks-{task_id}", daemon=True)
+        th.start()
+        return {"status": "accepted", "task_id": task_id}
+
+    def get_task_status(self, task_id: str) -> dict[str, Any] | None:
+        """查询异步回测任务的实时进度与完成结果。"""
+        with self._task_lock:
+            t = self._tasks.get(task_id)
+            if t is None:
+                return None
+            return _sanitize_json_value(dict(t))
 
     def get_run_csv_path(self, run_folder: str) -> Path | None:
         safe_name = Path(run_folder).name
@@ -1594,12 +1948,23 @@ class StocksClosedLoopController:
         else:
             factors_cfg = {"pool": [], "current_postprocess": []}
         pred_cfg = dict(body.get("predictions") or {})
+        ext_cfg = dict(body.get("ext") or {})
         pos_cfg = dict(body.get("positions") or {})
         ord_cfg = dict(body.get("orders") or {})
 
-        raw_reserve = ord_cfg.get("reserve_cash")
-        val_rc = float(raw_reserve) if raw_reserve not in (None, "") else 0.98
-        eff_invest_ratio = (1.0 - val_rc) if (0.0 <= val_rc < 0.45) else max(0.5, min(1.0, val_rc))
+        eff_invest_ratio = _resolve_invest_ratio(ord_cfg)
+
+        bridge_align = str(data_cfg.get("bridge_alignment") or "T_close").strip()
+        align_ov = str(
+            pred_cfg.get("ext_align_override") or ext_cfg.get("align_override") or "inherit"
+        ).strip()
+        eff_align = (
+            align_ov
+            if (pred_cfg.get("method") == "ext" and align_ov not in ("", "inherit"))
+            else bridge_align
+        )
+
+        ext_parquet_path = pred_cfg.get("ext_parquet_path") or ext_cfg.get("parquet_path")
 
         style_overrides = {
             str(s["factor"]).upper(): float(s["bound"])
@@ -1612,6 +1977,8 @@ class StocksClosedLoopController:
         horizon = exts.get("horizon") or {}
         asym = exts.get("asymmetric_trade_penalty") or {}
         stress = exts.get("adaptive_stress_guard") or {}
+        opt_mode = str(pos_cfg.get("optimization_mode") or "qp").strip().lower()
+        hyst_band = max(0.0, float(pos_cfg.get("hysteresis_band") or 0.0))
 
         strategy_dict: dict[str, Any] = {
             "h_max": float(pos_cfg.get("max_single_weight") or 0.03),
@@ -1640,15 +2007,16 @@ class StocksClosedLoopController:
             "hurdle_penalty": float(asym.get("buy_hurdle", 0.002)),
         }
 
+        pos_mode = str(pos_cfg.get("mode") or "qp").strip().lower()
         bt_yaml_obj: dict[str, Any] = {
             "dataset": "barra",
             "signal_bridge": {
                 "enabled": True,
                 "source_dataset": "external_parquet" if pred_cfg.get("method") == "ext" else "rq",
-                "external_signal_path": pred_cfg.get("ext_parquet_path")
+                "external_signal_path": ext_parquet_path
                 if pred_cfg.get("method") == "ext"
                 else None,
-                "input_signal_alignment": data_cfg.get("bridge_alignment", "T_close"),
+                "input_signal_alignment": eff_align,
                 "min_symbol_match_ratio": float(data_cfg.get("min_symbol_match_ratio", 0.90)),
             },
             "timeline": {
@@ -1659,7 +2027,10 @@ class StocksClosedLoopController:
                 "init_cash": float(ord_cfg.get("initial_capital") or 10000000.0),
             },
             "portfolio": {
-                "mode": "barra_qp" if pos_cfg.get("mode") == "qp" else "quantile",
+                "mode": "barra_qp"
+                if pos_mode == "qp"
+                else ("custom_strategy" if pos_mode == "custom" else "quantile"),
+                "optimization_mode": opt_mode,
                 "top_quantile": 1.0
                 / float(max(2, int((pos_cfg.get("rule") or {}).get("param_n", 10)))),
                 "industry_neutral": bool(
@@ -1670,6 +2041,7 @@ class StocksClosedLoopController:
                 "rebalance_buffer": float(
                     (pos_cfg.get("rule") or {}).get("rebalance_buffer", 0.0002)
                 ),
+                "hysteresis_band": hyst_band,
                 "long_only": True,
                 "optimizer": {
                     "barra_config": "./configs/stocks/barra.yaml",
@@ -1682,15 +2054,20 @@ class StocksClosedLoopController:
                     else None,
                     "objective": {
                         "alpha_scale": 1.0,
-                        "risk_aversion": float(pos_cfg.get("risk_aversion") or 0.0),
+                        "risk_aversion": 0.0
+                        if opt_mode == "lp"
+                        else float(pos_cfg.get("risk_aversion") or 0.0),
                         "turnover_penalty": float(pos_cfg.get("turnover_penalty") or 0.0),
-                        "include_specific_risk": bool(pos_cfg.get("include_specific_risk", True)),
+                        "include_specific_risk": False
+                        if opt_mode == "lp"
+                        else bool(pos_cfg.get("include_specific_risk", True)),
                     },
                     "constraints": {
                         "cash_buffer_max": round(1.0 - eff_invest_ratio, 4),
                         "max_single_weight": pos_cfg.get("max_single_weight"),
                         "max_active_weight": pos_cfg.get("max_active_weight"),
                         "max_daily_turnover": pos_cfg.get("max_daily_turnover"),
+                        "hysteresis_band": hyst_band,
                         "style_deviation_default": 10.0,
                         "style_deviation_overrides": style_overrides,
                         "industry_deviation": pos_cfg.get("industry_deviation"),
@@ -1761,15 +2138,15 @@ class StocksClosedLoopController:
         ]
         pp_arg = ",".join(pp_tokens) if pp_tokens else "minimal"
         cli_parts = [".venv/bin/python scripts/run_stocks_backtest.py"]
-        if pred_cfg.get("method") == "ext" and pred_cfg.get("ext_parquet_path"):
-            cli_parts.append(f'--signal "{pred_cfg["ext_parquet_path"]}"')
+        if pred_cfg.get("method") == "ext" and ext_parquet_path:
+            cli_parts.append(f'--signal "{ext_parquet_path}"')
         elif pool:
             cli_parts.append(f'--factor "{pool[0].get("code", "-ts_sum(c2c_ret, 5)")}"')
             cli_parts.append(f'--postprocess "{pp_arg}"')
         else:
             cli_parts.append('--factor "-ts_sum(c2c_ret, 5)"')
-        cli_parts.append(f"--mode {'barra_qp' if pos_cfg.get('mode') == 'qp' else 'quantile'}")
-        cli_parts.append(f"--align {data_cfg.get('bridge_alignment', 'T_close')}")
+        cli_parts.append(f"--mode {'barra_qp' if pos_mode == 'qp' else 'quantile'}")
+        cli_parts.append(f"--align {eff_align}")
         if data_cfg.get("start_date"):
             cli_parts.append(f"--start-date {data_cfg['start_date']}")
         if data_cfg.get("end_date"):
@@ -1783,23 +2160,28 @@ class StocksClosedLoopController:
 
         # 生成 factorsim 兼容 strategy.py
         strategy_py_str = ""
-        try:
-            bt_backtest_raw = {
-                "start_ds": str(data_cfg.get("start_date") or "2024-01-01").replace("-", ""),
-                "end_ds": str(data_cfg.get("end_date") or "2026-11-10").replace("-", ""),
-                "init_cash": float(ord_cfg.get("initial_capital") or 10000000.0),
-                "reserve_cash": eff_invest_ratio,
-                "fee_rate": float(ord_cfg.get("flat_fee_rate") or 0.003),
-            }
-            resolved_params = resolve_strategy_params(strategy_dict, bt_backtest_raw)
-            strategy_py_str = render_factorsim_strategy(resolved_params)
-            fsim_cfg = render_factorsim_config(resolved_params, bt_backtest_raw)
-            fsim_cfg_yaml = yaml.safe_dump(
-                fsim_cfg, allow_unicode=True, sort_keys=False, default_flow_style=False
-            )
-        except Exception as exc:
-            strategy_py_str = f"# strategy.py 导出提示: {exc}"
+        custom_code_str = str((pos_cfg.get("custom") or {}).get("code") or "").strip()
+        if pos_mode == "custom" and custom_code_str:
+            strategy_py_str = custom_code_str
             fsim_cfg_yaml = ""
+        else:
+            try:
+                bt_backtest_raw = {
+                    "start_ds": str(data_cfg.get("start_date") or "2024-01-01").replace("-", ""),
+                    "end_ds": str(data_cfg.get("end_date") or "2026-11-10").replace("-", ""),
+                    "init_cash": float(ord_cfg.get("initial_capital") or 10000000.0),
+                    "reserve_cash": eff_invest_ratio,
+                    "fee_rate": float(ord_cfg.get("flat_fee_rate") or 0.003),
+                }
+                resolved_params = resolve_strategy_params(strategy_dict, bt_backtest_raw)
+                strategy_py_str = render_factorsim_strategy(resolved_params)
+                fsim_cfg = render_factorsim_config(resolved_params, bt_backtest_raw)
+                fsim_cfg_yaml = yaml.safe_dump(
+                    fsim_cfg, allow_unicode=True, sort_keys=False, default_flow_style=False
+                )
+            except Exception as exc:
+                strategy_py_str = f"# strategy.py 导出提示: {exc}"
+                fsim_cfg_yaml = ""
 
         return _sanitize_json_value(
             {

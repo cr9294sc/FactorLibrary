@@ -297,21 +297,51 @@ def compute_idiosyncratic_forward_labels(
 def _load_benchmark_series(
     benchmark_csv: Path | None,
     dates_int: np.ndarray,
+    *,
+    fallback_rq_index_parquet: Path | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """从独立基准 CSV (``ts_code,trade_date,close``) 构建 ``bench_fwd_close_1`` 与 ``bench_c2c``。"""
+    """从独立基准 CSV (``ts_code,trade_date,close``) 构建 ``bench_fwd_close_1`` 与 ``bench_c2c``。
+    若 CSV 末尾日期早于面板截止日，自动从 ``rq/benchmark/index_bar_1d.parquet`` 的 ``000905.XSHG`` 补齐缺口。
+    """
     T = len(dates_int)
     bench_fwd_close_1 = np.full(T, np.nan, dtype=np.float64)
     bench_c2c = np.full(T, np.nan, dtype=np.float64)
-    if benchmark_csv is None or not Path(benchmark_csv).exists():
-        return bench_fwd_close_1, bench_c2c
-
-    df = pl.read_csv(benchmark_csv)
-    date_col = "trade_date" if "trade_date" in df.columns else "trading_date"
     close_map: dict[int, float] = {}
-    for td, cl in df.select([date_col, "close"]).iter_rows():
-        if td is None or cl is None:
-            continue
-        close_map[_date_to_yyyymmdd_int(td)] = float(cl)
+
+    if fallback_rq_index_parquet is None and benchmark_csv is not None:
+        # 尝试推断同工作区 data/raw/stocks/rq/benchmark/index_bar_1d.parquet
+        cand_pq = (
+            Path(benchmark_csv).resolve().parent.parent
+            / "rq"
+            / "benchmark"
+            / "index_bar_1d.parquet"
+        )
+        if cand_pq.exists():
+            fallback_rq_index_parquet = cand_pq
+
+    if fallback_rq_index_parquet is not None and Path(fallback_rq_index_parquet).exists():
+        try:
+            df_pq = pl.read_parquet(fallback_rq_index_parquet).filter(
+                pl.col("order_book_id") == "000905.XSHG"
+            )
+            date_col = "trading_date" if "trading_date" in df_pq.columns else "trade_date"
+            for td, cl in df_pq.select([date_col, "close"]).iter_rows():
+                if td is None or cl is None:
+                    continue
+                close_map[_date_to_yyyymmdd_int(td)] = float(cl)
+        except Exception:
+            pass
+
+    if benchmark_csv is not None and Path(benchmark_csv).exists():
+        df = pl.read_csv(benchmark_csv)
+        date_col = "trade_date" if "trade_date" in df.columns else "trading_date"
+        for td, cl in df.select([date_col, "close"]).iter_rows():
+            if td is None or cl is None:
+                continue
+            close_map[_date_to_yyyymmdd_int(td)] = float(cl)
+
+    if not close_map:
+        return bench_fwd_close_1, bench_c2c
 
     b_close = np.array([close_map.get(int(d), np.nan) for d in dates_int], dtype=np.float64)
     if T >= 2:

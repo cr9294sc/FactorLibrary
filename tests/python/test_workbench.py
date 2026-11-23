@@ -698,3 +698,124 @@ class PatientRebalancer(StrategyBase):
     assert 'id="optModeSelect"' in html
     assert 'id="hysteresisBandInput"' in html
     assert "/api/stocks/closed-loop/backtest/start" in html
+    assert 'id="customStrategyConfigStatus"' in html
+    assert "validateCustomStrategyConfigJson" in html
+    assert 'id="feeCardAsymmetric"' in html
+    assert 'id="feeCardFlat"' in html
+    assert "selectFeeMode" in html
+
+    # 7. Export custom strategy params & --mode custom_strategy CLI parity
+    custom_exp_payload = {
+        **exp_payload,
+        "positions": {
+            "mode": "custom",
+            "custom": {
+                "strategy_class": "PatientRebalancer",
+                "source_path": "local_backtest/strategy.py",
+                "code": custom_code,
+                "config": {
+                    "h_max": 0.00625,
+                    "tvr": 0.5,
+                    "mode": "horizon",
+                    "buy_hurdle": True,
+                },
+            },
+        },
+    }
+    r_cexp = client.post("/api/stocks/closed-loop/export", json=custom_exp_payload)
+    assert r_cexp.status_code == 200
+    cexp = r_cexp.json()
+    assert "mode: custom_strategy" in cexp["backtest_yaml"]
+    assert "h_max: 0.00625" in cexp["backtest_yaml"]
+    assert "buy_hurdle: true" in cexp["backtest_yaml"]
+    assert "--mode custom_strategy" in cexp["cli_command"]
+    assert '--strategy-file "local_backtest/strategy.py"' in cexp["cli_command"]
+    assert '--strategy-class "PatientRebalancer"' in cexp["cli_command"]
+    assert "--strategy-config" in cexp["cli_command"]
+
+    # 8. Stage 6 report.html must be A-share localized (no futures terms) + exact blocked_orders sum
+    r_rep = client.get(bt_res["reportUrl"])
+    assert r_rep.status_code == 200
+    assert "期货标准风格" not in r_rep.text
+    assert "换月展期摩擦" not in r_rep.text
+    assert "A 股 Barra CNE5 风格" in r_rep.text or "A 股量化" in r_rep.text
+    es = bt_res["execStats"]
+    assert es["blockedTotal"] == es["blockedT1"] + es["blockedLimit"] + es["blockedSusp"]
+
+
+def test_compat_shim_and_cli_custom_strategy(tmp_path: Path) -> None:
+    """验证无 pandas 环境下 _CompatSeries/_CompatDataFrame 常用量化方法与 run_stocks_backtest --mode custom_strategy CLI 闭环。"""
+    import importlib.util
+
+    import numpy as np
+    from factorlib.markets.stocks.custom_strategy import _CompatDataFrame, _CompatSeries
+
+    s = _CompatSeries([10.0, np.nan, 30.0, 20.0, 50.0], index=["A", "B", "C", "D", "E"])
+    assert len(s.dropna()) == 4
+    assert s.sort_values(ascending=False).head(2).index.to_list() == ["E", "C"]
+    assert s.nlargest(2).index.to_list() == ["E", "C"]
+    assert s.nsmallest(1).index.to_list() == ["A"]
+    assert np.isclose(s.shift(1).to_numpy()[2], np.nan, equal_nan=True)
+    assert np.isclose(s.shift(1).to_numpy()[3], 30.0)
+    assert np.isclose(s.rolling(2, min_periods=1).mean().to_numpy()[3], 25.0)
+    assert np.isclose(s.rolling(3, min_periods=2).quantile(0.5).to_numpy()[4], 30.0)
+    assert np.isclose(s.diff().to_numpy()[3], -10.0)
+
+    df = _CompatDataFrame([[1.0, 2.0], [2.0, 4.0], [4.0, 8.0]], columns=["X", "Y"])
+    assert np.isclose(df.pct_change().iloc[1, 0], 1.0)
+    assert np.isclose(df.rolling(2).mean().iloc[2, 1], 6.0)
+
+    strat_file = tmp_path / "my_strat.py"
+    strat_file.write_text(
+        """
+import numpy as np
+import pandas as pd
+from factorsim.pcmaster.StrategyBase import StrategyBase
+
+class RollingShimStrategy(StrategyBase):
+    def generate_positions(self, signals, last_hold):
+        cap = float(self.config.get("h_max", 0.25))
+        s = pd.Series(signals).replace([np.inf, -np.inf], np.nan).dropna()
+        if len(s) == 0:
+            return pd.Series(0.0, index=signals.index)
+        close_df = self.dataloader.get_close(5)
+        vol = close_df.pct_change().std(axis=0).reindex(s.index) if hasattr(close_df.pct_change().std(axis=0), "reindex") else None
+        top = s.nlargest(max(1, min(6, len(s))))
+        w = pd.Series(0.0, index=signals.index)
+        w[signals.index.isin(top.index)] = 1.0 / float(len(top))
+        if vol is not None:
+            w = w.clip(upper=cap)
+        return w / max(float(w.sum()), 1e-12)
+""",
+        encoding="utf-8",
+    )
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "run_stocks_backtest.py"
+    spec = importlib.util.spec_from_file_location("run_stocks_backtest_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    out_dir = tmp_path / "cli_out"
+    rc = mod.main(
+        [
+            "--synthetic",
+            "--mode",
+            "custom_strategy",
+            "--strategy-file",
+            str(strat_file),
+            "--strategy-class",
+            "RollingShimStrategy",
+            "--strategy-config",
+            '{"h_max": 0.25}',
+            "--output-dir",
+            str(out_dir),
+        ],
+        root_dir=Path(__file__).resolve().parents[2],
+    )
+    assert rc == 0
+    assert (out_dir / "report.html").is_file()
+    assert (out_dir / "metrics.json").is_file()
+    report_txt = (out_dir / "report.html").read_text(encoding="utf-8")
+    assert "A 股 Barra CNE5 风格" in report_txt
+    assert "期货标准风格" not in report_txt

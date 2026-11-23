@@ -832,9 +832,9 @@ class StockPortfolioConfig:
             raise ConfigError("stocks portfolio.max_gross_leverage 必须 > 0")
         if not (0.0 <= self.rebalance_buffer < 1.0):
             raise ConfigError("stocks portfolio.rebalance_buffer 必须在 [0, 1) 内")
-        if self.mode not in ("quantile", "barra_qp"):
+        if self.mode not in ("quantile", "barra_qp", "custom_strategy"):
             raise ConfigError(
-                f"stocks portfolio.mode 必须为 'quantile' 或 'barra_qp', 实际 {self.mode!r}"
+                f"stocks portfolio.mode 必须为 'quantile'、'barra_qp' 或 'custom_strategy', 实际 {self.mode!r}"
             )
         if not isinstance(self.optimizer, dict):
             raise ConfigError("stocks portfolio.optimizer 必须为映射（YAML dict）")

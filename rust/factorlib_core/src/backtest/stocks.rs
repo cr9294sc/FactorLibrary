@@ -76,6 +76,9 @@ pub struct StockMetrics {
     pub total_slippage: f64,
     pub total_tax: f64,
     pub total_blocked_orders: usize,
+    pub total_blocked_t1: usize,
+    pub total_blocked_susp: usize,
+    pub total_blocked_limit: usize,
     pub max_leverage: f64,
     pub bench_total_return: f64,
     pub bench_annual_return: f64,
@@ -96,6 +99,9 @@ pub struct StockBacktestResult {
     pub tax: Vec<f64>,
     pub turnover: Vec<f64>,
     pub blocked_orders: Vec<i64>,
+    pub blocked_t1: Vec<i64>,
+    pub blocked_susp: Vec<i64>,
+    pub blocked_limit: Vec<i64>,
     pub excess_returns: Vec<f64>,
     pub positions: Array2<i64>,
     pub metrics: StockMetrics,
@@ -187,6 +193,9 @@ pub fn run_stock_backtest(
             tax: vec![],
             turnover: vec![],
             blocked_orders: vec![],
+            blocked_t1: vec![],
+            blocked_susp: vec![],
+            blocked_limit: vec![],
             excess_returns: vec![],
             positions: Array2::zeros((0, n).f()),
             metrics: StockMetrics {
@@ -206,6 +215,9 @@ pub fn run_stock_backtest(
                 total_slippage: 0.0,
                 total_tax: 0.0,
                 total_blocked_orders: 0,
+                total_blocked_t1: 0,
+                total_blocked_susp: 0,
+                total_blocked_limit: 0,
                 max_leverage: 0.0,
                 bench_total_return: 0.0,
                 bench_annual_return: 0.0,
@@ -226,6 +238,9 @@ pub fn run_stock_backtest(
     let mut tax = Vec::with_capacity(t);
     let mut turnover = Vec::with_capacity(t);
     let mut blocked_orders = Vec::with_capacity(t);
+    let mut blocked_t1 = Vec::with_capacity(t);
+    let mut blocked_susp = Vec::with_capacity(t);
+    let mut blocked_limit = Vec::with_capacity(t);
     let mut excess_returns = vec![0.0_f64; t];
     let mut positions = Array2::<i64>::zeros((t, n).f());
 
@@ -256,6 +271,9 @@ pub fn run_stock_backtest(
     tax.push(0.0);
     turnover.push(0.0);
     blocked_orders.push(0);
+    blocked_t1.push(0);
+    blocked_susp.push(0);
+    blocked_limit.push(0);
 
     let lot = cfg.lot_size;
     let lot_f = lot as f64;
@@ -266,7 +284,9 @@ pub fn run_stock_backtest(
         // T+1: 仅昨日收盘已有持仓今日可卖，今日新买入的份额次日才可卖
         let sellable = shares.clone();
         let mut exec_delta = vec![0_i64; n];
-        let mut day_blocked = 0_i64;
+        let mut day_blocked_t1 = 0_i64;
+        let mut day_blocked_susp = 0_i64;
+        let mut day_blocked_limit = 0_i64;
 
         // -------------------------------------------------------------
         // Step 1: 解析目标权重并生成买卖意向（整手/清仓零股 + 停牌/涨跌停阻断）
@@ -282,16 +302,22 @@ pub fn run_stock_backtest(
 
             if w <= 0.0 {
                 if shares[i] > 0 {
-                    // 清仓全额卖出（允许零股）
-                    if susp || !can_sell_mask[[d, i]] || !is_valid_price(p_exec) {
-                        day_blocked += 1;
+                    // 清仓全额卖出（允许零股）；优先判停牌/无效价 -> 跌停掩码 -> T+1 锁仓
+                    if susp || !is_valid_price(p_exec) {
+                        day_blocked_susp += 1;
+                    } else if !can_sell_mask[[d, i]] {
+                        day_blocked_limit += 1;
                     } else {
                         let qty = if cfg.t_plus_one {
                             sellable[i]
                         } else {
                             shares[i]
                         };
-                        exec_delta[i] = -qty;
+                        if qty <= 0 && cfg.t_plus_one {
+                            day_blocked_t1 += 1;
+                        } else {
+                            exec_delta[i] = -qty;
+                        }
                     }
                 }
                 continue;
@@ -299,12 +325,7 @@ pub fn run_stock_backtest(
 
             // w > 0.0
             if susp || !is_valid_price(p_exec) {
-                if shares[i] == 0 {
-                    day_blocked += 1;
-                } else {
-                    // 目标权重偏离现有持仓但停牌无法交易
-                    day_blocked += 1;
-                }
+                day_blocked_susp += 1;
                 continue;
             }
 
@@ -316,7 +337,7 @@ pub fn run_stock_backtest(
                 let buy_qty = (((raw_target_shares - cur_s) / lot_f).floor() as i64).max(0) * lot;
                 if buy_qty > 0 {
                     if !can_buy_mask[[d, i]] {
-                        day_blocked += 1;
+                        day_blocked_limit += 1;
                     } else {
                         exec_delta[i] = buy_qty;
                     }
@@ -329,15 +350,18 @@ pub fn run_stock_backtest(
                     shares[i]
                 };
                 let capped_sell = sell_qty.min(max_sell);
-                if capped_sell > 0 {
+                if sell_qty > 0 && capped_sell == 0 && cfg.t_plus_one {
+                    day_blocked_t1 += 1;
+                } else if capped_sell > 0 {
                     if !can_sell_mask[[d, i]] {
-                        day_blocked += 1;
+                        day_blocked_limit += 1;
                     } else {
                         exec_delta[i] = -capped_sell;
                     }
                 }
             }
         }
+        let day_blocked = day_blocked_t1 + day_blocked_susp + day_blocked_limit;
 
         // -------------------------------------------------------------
         // Step 2: 先计入卖单回笼现金，再对买单做可用现金约束缩放（不允许现金透支）
@@ -491,6 +515,9 @@ pub fn run_stock_backtest(
         tax.push(daily_tax);
         turnover.push(turn);
         blocked_orders.push(day_blocked);
+        blocked_t1.push(day_blocked_t1);
+        blocked_susp.push(day_blocked_susp);
+        blocked_limit.push(day_blocked_limit);
     }
 
     // -------------------------------------------------------------
@@ -568,6 +595,9 @@ pub fn run_stock_backtest(
         total_slippage: common.total_slippage,
         total_tax: tax.iter().sum(),
         total_blocked_orders: blocked_orders.iter().sum::<i64>().max(0) as usize,
+        total_blocked_t1: blocked_t1.iter().sum::<i64>().max(0) as usize,
+        total_blocked_susp: blocked_susp.iter().sum::<i64>().max(0) as usize,
+        total_blocked_limit: blocked_limit.iter().sum::<i64>().max(0) as usize,
         max_leverage: max_lev_obs,
         bench_total_return: bench_total_ret,
         bench_annual_return: bench_ann_ret,
@@ -587,6 +617,9 @@ pub fn run_stock_backtest(
         tax,
         turnover,
         blocked_orders,
+        blocked_t1,
+        blocked_susp,
+        blocked_limit,
         excess_returns,
         positions,
         metrics,
@@ -708,5 +741,50 @@ mod tests {
         let s = Array2::<bool>::from_elem((2, 1), false);
         let err = run_stock_backtest(&z, &z, &z, &b, &b, &s, None, &cfg).unwrap_err();
         assert!(err.contains("暂未实现"));
+    }
+
+    #[test]
+    fn test_blocked_orders_breakdown_exact_attribution() {
+        // 3 交易日, 3 股票:
+        // Day 1: Stock 0 正常买入, Stock 1 涨停阻断(!can_buy_mask), Stock 2 停牌阻断(is_suspended)
+        // Day 2: Stock 0 清仓时跌停阻断(!can_sell_mask)
+        let weights = array![[0.3, 0.3, 0.3], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        let exec_p = Array2::from_elem((3, 3), 10.0);
+        let close_p = Array2::from_elem((3, 3), 10.0);
+        let mut can_buy = Array2::from_elem((3, 3), true);
+        let mut can_sell = Array2::from_elem((3, 3), true);
+        let mut is_susp = Array2::from_elem((3, 3), false);
+
+        can_buy[[1, 1]] = false;
+        is_susp[[1, 2]] = true;
+        can_sell[[2, 0]] = false;
+
+        let cfg = StockBacktestConfig {
+            init_cash: 100_000.0,
+            lot_size: 100,
+            t_plus_one: true,
+            ..Default::default()
+        };
+        let res = run_stock_backtest(
+            &weights, &exec_p, &close_p, &can_buy, &can_sell, &is_susp, None, &cfg,
+        )
+        .unwrap();
+
+        assert_eq!(res.blocked_susp[1], 1);
+        assert_eq!(res.blocked_limit[1], 1);
+        assert_eq!(res.blocked_t1[1], 0);
+        assert_eq!(res.blocked_limit[2], 1);
+        assert_eq!(res.blocked_susp[2], 0);
+        assert_eq!(res.blocked_t1[2], 0);
+        for d in 0..3 {
+            assert_eq!(
+                res.blocked_orders[d],
+                res.blocked_t1[d] + res.blocked_susp[d] + res.blocked_limit[d]
+            );
+        }
+        assert_eq!(res.metrics.total_blocked_susp, 1);
+        assert_eq!(res.metrics.total_blocked_limit, 2);
+        assert_eq!(res.metrics.total_blocked_t1, 0);
+        assert_eq!(res.metrics.total_blocked_orders, 3);
     }
 }

@@ -53,6 +53,7 @@ from factorlib.core.synthetic import create_synthetic_stocks_panel
 from factorlib.markets.profile import PanelSpec
 from factorlib.markets.stocks.backtest import run_stock_backtest_pipeline
 from factorlib.markets.stocks.bridge import BridgeAuditReport, SignalBridge
+from factorlib.markets.stocks.custom_strategy import run_custom_strategy_weights
 from factorlib.markets.stocks.profile import StocksProfile
 
 
@@ -105,9 +106,27 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--mode",
         type=str,
-        choices=["barra_qp", "quantile"],
+        choices=["barra_qp", "quantile", "custom_strategy"],
         default=None,
-        help="覆盖组合构建模式 (barra_qp | quantile)",
+        help="覆盖组合构建模式 (barra_qp | quantile | custom_strategy)",
+    )
+    parser.add_argument(
+        "--strategy-file",
+        type=Path,
+        default=None,
+        help="custom_strategy 模式下的 StrategyBase Python 源码路径 (如 strategy.py)",
+    )
+    parser.add_argument(
+        "--strategy-class",
+        type=str,
+        default=None,
+        help="custom_strategy 模式下的目标策略类名 (留空自动探测)",
+    )
+    parser.add_argument(
+        "--strategy-config",
+        type=str,
+        default=None,
+        help="custom_strategy 模式下的策略 JSON 配置字符串或 .json/.yaml 文件路径",
     )
     parser.add_argument(
         "--align",
@@ -168,6 +187,30 @@ def _resolve_factor_definition(args: argparse.Namespace) -> FactorDefinition:
         expression=expr,
         postprocess=parse_postprocess_pipeline(args.postprocess),
     )
+
+
+def _parse_strategy_config_arg(raw_cfg: str | None, root: Path) -> dict[str, Any]:
+    if not raw_cfg or not raw_cfg.strip():
+        return {}
+    s = raw_cfg.strip()
+    if s.startswith("{"):
+        obj = json.loads(s)
+        if not isinstance(obj, dict):
+            raise ValueError("--strategy-config 必须解析为 JSON 对象字典")
+        return obj
+    cand = Path(s)
+    cfg_file = cand if cand.is_absolute() else (root / cand)
+    if not cfg_file.is_file():
+        raise ValueError(f"--strategy-config 文件不存在或非合法 JSON: {s}")
+    if cfg_file.suffix.lower() in (".yaml", ".yml"):
+        import yaml
+
+        loaded = yaml.safe_load(cfg_file.read_text(encoding="utf-8")) or {}
+    else:
+        loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        raise ValueError("--strategy-config 文件内容必须为对象字典")
+    return loaded
 
 
 def _slice_panel_and_scores(
@@ -368,14 +411,46 @@ def main(cli_args: list[str] | None = None, root_dir: Path | None = None) -> int
         f"[INFO] 构建目标权重: mode={bt_cfg.portfolio.mode}, "
         f"T={exec_panel.T} 日 ({exec_panel.dates[0]} ~ {exec_panel.dates[-1]}), N={exec_panel.N}"
     )
-    weights = profile.build_weights(
-        exec_scores,
-        np.zeros_like(exec_scores),
-        exec_panel.mask,
-        config=bt_cfg.portfolio,
-        panel=exec_panel,
-        reserve_cash=bt_cfg.execution.reserve_cash,
-    )
+    if bt_cfg.portfolio.mode == "custom_strategy":
+        if args.strategy_file is None:
+            raise ValueError("--mode custom_strategy 必须配合 --strategy-file 指定策略源码路径")
+        strat_path = (
+            args.strategy_file if args.strategy_file.is_absolute() else (root / args.strategy_file)
+        )
+        if not strat_path.is_file():
+            raise FileNotFoundError(f"未找到自定义策略文件: {strat_path}")
+        strat_code = strat_path.read_text(encoding="utf-8")
+        strat_params = _parse_strategy_config_arg(args.strategy_config, root)
+        risk_store_dir = root / "data" / "derived" / "stocks" / "barra" / "risk_store"
+        risk_store = None
+        if not args.synthetic and (risk_store_dir / "store.json").exists():
+            try:
+                risk_store = profile.load_risk_model("barra", risk_store_dir=risk_store_dir)
+            except Exception:
+                risk_store = None
+        mosek_lic = root / "configs" / "stocks" / "mosek.lic"
+        weights, detected_cls = run_custom_strategy_weights(
+            strat_code,
+            exec_panel,
+            exec_scores,
+            strategy_class=args.strategy_class,
+            strategy_config=strat_params,
+            risk_store=risk_store,
+            mosek_license_file=mosek_lic if mosek_lic.exists() else None,
+            invest_ratio=float(bt_cfg.execution.reserve_cash),
+            price_basis=bt_cfg.execution.price_basis,
+            entry_window=bt_cfg.execution.entry_window,
+        )
+        print(f"[INFO] 自定义策略执行完毕: class={detected_cls}")
+    else:
+        weights = profile.build_weights(
+            exec_scores,
+            np.zeros_like(exec_scores),
+            exec_panel.mask,
+            config=bt_cfg.portfolio,
+            panel=exec_panel,
+            reserve_cash=bt_cfg.execution.reserve_cash,
+        )
 
     print(
         f"[INFO] 调用 Rust 状态机撮合: entry_window={bt_cfg.execution.entry_window}, "
@@ -397,6 +472,7 @@ def main(cli_args: list[str] | None = None, root_dir: Path | None = None) -> int
         title=f"FactorLibrary A 股回测报告 ({args.profile}) - {out_dir.name}",
         v4_stats=v4_stats,
         probe_report=probe_rep,
+        market="stocks",
     )
     csv_file = out_dir / "daily_equity.csv"
     result.to_dataframe().write_csv(csv_file)

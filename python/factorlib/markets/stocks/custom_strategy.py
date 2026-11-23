@@ -57,8 +57,37 @@ class _CompatIndex:
         if isinstance(item, slice):
             return _CompatIndex(self._vals[item], name=self.name)
         if isinstance(item, (list, np.ndarray)):
-            return _CompatIndex([self._vals[i] for i in item], name=self.name)
+            arr = np.asarray(item)
+            if arr.dtype == bool:
+                return _CompatIndex([self._vals[i] for i in np.flatnonzero(arr)], name=self.name)
+            return _CompatIndex([self._vals[int(i)] for i in arr], name=self.name)
+        if isinstance(item, (bool, np.bool_)):
+            return self._vals[int(item)]
         return self._vals[item]
+
+    @property
+    def is_unique(self) -> bool:
+        return len(self._vals) == len(set(self._vals))
+
+    def duplicated(self, keep: str = "first") -> np.ndarray:
+        seen = set()
+        res = []
+        for v in self._vals:
+            if v in seen:
+                res.append(True)
+            else:
+                seen.add(v)
+                res.append(False)
+        return np.array(res, dtype=bool)
+
+    def drop_duplicates(self, keep: str = "first") -> _CompatIndex:
+        seen = set()
+        out = []
+        for v in self._vals:
+            if v not in seen:
+                seen.add(v)
+                out.append(v)
+        return _CompatIndex(out, name=self.name)
 
     def isin(self, other: Any) -> np.ndarray:
         other_set = set(other)
@@ -214,13 +243,14 @@ class _CompatSeries:
                 out[i] = self._data[j]
         return _CompatSeries(out, index=idx)
 
-    def rank(self, pct: bool = False) -> _CompatSeries:
+    def rank(self, pct: bool = False, ascending: bool = True) -> _CompatSeries:
         arr = self._data
         out = np.full_like(arr, np.nan, dtype=np.float64)
         valid = np.isfinite(arr)
         cnt = int(np.count_nonzero(valid))
         if cnt > 0:
-            r = _average_rank_1d(arr[valid])
+            src = arr[valid] if ascending else -arr[valid]
+            r = _average_rank_1d(src)
             out[valid] = (r / float(cnt)) if pct else r
         return _CompatSeries(out, index=self.index)
 
@@ -232,6 +262,146 @@ class _CompatSeries:
         if upper is not None:
             arr[valid] = np.minimum(arr[valid], float(upper))
         return _CompatSeries(arr, index=self.index)
+
+    def abs(self) -> _CompatSeries:
+        return _CompatSeries(np.abs(self._data), index=self.index)
+
+    def std(self, ddof: int = 1) -> float:
+        fin = self._data[np.isfinite(self._data)]
+        return float(np.std(fin, ddof=ddof)) if fin.size > ddof else float("nan")
+
+    def var(self, ddof: int = 1) -> float:
+        fin = self._data[np.isfinite(self._data)]
+        return float(np.var(fin, ddof=ddof)) if fin.size > ddof else float("nan")
+
+    def median(self) -> float:
+        fin = self._data[np.isfinite(self._data)]
+        return float(np.median(fin)) if fin.size else float("nan")
+
+    def min(self) -> float:
+        fin = self._data[np.isfinite(self._data)]
+        return float(np.min(fin)) if fin.size else float("nan")
+
+    def max(self) -> float:
+        fin = self._data[np.isfinite(self._data)]
+        return float(np.max(fin)) if fin.size else float("nan")
+
+    def quantile(self, q: float = 0.5) -> float:
+        fin = self._data[np.isfinite(self._data)]
+        return float(np.quantile(fin, float(q))) if fin.size else float("nan")
+
+    def dropna(self) -> _CompatSeries:
+        valid = np.isfinite(self._data)
+        return _CompatSeries(self._data[valid], index=self.index[valid])
+
+    def sort_values(self, ascending: bool = True, na_position: str = "last") -> _CompatSeries:
+        arr = self._data
+        valid = np.isfinite(arr)
+        v_idx = np.flatnonzero(valid)
+        n_idx = np.flatnonzero(~valid)
+        v_vals = arr[v_idx]
+        order = np.argsort(v_vals if ascending else -v_vals, kind="mergesort")
+        ordered_valid = v_idx[order]
+        perm = (
+            np.concatenate([n_idx, ordered_valid])
+            if na_position == "first"
+            else np.concatenate([ordered_valid, n_idx])
+        )
+        return _CompatSeries(arr[perm], index=self.index[perm])
+
+    def nlargest(self, n: int = 5) -> _CompatSeries:
+        return self.dropna().sort_values(ascending=False).head(int(n))
+
+    def nsmallest(self, n: int = 5) -> _CompatSeries:
+        return self.dropna().sort_values(ascending=True).head(int(n))
+
+    def head(self, n: int = 5) -> _CompatSeries:
+        k = max(0, int(n))
+        return _CompatSeries(self._data[:k].copy(), index=self.index[:k])
+
+    def tail(self, n: int = 5) -> _CompatSeries:
+        k = max(0, int(n))
+        if k == 0:
+            return _CompatSeries(np.empty(0, dtype=np.float64), index=_CompatIndex([]))
+        return _CompatSeries(self._data[-k:].copy(), index=self.index[-k:])
+
+    def shift(self, periods: int = 1, fill_value: float = np.nan) -> _CompatSeries:
+        p = int(periods)
+        out = np.full(self._data.size, float(fill_value), dtype=np.float64)
+        if p == 0:
+            out[:] = self._data
+        elif p > 0 and p < self._data.size:
+            out[p:] = self._data[:-p]
+        elif p < 0 and (-p) < self._data.size:
+            out[:p] = self._data[-p:]
+        return _CompatSeries(out, index=self.index)
+
+    def diff(self, periods: int = 1) -> _CompatSeries:
+        return self - self.shift(periods=periods)
+
+    def pct_change(self, periods: int = 1) -> _CompatSeries:
+        prev = self.shift(periods=periods)._data
+        with np.errstate(divide="ignore", invalid="ignore"):
+            out = (self._data - prev) / prev
+        return _CompatSeries(out, index=self.index)
+
+    def rolling(self, window: int, min_periods: int | None = None) -> _CompatRolling:
+        return _CompatRolling(self, int(window), min_periods=min_periods)
+
+    def ffill(self) -> _CompatSeries:
+        arr = self._data.copy()
+        last = np.nan
+        for i in range(arr.size):
+            if np.isfinite(arr[i]):
+                last = arr[i]
+            elif np.isfinite(last):
+                arr[i] = last
+        return _CompatSeries(arr, index=self.index)
+
+    def bfill(self) -> _CompatSeries:
+        arr = self._data.copy()
+        nxt = np.nan
+        for i in range(arr.size - 1, -1, -1):
+            if np.isfinite(arr[i]):
+                nxt = arr[i]
+            elif np.isfinite(nxt):
+                arr[i] = nxt
+        return _CompatSeries(arr, index=self.index)
+
+    def where(self, cond: Any, other: Any = np.nan) -> _CompatSeries:
+        c = np.asarray(cond._data if isinstance(cond, _CompatSeries) else cond, dtype=bool)
+        if isinstance(other, _CompatSeries):
+            rhs = other.reindex(self.index)._data
+        elif np.isscalar(other):
+            rhs = np.full(self._data.size, float(other), dtype=np.float64)
+        else:
+            rhs = np.asarray(other, dtype=np.float64)
+        return _CompatSeries(np.where(c, self._data, rhs), index=self.index)
+
+    def mask(self, cond: Any, other: Any = np.nan) -> _CompatSeries:
+        c = np.asarray(cond._data if isinstance(cond, _CompatSeries) else cond, dtype=bool)
+        return self.where(~c, other=other)
+
+    def isin(self, values: Any) -> _CompatSeries:
+        val_set = set(values)
+        arr = np.array([v in val_set for v in self._data], dtype=bool)
+        return _CompatSeries(arr, index=self.index, dtype=bool)
+
+    def to_list(self) -> list[Any]:
+        return self._data.tolist()
+
+    def tolist(self) -> list[Any]:
+        return self._data.tolist()
+
+    def to_dict(self) -> dict[Any, Any]:
+        return dict(zip(self.index._vals, self._data.tolist(), strict=False))
+
+    def unique(self) -> np.ndarray:
+        return np.unique(self._data)
+
+    def nunique(self, dropna: bool = True) -> int:
+        arr = self._data[np.isfinite(self._data)] if dropna else self._data
+        return int(np.unique(arr).size)
 
     def groupby(self, by: Any) -> _CompatGroupBy:
         keys = by._data if isinstance(by, _CompatSeries) else np.asarray(by)
@@ -280,6 +450,43 @@ class _CompatSeries:
     def __abs__(self) -> _CompatSeries:
         return _CompatSeries(np.abs(self._data), index=self.index)
 
+    def __gt__(self, other: Any) -> _CompatSeries:
+        return self._bin_op(other, lambda a, b: a > b)
+
+    def __ge__(self, other: Any) -> _CompatSeries:
+        return self._bin_op(other, lambda a, b: a >= b)
+
+    def __lt__(self, other: Any) -> _CompatSeries:
+        return self._bin_op(other, lambda a, b: a < b)
+
+    def __le__(self, other: Any) -> _CompatSeries:
+        return self._bin_op(other, lambda a, b: a <= b)
+
+    def __eq__(self, other: Any) -> _CompatSeries:  # type: ignore[override]
+        return self._bin_op(other, lambda a, b: a == b)
+
+    def __ne__(self, other: Any) -> _CompatSeries:  # type: ignore[override]
+        return self._bin_op(other, lambda a, b: a != b)
+
+    def __and__(self, other: Any) -> _CompatSeries:
+        rhs = other._data if isinstance(other, _CompatSeries) else other
+        return _CompatSeries(
+            np.asarray(self._data, dtype=bool) & np.asarray(rhs, dtype=bool),
+            index=self.index,
+            dtype=bool,
+        )
+
+    def __or__(self, other: Any) -> _CompatSeries:
+        rhs = other._data if isinstance(other, _CompatSeries) else other
+        return _CompatSeries(
+            np.asarray(self._data, dtype=bool) | np.asarray(rhs, dtype=bool),
+            index=self.index,
+            dtype=bool,
+        )
+
+    def __invert__(self) -> _CompatSeries:
+        return _CompatSeries(~np.asarray(self._data, dtype=bool), index=self.index, dtype=bool)
+
     def __matmul__(self, other: Any) -> Any:
         return self._data @ other
 
@@ -300,6 +507,63 @@ class _CompatSeries:
         self._data[mask] = val
 
 
+class _CompatRolling:
+    """基于纯 NumPy 的滚动窗口兼容层（支持 Series 与 DataFrame）。"""
+
+    def __init__(
+        self, obj: _CompatSeries | _CompatDataFrame, window: int, min_periods: int | None = None
+    ) -> None:
+        self._obj = obj
+        self._window = max(1, int(window))
+        self._min_periods = self._window if min_periods is None else max(1, int(min_periods))
+
+    def _apply_1d(self, arr: np.ndarray, fn: Callable[[np.ndarray], float]) -> np.ndarray:
+        n = arr.size
+        out = np.full(n, np.nan, dtype=np.float64)
+        for i in range(n):
+            lo = max(0, i - self._window + 1)
+            sub = arr[lo : i + 1]
+            fin = sub[np.isfinite(sub)]
+            if fin.size >= self._min_periods:
+                out[i] = float(fn(fin))
+        return out
+
+    def _apply(self, fn: Callable[[np.ndarray], float]) -> Any:
+        if isinstance(self._obj, _CompatSeries):
+            return _CompatSeries(self._apply_1d(self._obj._data, fn), index=self._obj.index)
+        mat = self._obj._data
+        t, n = mat.shape
+        out = np.full((t, n), np.nan, dtype=np.float64)
+        for j in range(n):
+            out[:, j] = self._apply_1d(mat[:, j], fn)
+        return _CompatDataFrame(out, index=self._obj.index, columns=self._obj.columns)
+
+    def mean(self) -> Any:
+        return self._apply(lambda a: float(np.mean(a)))
+
+    def sum(self) -> Any:
+        return self._apply(lambda a: float(np.sum(a)))
+
+    def std(self, ddof: int = 1) -> Any:
+        def _std_fn(a: np.ndarray) -> float:
+            return float(np.std(a, ddof=ddof)) if a.size > ddof else float("nan")
+
+        return self._apply(_std_fn)
+
+    def min(self) -> Any:
+        return self._apply(lambda a: float(np.min(a)))
+
+    def max(self) -> Any:
+        return self._apply(lambda a: float(np.max(a)))
+
+    def median(self) -> Any:
+        return self._apply(lambda a: float(np.median(a)))
+
+    def quantile(self, q: float = 0.5) -> Any:
+        qf = float(q)
+        return self._apply(lambda a: float(np.quantile(a, qf)))
+
+
 class _CompatILoc:
     def __init__(self, df: _CompatDataFrame) -> None:
         self._df = df
@@ -313,6 +577,17 @@ class _CompatILoc:
                 index=self._df.index[item],
                 columns=self._df.columns,
             )
+        if isinstance(item, tuple) and len(item) == 2:
+            r, c = item
+            sub = self._df._data[r, c]
+            if np.ndim(sub) == 0:
+                return float(sub)
+            if np.ndim(sub) == 1:
+                idx = self._df.columns[c] if isinstance(r, int) else self._df.index[r]
+                return _CompatSeries(sub, index=idx)
+            r_idx = self._df.index[r] if isinstance(r, slice) else self._df.index
+            c_idx = self._df.columns[c] if isinstance(c, slice) else self._df.columns
+            return _CompatDataFrame(sub, index=r_idx, columns=c_idx)
         return self._df._data[item]
 
 
@@ -323,9 +598,24 @@ class _CompatDataFrame:
         index: Sequence[Any] | _CompatIndex | None = None,
         columns: Sequence[Any] | _CompatIndex | None = None,
     ) -> None:
-        arr = np.asarray(data, dtype=np.float64)
-        if arr.ndim == 1:
-            arr = arr.reshape(-1, 1)
+        if isinstance(data, _CompatDataFrame):
+            arr = data._data.copy()
+            index = data.index if index is None else index
+            columns = data.columns if columns is None else columns
+        elif isinstance(data, Mapping):
+            cols_keys = list(data.keys()) if columns is None else list(columns)
+            first_v = next(iter(data.values()), [])
+            n_rows = len(first_v) if hasattr(first_v, "__len__") else 0
+            arr = (
+                np.column_stack([np.asarray(data[k], dtype=np.float64).ravel() for k in cols_keys])
+                if cols_keys
+                else np.empty((n_rows, 0), dtype=np.float64)
+            )
+            columns = _CompatIndex(cols_keys)
+        else:
+            arr = np.asarray(data, dtype=np.float64)
+            if arr.ndim == 1:
+                arr = arr.reshape(-1, 1)
         self._data = arr
         self.index = (
             index if isinstance(index, _CompatIndex) else _CompatIndex(index or range(arr.shape[0]))
@@ -335,6 +625,18 @@ class _CompatDataFrame:
             if isinstance(columns, _CompatIndex)
             else _CompatIndex(columns or range(arr.shape[1]))
         )
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (int(self._data.shape[0]), int(self._data.shape[1]))
+
+    @property
+    def empty(self) -> bool:
+        return self._data.size == 0
+
+    @property
+    def values(self) -> np.ndarray:
+        return self._data
 
     @property
     def T(self) -> _CompatDataFrame:
@@ -350,12 +652,124 @@ class _CompatDataFrame:
     def to_numpy(self) -> np.ndarray:
         return self._data.copy()
 
+    def head(self, n: int = 5) -> _CompatDataFrame:
+        k = max(0, int(n))
+        return _CompatDataFrame(
+            self._data[:k, :].copy(), index=self.index[:k], columns=self.columns
+        )
+
+    def tail(self, n: int = 5) -> _CompatDataFrame:
+        k = max(0, int(n))
+        if k == 0:
+            return _CompatDataFrame(
+                np.empty((0, self._data.shape[1]), dtype=np.float64), index=[], columns=self.columns
+            )
+        return _CompatDataFrame(
+            self._data[-k:, :].copy(), index=self.index[-k:], columns=self.columns
+        )
+
+    def rolling(self, window: int, min_periods: int | None = None) -> _CompatRolling:
+        return _CompatRolling(self, int(window), min_periods=min_periods)
+
+    def shift(self, periods: int = 1, fill_value: float = np.nan) -> _CompatDataFrame:
+        p = int(periods)
+        out = np.full_like(self._data, float(fill_value), dtype=np.float64)
+        t = self._data.shape[0]
+        if p == 0:
+            out[:] = self._data
+        elif p > 0 and p < t:
+            out[p:, :] = self._data[:-p, :]
+        elif p < 0 and (-p) < t:
+            out[:p, :] = self._data[-p:, :]
+        return _CompatDataFrame(out, index=self.index, columns=self.columns)
+
+    def diff(self, periods: int = 1) -> _CompatDataFrame:
+        return _CompatDataFrame(
+            self._data - self.shift(periods=periods)._data,
+            index=self.index,
+            columns=self.columns,
+        )
+
+    def pct_change(self, periods: int = 1) -> _CompatDataFrame:
+        prev = self.shift(periods=periods)._data
+        with np.errstate(divide="ignore", invalid="ignore"):
+            out = (self._data - prev) / prev
+        return _CompatDataFrame(out, index=self.index, columns=self.columns)
+
+    def mean(self, axis: int = 0) -> _CompatSeries:
+        with np.errstate(all="ignore"):
+            vals = np.nanmean(self._data, axis=axis)
+        return _CompatSeries(vals, index=self.columns if axis == 0 else self.index)
+
+    def std(self, axis: int = 0, ddof: int = 1) -> _CompatSeries:
+        with np.errstate(all="ignore"):
+            vals = np.nanstd(self._data, axis=axis, ddof=ddof)
+        return _CompatSeries(vals, index=self.columns if axis == 0 else self.index)
+
+    def sum(self, axis: int = 0) -> _CompatSeries:
+        vals = np.nansum(self._data, axis=axis)
+        return _CompatSeries(vals, index=self.columns if axis == 0 else self.index)
+
+    def fillna(self, value: Any) -> _CompatDataFrame:
+        arr = self._data.copy()
+        arr[~np.isfinite(arr)] = float(value)
+        return _CompatDataFrame(arr, index=self.index, columns=self.columns)
+
+    def rank(self, axis: int = 1, pct: bool = False, ascending: bool = True) -> _CompatDataFrame:
+        t, n = self._data.shape
+        out = np.full_like(self._data, np.nan, dtype=np.float64)
+        if axis == 1:
+            for i in range(t):
+                row = self._data[i, :]
+                valid = np.isfinite(row)
+                cnt = int(np.count_nonzero(valid))
+                if cnt > 0:
+                    r = _average_rank_1d(row[valid] if ascending else -row[valid])
+                    out[i, valid] = (r / float(cnt)) if pct else r
+        else:
+            for j in range(n):
+                col = self._data[:, j]
+                valid = np.isfinite(col)
+                cnt = int(np.count_nonzero(valid))
+                if cnt > 0:
+                    r = _average_rank_1d(col[valid] if ascending else -col[valid])
+                    out[valid, j] = (r / float(cnt)) if pct else r
+        return _CompatDataFrame(out, index=self.index, columns=self.columns)
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, str) or key in self.columns._pos:
+            j = self.columns._pos.get(key)
+            if j is None:
+                raise KeyError(key)
+            return _CompatSeries(self._data[:, j], index=self.index)
+        if isinstance(key, (list, _CompatIndex)):
+            cols = list(key)
+            pos = [self.columns._pos[c] for c in cols]
+            return _CompatDataFrame(self._data[:, pos], index=self.index, columns=cols)
+        raise KeyError(key)
+
 
 def _compat_to_numeric(arg: Any, errors: str = "raise") -> _CompatSeries:
     del errors
     if isinstance(arg, _CompatSeries):
         return arg.astype(np.float64)
     return _CompatSeries(np.asarray(arg, dtype=np.float64))
+
+
+def _compat_isna(obj: Any) -> Any:
+    if isinstance(obj, _CompatSeries):
+        return obj.isna()
+    if isinstance(obj, _CompatDataFrame):
+        return _CompatDataFrame(~np.isfinite(obj._data), index=obj.index, columns=obj.columns)
+    return ~np.isfinite(np.asarray(obj, dtype=np.float64))
+
+
+def _compat_notna(obj: Any) -> Any:
+    if isinstance(obj, _CompatSeries):
+        return obj.notna()
+    if isinstance(obj, _CompatDataFrame):
+        return _CompatDataFrame(np.isfinite(obj._data), index=obj.index, columns=obj.columns)
+    return np.isfinite(np.asarray(obj, dtype=np.float64))
 
 
 def _get_pd() -> Any:
@@ -370,6 +784,10 @@ def _get_pd() -> Any:
     mod.DataFrame = _CompatDataFrame  # type: ignore[attr-defined]
     mod.Index = _CompatIndex  # type: ignore[attr-defined]
     mod.to_numeric = _compat_to_numeric  # type: ignore[attr-defined]
+    mod.isna = _compat_isna  # type: ignore[attr-defined]
+    mod.isnull = _compat_isna  # type: ignore[attr-defined]
+    mod.notna = _compat_notna  # type: ignore[attr-defined]
+    mod.notnull = _compat_notna  # type: ignore[attr-defined]
     sys.modules["pandas"] = mod
     return mod
 
@@ -735,6 +1153,8 @@ def run_custom_strategy_day(
         index=[symbols[j] for j in idx_arr],
         dtype=np.float64,
     )
+    if not signals_t.index.is_unique:
+        signals_t = signals_t[~signals_t.index.duplicated(keep="first")]
     with _mosek_env(mosek_license_file):
         res_pos = inst.generate_positions(signals_t, None)
     w = _series_to_weight_row(res_pos, symbols, sym_to_idx, invest_ratio=invest_ratio)
@@ -797,6 +1217,8 @@ def run_custom_strategy_weights(
                     index=[symbols[j] for j in idx_arr],
                     dtype=np.float64,
                 )
+                if not signals_t.index.is_unique:
+                    signals_t = signals_t[~signals_t.index.duplicated(keep="first")]
                 pos_t = inst.generate_positions(signals_t, last_hold_series)
                 w_norm = _series_to_weight_row(pos_t, symbols, sym_to_idx, invest_ratio=1.0)
                 weights[t] = w_norm * float(invest_ratio)

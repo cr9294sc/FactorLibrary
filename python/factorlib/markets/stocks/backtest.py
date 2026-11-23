@@ -175,6 +175,9 @@ def run_stock_backtest_pipeline(
     extras: dict[str, Any] = {
         "tax": raw_res["tax"],
         "blocked_orders": raw_res["blocked_orders"],
+        "blocked_t1": raw_res["blocked_t1"],
+        "blocked_susp": raw_res["blocked_susp"],
+        "blocked_limit": raw_res["blocked_limit"],
         "excess_returns": raw_res["excess_returns"],
         "limit_mask_mode": limit_mode,
         "entry_window": bt_cfg.execution.entry_window,

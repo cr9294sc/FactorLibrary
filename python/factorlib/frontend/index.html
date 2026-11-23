@@ -241,6 +241,47 @@
       border-color: var(--accent-red);
     }
 
+    .input-invalid {
+      border-color: var(--accent-red) !important;
+      background-color: #FFF7F5 !important;
+    }
+
+    .json-valid-ok {
+      color: var(--ok-green);
+    }
+
+    .json-valid-err {
+      color: var(--accent-red);
+      font-weight: 600;
+    }
+
+    .radio-card {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      padding: 10px 12px;
+      border: var(--border-soft);
+      border-radius: 2px;
+      background: var(--bg-canvas);
+      cursor: pointer;
+      transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .radio-card:hover {
+      border-color: var(--ink-navy);
+      background: #F6F3EB;
+    }
+
+    .radio-card.active {
+      border: 1.5px solid var(--ink-navy);
+      background: #EEF2F7;
+    }
+
+    .radio-card input[type="radio"] {
+      margin-top: 2px;
+      flex-shrink: 0;
+    }
+
     textarea {
       resize: vertical;
     }
@@ -2026,8 +2067,11 @@ def compute(context):
           </div>
 
           <div style="margin-bottom:12px;">
-            <label class="field-label" for="customStrategyConfig">策略配置参数 JSON (注入 self.config)</label>
-            <textarea id="customStrategyConfig" rows="3" class="mono" spellcheck="false" placeholder='{"h_max": 0.00625, "tvr": 0.3, "mode": "horizon", "trade_penalty": 0.7}'>{
+            <div class="row-between" style="margin-bottom:4px;">
+              <label class="field-label" style="margin-bottom:0;" for="customStrategyConfig">策略配置参数 JSON (注入 self.config)</label>
+              <span id="customStrategyConfigStatus" class="mono json-valid-ok" style="font-size:11px;">✓ JSON 格式合法 (4 项参数)</span>
+            </div>
+            <textarea id="customStrategyConfig" rows="3" class="mono" spellcheck="false" oninput="validateCustomStrategyConfigJson(false)" onblur="validateCustomStrategyConfigJson(true)" placeholder='{"h_max": 0.00625, "tvr": 0.3, "mode": "horizon", "trade_penalty": 0.7}'>{
   "h_max": 0.00625,
   "tvr": 0.3,
   "mode": "horizon",
@@ -2155,14 +2199,14 @@ class CustomRebalanceStrategy(StrategyBase):
         <!-- 费率模式 -->
         <div class="card-section">
           <h2 class="section-title">双费率与滑点模型 (configs/stocks/fees.yaml)</h2>
-          <div class="row-inline" style="margin:8px 0 12px; gap:20px;">
-            <label class="row-inline" style="cursor:pointer;">
+          <div class="grid-2" style="margin:8px 0 12px; gap:12px;">
+            <label class="radio-card active" id="feeCardAsymmetric" onclick="selectFeeMode('asymmetric', event)">
               <input type="radio" name="feeModeRadio" value="asymmetric" checked onchange="onFeeModeChange()" />
-              <span><strong>A 股真实非对称税费 (asymmetric)</strong> — 佣金(含最低5元) + 卖出印花税 + 过户费 + 滑点</span>
+              <span><strong>A 股真实非对称税费 (asymmetric)</strong><br><span class="muted" style="font-size:11.5px;">佣金(含最低5元) + 卖出印花税 + 过户费 + 滑点</span></span>
             </label>
-            <label class="row-inline" style="cursor:pointer;">
+            <label class="radio-card" id="feeCardFlat" onclick="selectFeeMode('flat', event)">
               <input type="radio" name="feeModeRadio" value="flat" onchange="onFeeModeChange()" />
-              <span><strong>统一单边费率 (flat)</strong> — 对账模式 (如 fee_rate = 0.003)</span>
+              <span><strong>统一单边费率 (flat)</strong><br><span class="muted" style="font-size:11.5px;">对账模式 (如 fee_rate = 0.003 · 含佣金/印花全口径)</span></span>
             </label>
           </div>
 
@@ -2613,6 +2657,7 @@ class CustomRebalanceStrategy(StrategyBase):
         // Stage 2 dynamic collections (start completely empty!)
         postprocess: [],           // [{ op, param }]
         factorPool: [],            // [{ id, name, type, code, freq, postprocess: [...] }]
+        customStrategySourcePath: '',
         nextFactorId: 1,
 
         // Stage 3 state
@@ -2956,6 +3001,8 @@ class CustomRebalanceStrategy(StrategyBase):
         const btnBr = document.getElementById('btnRebuildBarra');
         const rqPath = document.getElementById('rqPathInput').value.trim();
         const barraPath = document.getElementById('barraPathInput').value.trim();
+        const sd = document.getElementById('startDateInput').value || '全量';
+        const ed = document.getElementById('endDateInput').value || '最新';
 
         isSyncingPanels = true;
         if (btnVerify) btnVerify.disabled = true;
@@ -2965,14 +3012,22 @@ class CustomRebalanceStrategy(StrategyBase):
         const t0 = Date.now();
         const renderLoading = () => {
           const sec = ((Date.now() - t0) / 1000).toFixed(1);
-          const msg = act === 'verify' ? ('加载双源面板中 (' + sec + 's)...') : ('正在启动构建任务 (' + sec + 's)...');
-          st.innerHTML = '<span class="spin-dot"></span>' + msg;
+          const sNum = parseFloat(sec);
+          let detail = '正在校验磁盘 Parquet 资产...';
+          if (act === 'verify') {
+            if (sNum < 1.0) detail = '步骤 1/3: 校验 rq / barra 目录与元数据...';
+            else if (sNum < 3.5) detail = '步骤 2/3: 装载双源矩阵并准备区间 [' + sd + ' ~ ' + ed + ']...';
+            else detail = '步骤 3/3: 挂载 RiskView 时钟与信号词典...';
+          } else {
+            detail = '正在启动后台构建进程...';
+          }
+          st.innerHTML = '<span class="spin-dot"></span>' + detail + ' (' + sec + 's)';
           if (btnVerify && act === 'verify') {
-            btnVerify.textContent = '加载中 (' + sec + 's)...';
+            btnVerify.textContent = '加载/校验中 (' + sec + 's)...';
           }
         };
         renderLoading();
-        const timer = setInterval(renderLoading, 300);
+        const timer = setInterval(renderLoading, 250);
 
         try {
           if (state.backendOnline) {
@@ -2982,11 +3037,16 @@ class CustomRebalanceStrategy(StrategyBase):
             });
             applyStage1Status(res);
             await loadFullCatalogFromBackend();
-            if (res.action_result && res.action_result.status === 'spawned') {
-              showToast('已启动后台构建进程 PID=' + res.action_result.pid + ' (' + res.action_result.command + ')', 'ok');
+            const ar = res.action_result || {};
+            if (ar.status === 'spawned') {
+              showToast('已启动后台构建进程 PID=' + ar.pid + ' (' + ar.command + ')', 'ok');
             } else {
-              const ms = res.action_result && res.action_result.elapsed_ms ? (' (' + (res.action_result.elapsed_ms / 1000).toFixed(1) + 's)') : '';
-              showToast('已完成 rq 与 barra 面板加载与 RiskView 挂载校验' + ms, 'ok');
+              const secTxt = ar.elapsed_ms ? ((ar.elapsed_ms / 1000).toFixed(1) + 's') : 'done';
+              const shapeTxt = (ar.rq_days && ar.barra_days)
+                ? ('已就绪 rq(' + ar.rq_days + 'd×' + ar.rq_symbols + ') · barra(' + ar.barra_days + 'd×' + ar.barra_symbols + ') · ' + secTxt)
+                : ('双源面板已就绪 (' + secTxt + ')');
+              st.textContent = shapeTxt;
+              showToast('已完成 rq 与 barra 面板加载与 RiskView 挂载校验 (' + secTxt + ')', 'ok');
             }
             return;
           }
@@ -3786,7 +3846,8 @@ class CustomRebalanceStrategy(StrategyBase):
         try {
           const res = await apiFetch('/api/stocks/closed-loop/strategy-source?path=' + encodeURIComponent(pathVal));
           document.getElementById('customStrategyCode').value = res.code || '';
-          showToast('已加载策略源码: ' + (res.path || pathVal), 'ok');
+          state.customStrategySourcePath = res.path || pathVal;
+          showToast('已加载策略源码: ' + state.customStrategySourcePath, 'ok');
         } catch (err) {
           showToast('加载策略文件失败: ' + err.message, 'warn');
         }
@@ -3798,21 +3859,53 @@ class CustomRebalanceStrategy(StrategyBase):
         const reader = new FileReader();
         reader.onload = function (ev) {
           document.getElementById('customStrategyCode').value = String(ev.target.result || '');
+          state.customStrategySourcePath = file.name;
           showToast('已读取本地策略文件: ' + file.name, 'ok');
         };
         reader.readAsText(file, 'utf-8');
       };
 
-      function parseCustomStrategyConfigJson() {
-        const raw = (document.getElementById('customStrategyConfig').value || '').trim();
-        if (!raw) return {};
+      window.validateCustomStrategyConfigJson = function (notify) {
+        const ta = document.getElementById('customStrategyConfig');
+        const badge = document.getElementById('customStrategyConfigStatus');
+        if (!ta) return { ok: true, value: {} };
+        const raw = (ta.value || '').trim();
+        if (!raw) {
+          ta.classList.remove('input-invalid');
+          if (badge) {
+            badge.className = 'mono json-valid-ok';
+            badge.textContent = '✓ 空配置 (使用策略 DEFAULTS)';
+          }
+          return { ok: true, value: {} };
+        }
         try {
           const parsed = JSON.parse(raw);
-          return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('根结构必须为 JSON 对象 {...}');
+          }
+          ta.classList.remove('input-invalid');
+          const nKeys = Object.keys(parsed).length;
+          if (badge) {
+            badge.className = 'mono json-valid-ok';
+            badge.textContent = '✓ JSON 格式合法 (' + nKeys + ' 项参数)';
+          }
+          return { ok: true, value: parsed };
         } catch (err) {
-          showToast('策略配置 JSON 格式错误，将使用空字典: ' + err.message, 'warn');
-          return {};
+          ta.classList.add('input-invalid');
+          if (badge) {
+            badge.className = 'mono json-valid-err';
+            badge.textContent = '✕ JSON 语法错误: ' + err.message;
+          }
+          if (notify) {
+            showToast('策略配置 JSON 语法错误: ' + err.message, 'warn');
+          }
+          return { ok: false, error: err.message, value: {} };
         }
+      };
+
+      function parseCustomStrategyConfigJson() {
+        const res = window.validateCustomStrategyConfigJson(false);
+        return res.ok ? res.value : {};
       }
 
       window.toggleBenchProxyFields = function () {
@@ -3871,6 +3964,13 @@ class CustomRebalanceStrategy(StrategyBase):
       /* Single-Day MOSEK / Convex QP / LP / Custom StrategyBase Solve Diagnostic */
       window.runOneDaySolveDiagnostic = async function () {
         const isCustom = state.posTab === 'custom';
+        if (isCustom) {
+          const v = window.validateCustomStrategyConfigJson(true);
+          if (!v.ok) {
+            document.getElementById('customStrategyConfig').focus();
+            return;
+          }
+        }
         const box = document.getElementById(isCustom ? 'customSolveResultBox' : 'oneDaySolveResultBox');
         const btn = document.getElementById(isCustom ? 'testCustomSolveBtn' : 'testSolveDayBtn');
         box.classList.remove('hidden');
@@ -3953,15 +4053,33 @@ class CustomRebalanceStrategy(StrategyBase):
         }
       };
 
+      window.selectFeeMode = function (mode, ev) {
+        if (ev && ev.target && ev.target.tagName === 'INPUT') {
+          return;
+        }
+        const radio = document.querySelector('input[name="feeModeRadio"][value="' + mode + '"]');
+        if (radio && !radio.checked) {
+          radio.checked = true;
+          window.onFeeModeChange();
+        }
+      };
+
       window.onFeeModeChange = function () {
-        const mode = document.querySelector('input[name="feeModeRadio"]:checked').value;
+        const checked = document.querySelector('input[name="feeModeRadio"]:checked');
+        const mode = checked ? checked.value : 'asymmetric';
         document.getElementById('feeAsymmetricFields').classList.toggle('hidden', mode !== 'asymmetric');
         document.getElementById('feeFlatFields').classList.toggle('hidden', mode !== 'flat');
+        const cAsym = document.getElementById('feeCardAsymmetric');
+        const cFlat = document.getElementById('feeCardFlat');
+        if (cAsym) cAsym.classList.toggle('active', mode === 'asymmetric');
+        if (cFlat) cFlat.classList.toggle('active', mode === 'flat');
       };
 
       function captureConfigSnapshot() {
-        const bridgeAlign = document.querySelector('input[name="bridgeAlign"]:checked').value;
-        const feeMode = document.querySelector('input[name="feeModeRadio"]:checked').value;
+        const bridgeAlignEl = document.querySelector('input[name="bridgeAlign"]:checked');
+        const bridgeAlign = bridgeAlignEl ? bridgeAlignEl.value : (state.extAlignOverride || 'T_close');
+        const feeModeEl = document.querySelector('input[name="feeModeRadio"]:checked');
+        const feeMode = feeModeEl ? feeModeEl.value : 'asymmetric';
         const adhoc = state.adHocExpr.trim() || document.getElementById('factorExprInput').value.trim();
         return {
           signal_id: state.predictionSignal ? state.predictionSignal.signal_id : null,
@@ -4074,6 +4192,7 @@ class CustomRebalanceStrategy(StrategyBase):
             },
             custom: {
               strategy_class: document.getElementById('customStrategyClass').value.trim(),
+              source_path: state.customStrategySourcePath || '',
               code: document.getElementById('customStrategyCode').value,
               config: parseCustomStrategyConfigJson()
             }
@@ -4128,6 +4247,14 @@ class CustomRebalanceStrategy(StrategyBase):
 
       window.executeFullBacktest = async function () {
         if (isRunningBacktest) return;
+        if (state.posTab === 'custom') {
+          const v = window.validateCustomStrategyConfigJson(true);
+          if (!v.ok) {
+            goToStage(4);
+            document.getElementById('customStrategyConfig').focus();
+            return;
+          }
+        }
         const cfg = captureConfigSnapshot();
 
         // Guard: if direct mode and neither pool nor ad_hoc_expr nor existing signal
@@ -4224,9 +4351,11 @@ class CustomRebalanceStrategy(StrategyBase):
       function renderStage5ExecSummary(res) {
         document.getElementById('execSummaryRunId').textContent = 'Run #' + res.id + ' (' + (res.run_folder || '') + ')';
         document.getElementById('sumFilledOrders').textContent = (res.execStats.filledOrders || 0).toLocaleString() + ' 笔';
-        document.getElementById('sumBlockedBreakdown').textContent =
+        const bEl = document.getElementById('sumBlockedBreakdown');
+        bEl.textContent =
           res.execStats.blockedT1 + ' / ' + res.execStats.blockedLimit + ' / ' + res.execStats.blockedSusp +
           ' (共 ' + (res.execStats.blockedTotal || 0) + ')';
+        bEl.title = 'Rust 状态机精确统计 (T+1锁仓 / 涨跌停 / 停牌)；日频开盘统一调仓天然满足隔夜 T+1 交收';
         document.getElementById('sumAvgPos').textContent = (res.execStats.avgPos * 100).toFixed(1) + '%';
         document.getElementById('sumCostDrag').textContent = '-' + formatPct(res.costDrag, false);
         document.getElementById('execSummaryBox').classList.remove('hidden');
@@ -4417,13 +4546,22 @@ class CustomRebalanceStrategy(StrategyBase):
       function renderCostSvg(cur) {
         const svg = document.getElementById('costSvg');
         const c = cur.costParts || { gross: 0, comm: 0, stamp: 0, slip: 0, net: 0 };
-        const items = [
-          { label: '毛收益', val: c.gross, color: '#1C2B45' },
-          { label: '佣金/过户', val: -c.comm, color: '#C83E2B' },
-          { label: '印花税', val: -c.stamp, color: '#A65E14' },
-          { label: '滑点/摩擦', val: -c.slip, color: '#8490A3' },
-          { label: '净收益', val: c.net, color: '#206A46' }
-        ];
+        const isFlat = (c.feeMode || cur.feeMode) === 'flat';
+        const items = isFlat
+          ? [
+              { label: '毛收益', val: c.gross, color: '#1C2B45' },
+              { label: '单边Flat费', val: -c.comm, color: '#C83E2B' },
+              { label: '印花(含)', val: -c.stamp, color: '#A65E14' },
+              { label: '滑点/摩擦', val: -c.slip, color: '#8490A3' },
+              { label: '净收益', val: c.net, color: '#206A46' }
+            ]
+          : [
+              { label: '毛收益', val: c.gross, color: '#1C2B45' },
+              { label: '佣金/过户', val: -c.comm, color: '#C83E2B' },
+              { label: '印花税', val: -c.stamp, color: '#A65E14' },
+              { label: '滑点/摩擦', val: -c.slip, color: '#8490A3' },
+              { label: '净收益', val: c.net, color: '#206A46' }
+            ];
         const W = 360, H = 135, padT = 18, padB = 22, padL = 10, padR = 10;
         const maxAbs = Math.max(0.05, ...items.map(d => Math.abs(d.val))) * 1.25;
         const zeroY = padT + (H - padT - padB) * 0.62;
@@ -4725,6 +4863,8 @@ class CustomRebalanceStrategy(StrategyBase):
       renderPostprocessList();
       renderFactorPool();
       renderStyleBounds();
+      onFeeModeChange();
+      validateCustomStrategyConfigJson(false);
       updateStepCompletionDots();
       initWorkbenchConnection();
     })();

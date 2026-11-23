@@ -2084,6 +2084,15 @@ pub fn run_stock_backtest<'py>(
         "blocked_orders",
         PyArray1::from_vec_bound(py, res.blocked_orders),
     )?;
+    out.set_item("blocked_t1", PyArray1::from_vec_bound(py, res.blocked_t1))?;
+    out.set_item(
+        "blocked_susp",
+        PyArray1::from_vec_bound(py, res.blocked_susp),
+    )?;
+    out.set_item(
+        "blocked_limit",
+        PyArray1::from_vec_bound(py, res.blocked_limit),
+    )?;
     out.set_item(
         "excess_returns",
         PyArray1::from_vec_bound(py, res.excess_returns),
@@ -2110,6 +2119,9 @@ pub fn run_stock_backtest<'py>(
     m.set_item("total_slippage", res.metrics.total_slippage)?;
     m.set_item("total_tax", res.metrics.total_tax)?;
     m.set_item("total_blocked_orders", res.metrics.total_blocked_orders)?;
+    m.set_item("total_blocked_t1", res.metrics.total_blocked_t1)?;
+    m.set_item("total_blocked_susp", res.metrics.total_blocked_susp)?;
+    m.set_item("total_blocked_limit", res.metrics.total_blocked_limit)?;
     m.set_item("max_leverage", res.metrics.max_leverage)?;
     m.set_item("bench_total_return", res.metrics.bench_total_return)?;
     m.set_item("bench_annual_return", res.metrics.bench_annual_return)?;

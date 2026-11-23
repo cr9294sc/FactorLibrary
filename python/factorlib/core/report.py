@@ -204,35 +204,63 @@ def _build_svg_equity_chart(equity: np.ndarray, dates: np.ndarray) -> str:
     return svg
 
 
-def _build_cost_waterfall_html(result: BacktestResult) -> str:
+def _infer_report_market(result: BacktestResult, market: str = "auto") -> str:
+    """识别报告所属市场域 (`stocks` | `futures`)。"""
+    norm = str(market or "auto").strip().lower()
+    if norm in ("stocks", "futures"):
+        return norm
+    extras = result.extras or {}
+    if any(k in extras for k in ("tax", "blocked_orders", "fee_mode", "entry_window")):
+        return "stocks"
+    return "futures"
+
+
+def _build_cost_waterfall_html(result: BacktestResult, *, market: str = "futures") -> str:
     """构建交易摩擦成本拆解瀑布图与明细 HTML。"""
     gross_pnl = float(np.sum(result.gross_pnl))
     fees = float(np.sum(result.fee))
+    tax = float(np.sum(result.extras.get("tax", 0.0))) if result.extras else 0.0
     slippage = float(np.sum(result.slippage))
     roll_cost = float(np.sum(result.roll_cost))
     net_pnl = float(np.sum(result.net_pnl))
 
-    tot_cost = fees + slippage
+    tot_cost = fees + tax + slippage
     cost_drag = (tot_cost / gross_pnl * 100.0) if gross_pnl > 0 else 0.0
+    eff_market = _infer_report_market(result, market)
 
-    return f"""
-    <div class="waterfall-container">
-      <table class="waterfall-table">
-        <thead>
-          <tr>
-            <th>核算项目</th>
-            <th>金额 (元)</th>
-            <th>占毛收益比</th>
-            <th>经济学语义</th>
+    if eff_market == "stocks":
+        fee_mode = str((result.extras or {}).get("fee_mode", "asymmetric")).strip().lower()
+        fee_rate = float((result.extras or {}).get("fee_rate", 0.0) or 0.0)
+        if fee_mode == "flat":
+            fee_label = f"- 统一单边费率 (Flat Fee, {fee_rate * 10000:.1f}bps)"
+            fee_desc = "买卖双边按成交额统一固定费率扣除（涵盖佣金/过户费/印花税全口径）"
+            tax_desc = "统一单边平费率模式下，印花税已并入单边固定费率，不另行拆分"
+        else:
+            fee_label = "- 券商佣金与过户费 (Commissions &amp; Transfer)"
+            fee_desc = "A 股实盘非对称双边佣金（含最低佣金约束）与过户费"
+            tax_desc = "仅股票卖出成交单边征收的印花税"
+        cost_rows_html = f"""
+          <tr class="wf-cost">
+            <td>{fee_label}</td>
+            <td>-¥{fees:,.2f}</td>
+            <td>{fees / max(gross_pnl, 1.0) * 100:.2f}%</td>
+            <td>{fee_desc}</td>
           </tr>
-        </thead>
-        <tbody>
-          <tr class="wf-gross">
-            <td><b>盯市毛收益 (Gross PnL)</b></td>
-            <td><b>¥{gross_pnl:,.2f}</b></td>
-            <td>100.0%</td>
-            <td>无摩擦理论交易产生的总差价与基差盈亏</td>
+          <tr class="wf-cost">
+            <td>- 卖出印花税 (Stamp Duty)</td>
+            <td>-¥{tax:,.2f}</td>
+            <td>{tax / max(gross_pnl, 1.0) * 100:.2f}%</td>
+            <td>{tax_desc}</td>
           </tr>
+          <tr class="wf-cost">
+            <td>- 冲击滑点成本 (Slippage)</td>
+            <td>-¥{slippage:,.2f}</td>
+            <td>{slippage / max(gross_pnl, 1.0) * 100:.2f}%</td>
+            <td>依据最小变动价位 tick_size 与设定滑点 bps 测算的撮合冲击</td>
+          </tr>"""
+        card_desc = "综合交易费率、印花税与滑点占毛收益的耗散比重。低于 20% 表明组合具备良好的容量与换手控制能力。"
+    else:
+        cost_rows_html = f"""
           <tr class="wf-cost">
             <td>- 交易所手续费 (Commissions)</td>
             <td>-¥{fees:,.2f}</td>
@@ -250,7 +278,28 @@ def _build_cost_waterfall_html(result: BacktestResult) -> str:
             <td>¥{roll_cost:,.2f}</td>
             <td>{roll_cost / max(gross_pnl, 1.0) * 100:.2f}%</td>
             <td>主力换月平旧开新独立发生的手续费与滑点</td>
+          </tr>"""
+        card_desc = "综合手续费与滑点占毛收益的耗散比重。低于 20% 表明因子具备极佳的容量与抗摩擦抗衰减能力。"
+
+    return f"""
+    <div class="waterfall-container">
+      <table class="waterfall-table">
+        <thead>
+          <tr>
+            <th>核算项目</th>
+            <th>金额 (元)</th>
+            <th>占毛收益比</th>
+            <th>经济学语义</th>
           </tr>
+        </thead>
+        <tbody>
+          <tr class="wf-gross">
+            <td><b>盯市毛收益 (Gross PnL)</b></td>
+            <td><b>¥{gross_pnl:,.2f}</b></td>
+            <td>100.0%</td>
+            <td>无摩擦理论交易产生的总收益（不含交易费税与滑点）</td>
+          </tr>
+          {cost_rows_html}
           <tr class="wf-net">
             <td><b>实际净盈亏 (Net PnL)</b></td>
             <td><b>¥{net_pnl:,.2f}</b></td>
@@ -261,7 +310,7 @@ def _build_cost_waterfall_html(result: BacktestResult) -> str:
       </table>
       <div class="friction-card">
         <p><b>摩擦磨损损耗率 (Cost Drag)</b>: <span class="badge {"badge-danger" if cost_drag > 30 else "badge-success"}">{cost_drag:.2f}%</span></p>
-        <p class="desc">综合手续费与滑点占毛收益的耗散比重。低于 20% 表明因子具备极佳的容量与抗摩擦抗衰减能力。</p>
+        <p class="desc">{card_desc}</p>
       </div>
     </div>
     """
@@ -448,8 +497,13 @@ def _build_svg_ic_and_excess_chart(
 def _build_v4_stats_html(
     v4_stats: dict[str, Any] | None,
     probe_report: dict[str, Any] | None = None,
+    *,
+    market: str = "futures",
 ) -> str:
     """构建 Layer 1 FactorLab Schema v4 统计归因与风格暴露 HTML 区块。"""
+    style_col_label = (
+        "A 股 Barra CNE5 风格 (Style)" if market == "stocks" else "期货标准风格 (Style)"
+    )
     if not v4_stats and not probe_report:
         return ""
 
@@ -558,7 +612,7 @@ def _build_v4_stats_html(
             <table class="extreme-table" style="margin-bottom: 20px;">
               <thead>
                 <tr>
-                  <th>期货标准风格 (Style)</th>
+                  <th>{style_col_label}</th>
                   <th>多头组暴露 (G_Top)</th>
                   <th>空头组暴露 (G_Bot)</th>
                   <th>多空净暴露 (L-S)</th>
@@ -591,9 +645,11 @@ def _build_v4_stats_html(
 def generate_html_report(
     result: BacktestResult,
     output_path: str | Path,
-    title: str = "FactorLibrary 期货实盘回测诊断报告",
+    title: str | None = None,
     v4_stats: dict[str, Any] | None = None,
     probe_report: dict[str, Any] | None = None,
+    *,
+    market: str = "auto",
 ) -> Path:
     """生成完全独立的交互式 HTML 诊断报告。
 
@@ -604,7 +660,9 @@ def generate_html_report(
     output_path : str | Path
         输出 HTML 文件的路径。
     title : str, optional
-        报告标题。
+        报告标题（未指定时按市场域自动选择 A 股或期货标题）。
+    market : str, optional
+        市场域 (`"auto"` | `"stocks"` | `"futures"`)，用于切换行业/风格/费用与底栏术语。
 
     Returns
     -------
@@ -614,11 +672,40 @@ def generate_html_report(
     out_file = Path(output_path)
     out_file.parent.mkdir(parents=True, exist_ok=True)
 
+    eff_market = _infer_report_market(result, market)
+    eff_title = title or (
+        "FactorLibrary A 股实盘回测诊断报告"
+        if eff_market == "stocks"
+        else "FactorLibrary 期货实盘回测诊断报告"
+    )
+
     m = result.metrics
     eq_chart = _build_svg_equity_chart(result.equity, result.dates)
     monthly_table = _build_monthly_table(result.dates, result.returns)
-    waterfall_html = _build_cost_waterfall_html(result)
-    v4_section_html = _build_v4_stats_html(v4_stats, probe_report)
+    waterfall_html = _build_cost_waterfall_html(result, market=eff_market)
+    v4_section_html = _build_v4_stats_html(v4_stats, probe_report, market=eff_market)
+
+    if eff_market == "stocks":
+        avg_pos_pct = (
+            float(np.nanmean(result.leverage)) * 100.0 if len(result.leverage) > 0 else 0.0
+        )
+        util_card_html = f"""      <div class="kpi-card">
+        <div class="kpi-label">平均 / 峰值仓位 (Position)</div>
+        <div class="kpi-value">{avg_pos_pct:.1f}%</div>
+        <div class="kpi-sub">峰值仓位杠杆: {m.get("max_leverage", 0.0):.2f}x</div>
+      </div>"""
+        footer_text = (
+            "FactorLibrary A 股量化研究闭环与回测平台 · Rust 极速计算内核与逐日盯市引擎支持"
+        )
+    else:
+        util_card_html = f"""      <div class="kpi-card">
+        <div class="kpi-label">最大保证金占用</div>
+        <div class="kpi-value">{m.get("max_margin_utilization", 0.0) * 100:.1f}%</div>
+        <div class="kpi-sub">峰值杠杆: {m.get("max_leverage", 0.0):.2f}x</div>
+      </div>"""
+        footer_text = (
+            "FactorLibrary 期货量化因子挖掘与回测平台 · Rust 极速计算内核与实盘逐日盯市引擎支持"
+        )
 
     # 寻找最佳与最差交易日
     rets = result.returns
@@ -643,7 +730,7 @@ def generate_html_report(
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <title>{title}</title>
+  <title>{eff_title}</title>
   <style>
     body {{
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -806,7 +893,7 @@ def generate_html_report(
 </head>
 <body>
   <div class="container">
-    <h1>{title}</h1>
+    <h1>{eff_title}</h1>
     <div class="sub-meta">
       回测区间: {result.dates[0]} 至 {result.dates[-1]} | 交易日数: {len(result.dates)} | 标的品种数: {len(result.symbols)}
     </div>
@@ -838,11 +925,7 @@ def generate_html_report(
         <div class="kpi-value">{m.get("annual_turnover", 0.0):.1f}x</div>
         <div class="kpi-sub">日均换手: {m.get("daily_turnover_mean", 0.0) * 100:.2f}%</div>
       </div>
-      <div class="kpi-card">
-        <div class="kpi-label">最大保证金占用</div>
-        <div class="kpi-value">{m.get("max_margin_utilization", 0.0) * 100:.1f}%</div>
-        <div class="kpi-sub">峰值杠杆: {m.get("max_leverage", 0.0):.2f}x</div>
-      </div>
+{util_card_html}
     </div>
 
     <!-- Layer 1 因子统计分布归因 (若传入) -->
@@ -878,7 +961,7 @@ def generate_html_report(
     </table>
 
     <footer>
-      FactorLibrary 期货量化因子挖掘与回测平台 · Rust 极速计算内核与实盘逐日盯市引擎支持
+      {footer_text}
     </footer>
   </div>
 </body>

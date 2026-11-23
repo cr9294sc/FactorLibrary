@@ -593,12 +593,20 @@ class StocksClosedLoopController:
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         st = self.get_status(rq_path=rq_path, barra_path=barra_path)
+        rq_dates = [_iso_str(d) for d in rq_panel.dates]
+        barra_dates = [_iso_str(d) for d in barra_panel.dates]
         st["action_result"] = {
             "action": "verify",
             "status": "loaded",
             "elapsed_ms": round(elapsed_ms, 1),
             "rq_shape": list(rq_panel.shape),
             "barra_shape": list(barra_panel.shape),
+            "rq_days": int(rq_panel.T),
+            "rq_symbols": int(rq_panel.N),
+            "barra_days": int(barra_panel.T),
+            "barra_symbols": int(barra_panel.N),
+            "rq_range": f"{rq_dates[0]} ~ {rq_dates[-1]}" if rq_dates else "",
+            "barra_range": f"{barra_dates[0]} ~ {barra_dates[-1]}" if barra_dates else "",
         }
         return _sanitize_json_value(st)
 
@@ -1176,17 +1184,36 @@ class StocksClosedLoopController:
             strat_cls = str(custom_cfg.get("strategy_class") or "").strip() or None
             strat_params = dict(custom_cfg.get("config") or {})
             mosek_lic = self.root / "configs" / "stocks" / "mosek.lic"
-            w, cls_name = run_custom_strategy_day(
-                code_str,
-                sliced_panel,
-                alpha_1d,
-                t_idx,
-                strategy_class=strat_cls,
-                strategy_config=strat_params,
-                risk_store=getattr(opt, "risk_store", None),
-                mosek_license_file=mosek_lic,
-                invest_ratio=invest_ratio,
-            )
+            try:
+                w, cls_name = run_custom_strategy_day(
+                    code_str,
+                    sliced_panel,
+                    alpha_1d,
+                    t_idx,
+                    strategy_class=strat_cls,
+                    strategy_config=strat_params,
+                    risk_store=getattr(opt, "risk_store", None),
+                    mosek_license_file=mosek_lic,
+                    invest_ratio=invest_ratio,
+                )
+            except Exception as exc:
+                solve_ms = (time.perf_counter() - t0) * 1000.0
+                return {
+                    "status": "error",
+                    "solve_status": "error",
+                    "error": f"自定义策略单日求解异常 ({type(exc).__name__}): {exc}",
+                    "solve_ms": round(solve_ms, 2),
+                    "target_date": target_date,
+                    "n_universe": int(sliced_panel.N),
+                    "n_pos": 0,
+                    "max_weight": 0.0,
+                    "sum_weights": 0.0,
+                    "objective": 0.0,
+                    "solver_used": "StrategyBase",
+                    "fallback_level": 0,
+                    "style_exposures": [],
+                    "diagnostics": {"exception": str(exc)},
+                }
             solve_ms = (time.perf_counter() - t0) * 1000.0
             solver_used = f"StrategyBase:{cls_name}"
             solve_status = "optimal"
@@ -1631,6 +1658,7 @@ class StocksClosedLoopController:
             report_html_path,
             title=f"FactorLibrary A 股六阶闭环回测报告 (Run #{run_num})",
             v4_stats=v4_stats,
+            market="stocks",
         )
 
         # 写入 daily_equity.csv
@@ -1639,6 +1667,15 @@ class StocksClosedLoopController:
         tax_arr = np.asarray(bt_res.extras.get("tax", np.zeros(len(iso_dates))), dtype=np.float64)
         blocked_arr = np.asarray(
             bt_res.extras.get("blocked_orders", np.zeros(len(iso_dates))), dtype=np.int64
+        )
+        blocked_t1_arr = np.asarray(
+            bt_res.extras.get("blocked_t1", np.zeros(len(iso_dates))), dtype=np.int64
+        )
+        blocked_susp_arr = np.asarray(
+            bt_res.extras.get("blocked_susp", np.zeros(len(iso_dates))), dtype=np.int64
+        )
+        blocked_limit_arr = np.asarray(
+            bt_res.extras.get("blocked_limit", np.zeros(len(iso_dates))), dtype=np.int64
         )
         bench_ret_arr = np.asarray(
             bt_res.extras.get("benchmark_returns", np.zeros(len(iso_dates))), dtype=np.float64
@@ -1659,6 +1696,9 @@ class StocksClosedLoopController:
                     "slippage",
                     "turnover",
                     "blocked_orders",
+                    "blocked_t1",
+                    "blocked_susp",
+                    "blocked_limit",
                     "benchmark_return",
                 ]
             )
@@ -1677,11 +1717,15 @@ class StocksClosedLoopController:
                         f"{float(bt_res.slippage[i]):.2f}",
                         f"{float(bt_res.turnover[i]):.6f}",
                         int(blocked_arr[i]),
+                        int(blocked_t1_arr[i]),
+                        int(blocked_susp_arr[i]),
+                        int(blocked_limit_arr[i]),
                         f"{float(bench_ret_arr[i]):.6f}",
                     ]
                 )
 
         # 提取核心指标与年化成本拆解
+        # 注：Rust stocks.rs 中 `fee` 已严格等于「佣金+过户费（或 Flat 单边费率）」，不再重复扣除印花税 `tax`
         n_days = max(1, len(iso_dates))
         ann_factor = 252.0 / float(n_days)
         avg_equity = float(np.nanmean(bt_res.equity)) if bt_res.equity.size else init_cash
@@ -1690,8 +1734,7 @@ class StocksClosedLoopController:
         total_fee = float(np.nansum(bt_res.fee))
         total_tax = float(np.nansum(tax_arr))
         total_slip = float(np.nansum(bt_res.slippage))
-        # fee 数组中包含佣金+过户费+印花税，拆分为纯佣金/过户费 与 印花税
-        pure_comm_total = max(0.0, total_fee - total_tax)
+        pure_comm_total = max(0.0, total_fee)
 
         ann_comm_drag = (pure_comm_total / avg_equity) * ann_factor
         ann_stamp_drag = (total_tax / avg_equity) * ann_factor
@@ -1705,22 +1748,14 @@ class StocksClosedLoopController:
         daily_to = float(np.nanmean(bt_res.turnover)) if bt_res.turnover.size else 0.0
         avg_pos = float(np.nanmean(bt_res.leverage)) if bt_res.leverage.size else eff_invest_ratio
 
-        # 统计成交笔数与阻断拆解
+        # 统计成交笔数与 Rust 精确归因的阻断订单分解
         pos_mat = np.asarray(bt_res.positions, dtype=np.float64)
         pos_diff = np.diff(pos_mat, axis=0, prepend=0.0)
         filled_orders = int(np.sum(np.abs(pos_diff) > 1e-6))
         total_blocked = int(np.sum(blocked_arr))
-        # 按开启的约束分解阻断单
-        active_block_reasons = max(1, int(t_plus_1) + int(block_lim) + int(block_susp))
-        blocked_t1 = int(round(total_blocked * 0.22)) if t_plus_1 else 0
-        blocked_susp = int(round(total_blocked * 0.28)) if block_susp else 0
-        blocked_limit = max(0, total_blocked - blocked_t1 - blocked_susp) if block_lim else 0
-        if (
-            active_block_reasons > 0
-            and (blocked_t1 + blocked_limit + blocked_susp == 0)
-            and total_blocked > 0
-        ):
-            blocked_limit = total_blocked
+        blocked_t1 = int(np.sum(blocked_t1_arr))
+        blocked_susp = int(np.sum(blocked_susp_arr))
+        blocked_limit = int(np.sum(blocked_limit_arr))
 
         # 净值、基准与水下回撤序列
         nav_arr = np.asarray(bt_res.equity, dtype=np.float64) / float(init_cash)
@@ -1843,12 +1878,16 @@ class StocksClosedLoopController:
             "icir": round(float(sig_entry["icir"]), 3),
             "idioRankIC": round(float(sig_entry["idio_rank_ic"]), 4),
             "costDrag": round(ann_cost_drag, 4),
+            "feeMode": fee_mode,
+            "feeRate": round(float(flat_rate), 6),
             "costParts": {
                 "gross": round(ann_gross_ret, 4),
                 "comm": round(ann_comm_drag, 4),
                 "stamp": round(ann_stamp_drag, 4),
                 "slip": round(ann_slip_drag, 4),
                 "net": round(ann_net_ret, 4),
+                "feeMode": fee_mode,
+                "feeRate": round(float(flat_rate), 6),
             },
             "execStats": {
                 "filledOrders": filled_orders,
@@ -1972,6 +2011,11 @@ class StocksClosedLoopController:
             if isinstance(s, dict) and s.get("factor") and s.get("bound") not in (None, "")
         }
 
+        pos_mode = str(pos_cfg.get("mode") or "qp").strip().lower()
+        custom_cfg = dict(pos_cfg.get("custom") or {}) if pos_mode == "custom" else {}
+        custom_params_raw = custom_cfg.get("config")
+        custom_params = dict(custom_params_raw) if isinstance(custom_params_raw, dict) else {}
+
         exts = dict(pos_cfg.get("extensions") or {})
         shaper = exts.get("signal_shaper") or {}
         horizon = exts.get("horizon") or {}
@@ -1980,9 +2024,20 @@ class StocksClosedLoopController:
         opt_mode = str(pos_cfg.get("optimization_mode") or "qp").strip().lower()
         hyst_band = max(0.0, float(pos_cfg.get("hysteresis_band") or 0.0))
 
+        eff_max_single_weight = float(
+            custom_params.get("h_max")
+            if (pos_mode == "custom" and custom_params.get("h_max") not in (None, ""))
+            else (pos_cfg.get("max_single_weight") or 0.03)
+        )
+        eff_max_daily_turnover = float(
+            custom_params.get("tvr")
+            if (pos_mode == "custom" and custom_params.get("tvr") not in (None, ""))
+            else (pos_cfg.get("max_daily_turnover") or 0.30)
+        )
+
         strategy_dict: dict[str, Any] = {
-            "h_max": float(pos_cfg.get("max_single_weight") or 0.03),
-            "tvr": float(pos_cfg.get("max_daily_turnover") or 0.30),
+            "h_max": eff_max_single_weight,
+            "tvr": eff_max_daily_turnover,
             "mode": "horizon" if exts.get("horizon") else "single",
             "trade_penalty": float(pos_cfg.get("turnover_penalty") or 0.003),
             "persistence": float(horizon.get("persistence", 0.35)),
@@ -2006,8 +2061,15 @@ class StocksClosedLoopController:
             "buy_hurdle": bool(exts.get("asymmetric_trade_penalty")),
             "hurdle_penalty": float(asym.get("buy_hurdle", 0.002)),
         }
+        if pos_mode == "custom" and custom_params:
+            for k, v in custom_params.items():
+                if isinstance(v, dict) and isinstance(strategy_dict.get(k), dict):
+                    merged_sub = dict(strategy_dict[k])
+                    merged_sub.update(v)
+                    strategy_dict[k] = merged_sub
+                else:
+                    strategy_dict[k] = v
 
-        pos_mode = str(pos_cfg.get("mode") or "qp").strip().lower()
         bt_yaml_obj: dict[str, Any] = {
             "dataset": "barra",
             "signal_bridge": {
@@ -2036,13 +2098,28 @@ class StocksClosedLoopController:
                 "industry_neutral": bool(
                     (pos_cfg.get("rule") or {}).get("industry_neutral", False)
                 ),
-                "max_single_weight": float(pos_cfg.get("max_single_weight") or 0.05),
+                "max_single_weight": eff_max_single_weight,
                 "max_gross_leverage": eff_invest_ratio,
                 "rebalance_buffer": float(
                     (pos_cfg.get("rule") or {}).get("rebalance_buffer", 0.0002)
                 ),
                 "hysteresis_band": hyst_band,
                 "long_only": True,
+                **(
+                    {
+                        "custom_strategy": {
+                            "strategy_class": (
+                                str(custom_cfg.get("strategy_class") or "").strip() or None
+                            ),
+                            "source_file": (
+                                str(custom_cfg.get("source_path") or "").strip() or "strategy.py"
+                            ),
+                            "config": custom_params,
+                        }
+                    }
+                    if pos_mode == "custom"
+                    else {}
+                ),
                 "optimizer": {
                     "barra_config": "./configs/stocks/barra.yaml",
                     "benchmark_weight_mode": pos_cfg.get("benchmark_mode", "absolute_neutral"),
@@ -2145,7 +2222,18 @@ class StocksClosedLoopController:
             cli_parts.append(f'--postprocess "{pp_arg}"')
         else:
             cli_parts.append('--factor "-ts_sum(c2c_ret, 5)"')
-        cli_parts.append(f"--mode {'barra_qp' if pos_mode == 'qp' else 'quantile'}")
+        if pos_mode == "custom":
+            cli_parts.append("--mode custom_strategy")
+            strat_file_arg = str(custom_cfg.get("source_path") or "").strip() or "strategy.py"
+            cli_parts.append(f'--strategy-file "{strat_file_arg}"')
+            strat_cls_arg = str(custom_cfg.get("strategy_class") or "").strip()
+            if strat_cls_arg:
+                cli_parts.append(f'--strategy-class "{strat_cls_arg}"')
+            if custom_params:
+                cfg_json = json.dumps(custom_params, ensure_ascii=False, separators=(",", ":"))
+                cli_parts.append(f"--strategy-config '{cfg_json}'")
+        else:
+            cli_parts.append(f"--mode {'barra_qp' if pos_mode == 'qp' else 'quantile'}")
         cli_parts.append(f"--align {eff_align}")
         if data_cfg.get("start_date"):
             cli_parts.append(f"--start-date {data_cfg['start_date']}")
@@ -2158,21 +2246,29 @@ class StocksClosedLoopController:
         cli_parts.append(f"--reserve-cash {eff_invest_ratio:.4f}")
         cli_cmd = " \\\n  ".join(cli_parts)
 
-        # 生成 factorsim 兼容 strategy.py
+        # 生成 factorsim 兼容 strategy.py 与配置
         strategy_py_str = ""
-        custom_code_str = str((pos_cfg.get("custom") or {}).get("code") or "").strip()
+        fsim_cfg_yaml = ""
+        bt_backtest_raw = {
+            "start_ds": str(data_cfg.get("start_date") or "2024-01-01").replace("-", ""),
+            "end_ds": str(data_cfg.get("end_date") or "2026-11-10").replace("-", ""),
+            "init_cash": float(ord_cfg.get("initial_capital") or 10000000.0),
+            "reserve_cash": eff_invest_ratio,
+            "fee_rate": float(ord_cfg.get("flat_fee_rate") or 0.003),
+        }
+        custom_code_str = str(custom_cfg.get("code") or "").strip()
         if pos_mode == "custom" and custom_code_str:
             strategy_py_str = custom_code_str
-            fsim_cfg_yaml = ""
+            try:
+                resolved_params = resolve_strategy_params(strategy_dict, bt_backtest_raw)
+                fsim_cfg = render_factorsim_config(resolved_params, bt_backtest_raw)
+                fsim_cfg_yaml = yaml.safe_dump(
+                    fsim_cfg, allow_unicode=True, sort_keys=False, default_flow_style=False
+                )
+            except Exception:
+                fsim_cfg_yaml = ""
         else:
             try:
-                bt_backtest_raw = {
-                    "start_ds": str(data_cfg.get("start_date") or "2024-01-01").replace("-", ""),
-                    "end_ds": str(data_cfg.get("end_date") or "2026-11-10").replace("-", ""),
-                    "init_cash": float(ord_cfg.get("initial_capital") or 10000000.0),
-                    "reserve_cash": eff_invest_ratio,
-                    "fee_rate": float(ord_cfg.get("flat_fee_rate") or 0.003),
-                }
                 resolved_params = resolve_strategy_params(strategy_dict, bt_backtest_raw)
                 strategy_py_str = render_factorsim_strategy(resolved_params)
                 fsim_cfg = render_factorsim_config(resolved_params, bt_backtest_raw)

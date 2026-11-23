@@ -2177,6 +2177,7 @@ class StocksClosedLoopController:
                 )
                 else "vwap_open_30m",
                 "price_basis": ord_cfg.get("price_basis", "hfq"),
+                "invest_ratio": round(eff_invest_ratio, 4),
                 "reserve_cash": round(eff_invest_ratio, 4),
             },
         }
@@ -2200,6 +2201,12 @@ class StocksClosedLoopController:
 
         backtest_yaml_str = yaml.safe_dump(
             bt_yaml_obj, allow_unicode=True, sort_keys=False, default_flow_style=False
+        )
+        cash_res_pct = (1.0 - float(eff_invest_ratio)) * 100.0
+        inv_pct = float(eff_invest_ratio) * 100.0
+        backtest_yaml_str = backtest_yaml_str.replace(
+            f"  reserve_cash: {round(eff_invest_ratio, 4)}\n",
+            f"  reserve_cash: {round(eff_invest_ratio, 4)}  # 沿用 factorsim 契约 (= invest_ratio，代表 {inv_pct:.1f}% 目标仓位 / {cash_res_pct:.1f}% 现金预留)\n",
         )
         fees_yaml_str = yaml.safe_dump(
             fees_yaml_obj, allow_unicode=True, sort_keys=False, default_flow_style=False
@@ -2243,7 +2250,7 @@ class StocksClosedLoopController:
         if fee_mode == "flat":
             cli_parts.append(f"--fee-rate {float(ord_cfg.get('flat_fee_rate') or 0.003)}")
         cli_parts.append(f"--init-cash {float(ord_cfg.get('initial_capital') or 10000000.0):.0f}")
-        cli_parts.append(f"--reserve-cash {eff_invest_ratio:.4f}")
+        cli_parts.append(f"--invest-ratio {eff_invest_ratio:.4f}")
         cli_cmd = " \\\n  ".join(cli_parts)
 
         # 生成 factorsim 兼容 strategy.py 与配置

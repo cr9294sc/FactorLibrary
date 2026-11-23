@@ -684,10 +684,32 @@ class PatientRebalancer(StrategyBase):
     exp = r_exp.json()
     assert "input_signal_alignment: T_exec" in exp["backtest_yaml"]
     assert "--align T_exec" in exp["cli_command"]
+    assert "invest_ratio: 0.9" in exp["backtest_yaml"]
+    assert "reserve_cash: 0.9  #" in exp["backtest_yaml"]
+    assert "--invest-ratio 0.9000" in exp["cli_command"]
     assert "optimization_mode: lp" in exp["backtest_yaml"]
     assert "hysteresis_band: 0.002" in exp["backtest_yaml"]
 
-    # 6. BUG-07, BUG-09, BUG-10, BUG-11: HTML/JS structural regression checks
+    # 5b. Stage 2 Probe API AST dependencies schema check (variables & functions)
+    r_probe = client.post(
+        "/api/stocks/probe",
+        json={
+            "name": "probe_ast_check",
+            "factor_type": "expression",
+            "expression": "-ts_sum(c2c_ret, 5)",
+            "postprocess": ["indNeut:sector"],
+        },
+    )
+    assert r_probe.status_code == 200
+    probe_json = r_probe.json()
+    assert any(v.get("name") == "c2c_ret" for v in probe_json["dependencies"]["variables"])
+    assert "ts_sum" in probe_json["dependencies"]["functions"]
+    assert any(
+        v.get("name") == "sector"
+        for v in (probe_json.get("postprocess_dependencies") or {}).get("variables", [])
+    )
+
+    # 6. BUG-07, BUG-09, BUG-10, BUG-11 + Probe AST / LP Cap / Export Hint structural checks
     html = (resolve_frontend_dir() / "index.html").read_text(encoding="utf-8")
     assert 'id="btnDownloadCsv" href="#" download="daily_equity.csv"' in html
     assert "top: 64px;" in html
@@ -703,6 +725,11 @@ class PatientRebalancer(StrategyBase):
     assert 'id="feeCardAsymmetric"' in html
     assert 'id="feeCardFlat"' in html
     assert "selectFeeMode" in html
+    assert "deps.variables" in html
+    assert "deps.functions" in html
+    assert 'id="lpCapAdviceBanner"' in html
+    assert "applyLpRecommendedCap" in html
+    assert 'id="exportCashSemanticsHint"' in html
 
     # 7. Export custom strategy params & --mode custom_strategy CLI parity
     custom_exp_payload = {
@@ -746,6 +773,7 @@ class PatientRebalancer(StrategyBase):
 def test_compat_shim_and_cli_custom_strategy(tmp_path: Path) -> None:
     """验证无 pandas 环境下 _CompatSeries/_CompatDataFrame 常用量化方法与 run_stocks_backtest --mode custom_strategy CLI 闭环。"""
     import importlib.util
+    import json
 
     import numpy as np
     from factorlib.markets.stocks.custom_strategy import _CompatDataFrame, _CompatSeries
@@ -808,12 +836,16 @@ class RollingShimStrategy(StrategyBase):
             "RollingShimStrategy",
             "--strategy-config",
             '{"h_max": 0.25}',
+            "--invest-ratio",
+            "0.9",
             "--output-dir",
             str(out_dir),
         ],
         root_dir=Path(__file__).resolve().parents[2],
     )
     assert rc == 0
+    metrics_obj = json.loads((out_dir / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics_obj["reserve_cash"] == 0.9
     assert (out_dir / "report.html").is_file()
     assert (out_dir / "metrics.json").is_file()
     report_txt = (out_dir / "report.html").read_text(encoding="utf-8")

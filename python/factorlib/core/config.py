@@ -851,7 +851,7 @@ class StockExecutionConfig:
     allow_short: bool = False
     entry_window: str = "open"
     price_basis: str = "hfq"
-    # 现金预留比例（真实持仓漂移闭环归一化基准，如 factorsim 作业 0.9）
+    # 目标有效仓位比例 / factorsim reserve_cash 兼容字段（0.9 = 90% 目标仓位 + 10% 现金预留）
     reserve_cash: float = 1.0
 
     def __post_init__(self) -> None:
@@ -1116,10 +1116,15 @@ def load_stock_backtest_config(path: Path, root: Path | None = None) -> StockBac
     if start_d is not None and end_d is not None and start_d > end_d:
         raise ConfigError("stocks backtest.yaml timeline.start_date 不得晚于 end_date")
 
+    exec_kwargs = dict(exec_sec)
+    invest_alias = exec_kwargs.pop("invest_ratio", None)
+    if "reserve_cash" not in exec_kwargs and invest_alias is not None:
+        exec_kwargs["reserve_cash"] = float(invest_alias)
+
     return StockBacktestConfig(
         capital=CapitalConfig(**cap_sec),
         portfolio=StockPortfolioConfig(**port_sec),
-        execution=StockExecutionConfig(**exec_sec),
+        execution=StockExecutionConfig(**exec_kwargs),
         strategy=dict(strategy_sec),
         dataset=str(raw.get("dataset", "barra")),
         signal_bridge=signal_bridge,
@@ -1161,7 +1166,9 @@ def apply_stock_backtest_profile(
         port = replace(port, mode=str(prof["portfolio_mode"]))
 
     exe = bt_cfg.execution
-    if "reserve_cash" in prof and prof["reserve_cash"] is not None:
+    if "invest_ratio" in prof and prof["invest_ratio"] is not None:
+        exe = replace(exe, reserve_cash=float(prof["invest_ratio"]))
+    elif "reserve_cash" in prof and prof["reserve_cash"] is not None:
         exe = replace(exe, reserve_cash=float(prof["reserve_cash"]))
 
     sb = bt_cfg.signal_bridge

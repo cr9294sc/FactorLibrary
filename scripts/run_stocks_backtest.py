@@ -146,7 +146,18 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--fee-rate", type=float, default=None, help="覆盖 flat 单边费率")
     parser.add_argument("--init-cash", type=float, default=None, help="覆盖初始资金")
-    parser.add_argument("--reserve-cash", type=float, default=None, help="覆盖现金预留比例 (0, 1]")
+    parser.add_argument(
+        "--invest-ratio",
+        type=float,
+        default=None,
+        help="覆盖目标仓位比例 (0, 1]，例如 0.9 表示 90%% 目标仓位 / 10%% 现金预留",
+    )
+    parser.add_argument(
+        "--reserve-cash",
+        type=float,
+        default=None,
+        help="factorsim 兼容仓位系数别名 (同 --invest-ratio，0.9 表示 90%% 仓位)",
+    )
     parser.add_argument(
         "--config",
         type=Path,
@@ -276,7 +287,12 @@ def _apply_cli_overrides(
         bt_cfg = replace(bt_cfg, capital=replace(bt_cfg.capital, init_cash=float(args.init_cash)))
     if args.mode is not None:
         bt_cfg = replace(bt_cfg, portfolio=replace(bt_cfg.portfolio, mode=str(args.mode)))
-    if args.reserve_cash is not None:
+    if args.invest_ratio is not None:
+        bt_cfg = replace(
+            bt_cfg,
+            execution=replace(bt_cfg.execution, reserve_cash=float(args.invest_ratio)),
+        )
+    elif args.reserve_cash is not None:
         bt_cfg = replace(
             bt_cfg,
             execution=replace(bt_cfg.execution, reserve_cash=float(args.reserve_cash)),

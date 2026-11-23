@@ -1840,7 +1840,7 @@ def compute(context):
             <div class="grid-4">
               <div>
                 <label class="field-label" for="maxSingleW">max_single_weight (单票上限)</label>
-                <input id="maxSingleW" type="number" class="mono" step="0.005" placeholder="留空表示不限制，如 0.03" />
+                <input id="maxSingleW" type="number" class="mono" step="0.005" placeholder="留空表示不限制，如 0.03" oninput="updateLpCapGuidance()" />
               </div>
               <div>
                 <label class="field-label" for="maxActiveW">max_active_weight (主动偏离上限)</label>
@@ -1853,6 +1853,12 @@ def compute(context):
               <div>
                 <label class="field-label" for="hysteresisBandInput">hysteresis_band (调仓迟滞带)</label>
                 <input id="hysteresisBandInput" type="number" class="mono" step="0.0005" min="0" max="0.5" placeholder="0 或留空关闭，如 0.001" />
+              </div>
+            </div>
+            <div id="lpCapAdviceBanner" class="hidden role-callout" style="margin-top:10px; border-left-color:#A65E14; background:#FFF9EC;">
+              <div class="row-between" style="gap:10px;">
+                <span class="mono" style="font-size:12px; color:#7A440C;"><strong>[LP 集中度提示]</strong> 纯线性规划 (LP) 无二阶方差风险惩罚，若 <span class="mono">max_single_weight</span> 留空或过高将极度集中持股；建议限制单票上限在 <strong>1%~2%</strong>（如 <span class="mono">0.015</span>）。</span>
+                <button type="button" class="btn btn-sm" style="flex-shrink:0; border-color:#A65E14; color:#7A440C;" onclick="applyLpRecommendedCap()">一键填入推荐上限 (0.015)</button>
               </div>
             </div>
           </div>
@@ -2516,13 +2522,14 @@ class CustomRebalanceStrategy(StrategyBase):
         <button class="tab-btn" id="exptab-strategy" onclick="switchExportTab('strategy')">3. 外部兼容策略 (strategy.py)</button>
       </div>
       <div class="modal-body">
-        <div class="row-between" style="margin-bottom:10px;">
+        <div class="row-between" style="margin-bottom:8px;">
           <span id="exportModalDesc" class="muted" style="font-size:12px;">以下内容由当前工作台配置实时生成，可直接用于生产环境或 CLI 复现。</span>
           <div class="row-inline">
             <button class="btn btn-sm" onclick="copyExportText()">复制内容</button>
             <button class="btn btn-sm btn-navy" onclick="downloadExportFile()">下载文件</button>
           </div>
         </div>
+        <div id="exportCashSemanticsHint" class="mono" style="margin-bottom:8px; padding:6px 10px; background:#F4F6F9; border:var(--border-soft); font-size:11.5px; color:var(--ink-navy);"></div>
         <pre id="yamlCodePre" class="yaml-pre"></pre>
       </div>
     </div>
@@ -3257,9 +3264,17 @@ class CustomRebalanceStrategy(StrategyBase):
         const isOk = res.status === 'ok';
         const reqs = res.execution_requirements || {};
         const deps = res.dependencies || {};
-        const expFields = (deps.explicit_fields || []).join(', ') || '无';
-        const impFields = (deps.implicit_fields || []).join(', ') || '无';
-        const opsUsed = (deps.operators || []).join(', ') || (res.factor_type === 'code' ? 'Python Sandbox' : '基础表达式');
+        const ppDeps = res.postprocess_dependencies || {};
+        const expVarList = Array.isArray(deps.variables)
+          ? deps.variables.map(v => typeof v === 'string' ? v : (v.name + (v.window && v.window > 1 ? '(' + v.window + 'd)' : '')))
+          : (deps.explicit_fields || []);
+        const ppVarList = Array.isArray(ppDeps.variables)
+          ? ppDeps.variables.map(v => typeof v === 'string' ? v : (v.name + (v.source_op ? '[' + v.source_op + ']' : '')))
+          : (deps.implicit_fields || []);
+        const fnList = Array.isArray(deps.functions) ? deps.functions : (deps.operators || []);
+        const expFields = expVarList.join(', ') || '无';
+        const impFields = ppVarList.join(', ') || '无';
+        const opsUsed = fnList.join(', ') || (res.factor_type === 'code' ? 'Python Sandbox' : '基础表达式');
         const covPct = res.coverage != null ? (res.coverage * 100).toFixed(1) + '%' : '—';
         const msTxt = res.elapsed_ms != null ? res.elapsed_ms.toFixed(1) + ' ms' : '—';
 
@@ -3820,6 +3835,32 @@ class CustomRebalanceStrategy(StrategyBase):
         });
       };
 
+      window.updateLpCapGuidance = function () {
+        const mode = document.getElementById('optModeSelect').value;
+        const isLp = mode === 'lp';
+        const maxSingleEl = document.getElementById('maxSingleW');
+        const banner = document.getElementById('lpCapAdviceBanner');
+        if (maxSingleEl) {
+          maxSingleEl.placeholder = isLp
+            ? 'LP 推荐 0.01~0.02，如 0.015'
+            : '留空表示不限制，如 0.03';
+        }
+        if (banner && maxSingleEl) {
+          const val = parseFloat(maxSingleEl.value);
+          const showWarn = isLp && (Number.isNaN(val) || val <= 0 || val > 0.05);
+          banner.classList.toggle('hidden', !showWarn);
+        }
+      };
+
+      window.applyLpRecommendedCap = function () {
+        const maxSingleEl = document.getElementById('maxSingleW');
+        if (maxSingleEl) {
+          maxSingleEl.value = '0.015';
+          window.updateLpCapGuidance();
+          showToast('已填入纯 LP 推荐单票上限: 0.015 (1.5%)', 'ok');
+        }
+      };
+
       window.onOptModeChange = function () {
         const mode = document.getElementById('optModeSelect').value;
         const isLp = mode === 'lp';
@@ -3835,6 +3876,7 @@ class CustomRebalanceStrategy(StrategyBase):
           raInput.value = raInput.dataset.prevVal;
           srCheck.checked = true;
         }
+        window.updateLpCapGuidance();
       };
 
       window.loadWorkspaceStrategyFile = async function (pathVal) {
@@ -4736,6 +4778,16 @@ class CustomRebalanceStrategy(StrategyBase):
           document.getElementById('yamlModalTitle').textContent = '当前工作台配置 · CLI · 外部兼容策略';
         }
 
+        const cashHintEl = document.getElementById('exportCashSemanticsHint');
+        if (cashHintEl && cfg && cfg.orders) {
+          const effInv = Number(cfg.orders.invest_ratio != null ? cfg.orders.invest_ratio : (cfg.orders.reserve_cash != null ? cfg.orders.reserve_cash : 1.0));
+          const cashRes = Math.max(0.0, 1.0 - effInv);
+          cashHintEl.textContent =
+            '仓位与现金口径说明: 目标仓位 invest_ratio = ' + effInv.toFixed(4) +
+            ' (' + (effInv * 100).toFixed(1) + '%) · 实际预留现金 ' + (cashRes * 100).toFixed(1) +
+            '% (YAML execution.reserve_cash 沿用 factorsim 契约写法 = ' + effInv.toFixed(4) + ')';
+        }
+
         document.getElementById('yamlModal').classList.remove('hidden');
 
         if (state.backendOnline) {
@@ -4864,6 +4916,7 @@ class CustomRebalanceStrategy(StrategyBase):
       renderFactorPool();
       renderStyleBounds();
       onFeeModeChange();
+      onOptModeChange();
       validateCustomStrategyConfigJson(false);
       updateStepCompletionDots();
       initWorkbenchConnection();

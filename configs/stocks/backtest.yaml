@@ -90,7 +90,7 @@ execution:
   allow_short: false
   entry_window: "vwap_open_30m"      # 与 barra 执行时钟严格一致
   price_basis: "hfq"
-  reserve_cash: 1.0                  # 现金预留比例（<1 时按该比例归一化真实漂移持仓，如 0.9）
+  reserve_cash: 1.0                  # 目标有效仓位系数（factorsim 契约命名：0.9 = 90% 仓位 + 10% 现金预留；1.0 = 满仓）
 
 # 内置一键作业预设（由 scripts/run_stocks_backtest.py --profile 调用，免去每次手动改配置）
 profiles:

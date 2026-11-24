@@ -449,3 +449,32 @@ def test_futures_fees_yaml_covers_all_97_products():
         ind_syms = set(pl.read_parquet(ind_path)["underlying_symbol"].to_list())
         missing = ind_syms - set(products.keys())
         assert not missing, f"fees.yaml 缺失品种: {sorted(missing)}"
+
+
+def test_execution_config_m2_fields_and_backtest_yaml():
+    """验证 M2: ExecutionConfig 双时钟、双费率模式、滑点与默认 backtest.yaml 解析。"""
+    cfg = load_backtest_config(Path("configs/futures/backtest.yaml"))
+    assert cfg.execution.exec_clock == "default"
+    assert cfg.execution.fee_mode == "realistic"
+    assert cfg.execution.flat_fee_rate == 0.0
+    assert cfg.execution.slip_bps == 0.0
+    assert cfg.execution.use_panel_specs is True
+
+    valid_flat = ExecutionConfig(
+        exec_clock="day_open_30m",
+        fee_mode="flat",
+        flat_fee_rate=0.0003,
+        slip_bps=1.5,
+        use_panel_specs=False,
+    )
+    assert valid_flat.exec_clock == "day_open_30m"
+    assert valid_flat.fee_mode == "flat"
+
+    with pytest.raises(ConfigError):
+        ExecutionConfig(exec_clock="invalid_clock")
+    with pytest.raises(ConfigError):
+        ExecutionConfig(fee_mode="unknown_mode")
+    with pytest.raises(ConfigError):
+        ExecutionConfig(flat_fee_rate=-1e-4)
+    with pytest.raises(ConfigError):
+        ExecutionConfig(slip_bps=-0.5)

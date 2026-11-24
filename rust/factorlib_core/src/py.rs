@@ -8,8 +8,8 @@
 
 use crate::backtest::fast::{run_fast_backtest as run_fast_backtest_impl, FastBacktestConfig};
 use crate::backtest::futures::{
-    run_futures_backtest as run_futures_backtest_impl, FeeType, FuturesBacktestConfig,
-    RoundingMode, SymbolSpec,
+    run_futures_backtest_v2 as run_futures_backtest_v2_impl, FeeType, FuturesBacktestConfig,
+    FuturesDynamicInputs, RoundingMode, SymbolSpec,
 };
 use crate::backtest::stocks::{run_stock_backtest as run_stock_backtest_impl, StockBacktestConfig};
 use crate::expr::cache::SubExprCache;
@@ -1617,7 +1617,7 @@ pub fn run_fast_backtest<'py>(
     Ok(out)
 }
 
-/// 期货实盘离散手数与逐日盯市回测函数。
+/// 期货实盘离散手数与逐日盯市回测函数 (支持动态 2D 规格、延迟换月与平费率对账)。
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
 #[pyo3(signature = (
@@ -1633,7 +1633,16 @@ pub fn run_fast_backtest<'py>(
     init_cash=10000000.0,
     max_margin_ratio=0.50,
     margin_safety_multiplier=1.1,
-    lot_rounding="round"
+    lot_rounding="round",
+    multiplier_mat=None,
+    prev_multiplier_mat=None,
+    margin_rate_mat=None,
+    settle_price_old=None,
+    limit_up_old=None,
+    limit_down_old=None,
+    is_unilateral_old=None,
+    flat_fee_rate=0.0,
+    slip_bps=0.0
 ))]
 pub fn run_futures_backtest<'py>(
     py: Python<'py>,
@@ -1650,7 +1659,22 @@ pub fn run_futures_backtest<'py>(
     max_margin_ratio: f64,
     margin_safety_multiplier: f64,
     lot_rounding: &str,
+    multiplier_mat: Option<PyReadonlyArray2<'_, f64>>,
+    prev_multiplier_mat: Option<PyReadonlyArray2<'_, f64>>,
+    margin_rate_mat: Option<PyReadonlyArray2<'_, f64>>,
+    settle_price_old: Option<PyReadonlyArray2<'_, f64>>,
+    limit_up_old: Option<PyReadonlyArray2<'_, f64>>,
+    limit_down_old: Option<PyReadonlyArray2<'_, f64>>,
+    is_unilateral_old: Option<PyReadonlyArray2<'_, bool>>,
+    flat_fee_rate: f64,
+    slip_bps: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
+    if flat_fee_rate < 0.0 || slip_bps < 0.0 {
+        return Err(PyValueError::new_err(
+            "flat_fee_rate 与 slip_bps 不得为负数",
+        ));
+    }
+
     let w_mat = view_to_fortran_f64(target_weights.as_array());
     let ep_mat = view_to_fortran_f64(exec_price.as_array());
     let epo_mat = view_to_fortran_f64(exec_price_old.as_array());
@@ -1673,6 +1697,43 @@ pub fn run_futures_backtest<'py>(
             "所有行情与执行矩阵维度必须完全一致 (T, N)",
         ));
     }
+
+    let convert_opt_f64 =
+        |opt: Option<PyReadonlyArray2<'_, f64>>, name: &str| -> PyResult<Option<Array2<f64>>> {
+            match opt {
+                Some(arr) => {
+                    let mat = view_to_fortran_f64(arr.as_array());
+                    if mat.dim() != (t, n) {
+                        return Err(PyValueError::new_err(format!(
+                            "可选矩阵 {name} 维度 {:?} 必须与主矩阵 ({t}, {n}) 一致",
+                            mat.dim()
+                        )));
+                    }
+                    Ok(Some(mat))
+                }
+                None => Ok(None),
+            }
+        };
+
+    let mult_opt = convert_opt_f64(multiplier_mat, "multiplier_mat")?;
+    let prev_mult_opt = convert_opt_f64(prev_multiplier_mat, "prev_multiplier_mat")?;
+    let margin_opt = convert_opt_f64(margin_rate_mat, "margin_rate_mat")?;
+    let settle_old_opt = convert_opt_f64(settle_price_old, "settle_price_old")?;
+    let lu_old_opt = convert_opt_f64(limit_up_old, "limit_up_old")?;
+    let ld_old_opt = convert_opt_f64(limit_down_old, "limit_down_old")?;
+    let iu_old_opt = match is_unilateral_old {
+        Some(arr) => {
+            let mat = view_to_fortran_bool(arr.as_array());
+            if mat.dim() != (t, n) {
+                return Err(PyValueError::new_err(format!(
+                    "可选矩阵 is_unilateral_old 维度 {:?} 必须与主矩阵 ({t}, {n}) 一致",
+                    mat.dim()
+                )));
+            }
+            Some(mat)
+        }
+        None => None,
+    };
 
     if specs.len() != n {
         return Err(PyValueError::new_err(format!(
@@ -1739,10 +1800,21 @@ pub fn run_futures_backtest<'py>(
         max_margin_ratio,
         margin_safety_multiplier,
         lot_rounding: RoundingMode::parse(lot_rounding),
+        flat_fee_rate,
+        slip_bps,
     };
 
     let res = py.allow_threads(move || {
-        run_futures_backtest_impl(
+        let dyn_inputs = FuturesDynamicInputs {
+            multiplier: mult_opt.as_ref(),
+            prev_multiplier: prev_mult_opt.as_ref(),
+            margin_rate: margin_opt.as_ref(),
+            settle_price_old: settle_old_opt.as_ref(),
+            limit_up_old: lu_old_opt.as_ref(),
+            limit_down_old: ld_old_opt.as_ref(),
+            is_unilateral_old: iu_old_opt.as_ref(),
+        };
+        run_futures_backtest_v2_impl(
             &w_mat,
             &ep_mat,
             &epo_mat,
@@ -1753,6 +1825,7 @@ pub fn run_futures_backtest<'py>(
             &ir_mat,
             &rust_specs,
             &cfg,
+            &dyn_inputs,
         )
     });
 
@@ -1771,6 +1844,48 @@ pub fn run_futures_backtest<'py>(
     out.set_item(
         "positions",
         PyArray2::from_owned_array_bound(py, res.positions),
+    )?;
+    out.set_item(
+        "pending_roll_positions",
+        PyArray2::from_owned_array_bound(py, res.pending_roll_positions),
+    )?;
+    out.set_item(
+        "blocked_orders",
+        PyArray1::from_vec_bound(py, res.blocked_orders),
+    )?;
+    out.set_item(
+        "blocked_limit_up",
+        PyArray1::from_vec_bound(py, res.blocked_limit_up),
+    )?;
+    out.set_item(
+        "blocked_limit_down",
+        PyArray1::from_vec_bound(py, res.blocked_limit_down),
+    )?;
+    out.set_item(
+        "blocked_unilateral",
+        PyArray1::from_vec_bound(py, res.blocked_unilateral),
+    )?;
+    out.set_item(
+        "blocked_no_volume",
+        PyArray1::from_vec_bound(py, res.blocked_no_volume),
+    )?;
+    out.set_item(
+        "blocked_roll",
+        PyArray1::from_vec_bound(py, res.blocked_roll),
+    )?;
+    out.set_item("trade_count", PyArray1::from_vec_bound(py, res.trade_count))?;
+    out.set_item("roll_count", PyArray1::from_vec_bound(py, res.roll_count))?;
+    out.set_item(
+        "long_notional",
+        PyArray1::from_vec_bound(py, res.long_notional),
+    )?;
+    out.set_item(
+        "short_notional",
+        PyArray1::from_vec_bound(py, res.short_notional),
+    )?;
+    out.set_item(
+        "net_exposure",
+        PyArray1::from_vec_bound(py, res.net_exposure),
     )?;
 
     let m = PyDict::new_bound(py);
@@ -1791,6 +1906,27 @@ pub fn run_futures_backtest<'py>(
     m.set_item("total_roll_cost", res.metrics.total_roll_cost)?;
     m.set_item("max_margin_utilization", res.metrics.max_margin_utilization)?;
     m.set_item("max_leverage", res.metrics.max_leverage)?;
+    m.set_item("avg_margin_utilization", res.metrics.avg_margin_utilization)?;
+    m.set_item("avg_leverage", res.metrics.avg_leverage)?;
+    m.set_item("total_trades", res.metrics.total_trades)?;
+    m.set_item("total_rolls", res.metrics.total_rolls)?;
+    m.set_item("total_blocked_orders", res.metrics.total_blocked_orders)?;
+    m.set_item("total_blocked_limit_up", res.metrics.total_blocked_limit_up)?;
+    m.set_item(
+        "total_blocked_limit_down",
+        res.metrics.total_blocked_limit_down,
+    )?;
+    m.set_item(
+        "total_blocked_unilateral",
+        res.metrics.total_blocked_unilateral,
+    )?;
+    m.set_item(
+        "total_blocked_no_volume",
+        res.metrics.total_blocked_no_volume,
+    )?;
+    m.set_item("total_blocked_roll", res.metrics.total_blocked_roll)?;
+    m.set_item("forced_deleverage_days", res.metrics.forced_deleverage_days)?;
+    m.set_item("is_bankrupt", res.metrics.is_bankrupt)?;
     out.set_item("metrics", m)?;
 
     Ok(out)

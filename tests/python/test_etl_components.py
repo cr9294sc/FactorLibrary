@@ -537,7 +537,7 @@ def test_build_daily_dynamic_multiplier_and_old_contract_fields():
             "open_interest": [2000.0, 1800.0, 3000.0],
             "settlement": [60.2, 62.0, 59.5],
             "prev_settlement": [60.0, 60.2, 59.0],
-            "limit_up": [63.0, 64.0, 65.0],
+            "limit_up": [63.0, 62.0, 65.0],
             "limit_down": [57.0, 58.0, 55.0],
             "is_unilateral": [False, True, False],
             "oi_prev": [None, 2000.0, None],
@@ -564,12 +564,12 @@ def test_build_daily_dynamic_multiplier_and_old_contract_fields():
     assert r0["settle_raw_old"] == 60.2
     assert r0["is_unilateral_old"] is False
 
-    # 换月日: 新合约乘数为 10, 旧合约乘数为 500, 旧合约单边市且结算价 62.0 与新合约 59.5 严格隔离
+    # 换月日: 新合约乘数为 10, 旧合约乘数为 500, 旧合约一字涨停封板且结算价 62.0 与新合约 59.5 严格隔离
     assert r1["multiplier"] == 10.0
     assert r1["prev_multiplier"] == 500.0
     assert r1["settle_raw"] == 59.5
     assert r1["settle_raw_old"] == 62.0
-    assert r1["limit_up_old"] == 64.0
+    assert r1["limit_up_old"] == 62.0
     assert r1["limit_down_old"] == 58.0
     assert r1["is_unilateral_old"] is True
 

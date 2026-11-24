@@ -14,3 +14,8 @@ execution:
   max_margin_ratio: 0.50          # 保证金总占用不得超过净资产的 50%
   margin_safety_multiplier: 1.1   # 在交易所基础保证金率上加收 10% 安全垫
   lot_rounding: "round"           # 权重转整数手方式: "round" | "floor"
+  exec_clock: "default"           # 执行时钟: default | day_open_30m | session_open_30m
+  fee_mode: "realistic"           # 费率模式: realistic (分品种开平/固定费) | flat (统一平费率)
+  flat_fee_rate: 0.0              # fee_mode='flat' 时的单边费率 (如 0.0003)
+  slip_bps: 0.0                   # 额外按成交额比例计提的滑点 (bps)
+  use_panel_specs: true           # 优先使用面板逐合约动态乘数/保证金及旧合约辅助矩阵

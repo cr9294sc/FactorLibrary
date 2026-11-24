@@ -654,6 +654,11 @@ class ExecutionConfig:
     max_margin_ratio: float = 0.50
     margin_safety_multiplier: float = 1.1
     lot_rounding: str = "round"  # round | floor
+    exec_clock: str = "default"  # default | day_open_30m | session_open_30m
+    fee_mode: str = "realistic"  # realistic | flat
+    flat_fee_rate: float = 0.0
+    slip_bps: float = 0.0
+    use_panel_specs: bool = True
 
     def __post_init__(self) -> None:
         if not (0 < self.max_margin_ratio <= 1.0):
@@ -664,6 +669,19 @@ class ExecutionConfig:
             raise ConfigError(
                 f"execution.lot_rounding 必须为 'round' 或 'floor', 实际 {self.lot_rounding!r}"
             )
+        if self.exec_clock not in ("default", "day_open_30m", "session_open_30m"):
+            raise ConfigError(
+                "execution.exec_clock 必须为 'default', 'day_open_30m' 或 'session_open_30m', "
+                f"实际 {self.exec_clock!r}"
+            )
+        if self.fee_mode not in ("realistic", "flat"):
+            raise ConfigError(
+                f"execution.fee_mode 必须为 'realistic' 或 'flat', 实际 {self.fee_mode!r}"
+            )
+        if self.flat_fee_rate < 0.0:
+            raise ConfigError("execution.flat_fee_rate 不得为负数")
+        if self.slip_bps < 0.0:
+            raise ConfigError("execution.slip_bps 不得为负数")
 
 
 @dataclass(frozen=True)

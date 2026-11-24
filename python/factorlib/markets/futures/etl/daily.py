@@ -66,6 +66,25 @@ def load_bars_1d(raw_dir: Path, contracts: Sequence[str]) -> pl.DataFrame:
     return bars
 
 
+def _physical_limit_lock_expr(
+    high_col: str,
+    low_col: str,
+    close_col: str,
+    lu_col: str,
+    ld_col: str,
+) -> pl.Expr:
+    """基于物理 OHLC 一字封板判定单边市 (`high == low` 且收盘封死涨停或跌停)."""
+    return (
+        (pl.col(high_col) > 0.0)
+        & (pl.col(low_col) > 0.0)
+        & ((pl.col(high_col) - pl.col(low_col)).abs() <= 1e-6)
+        & (
+            ((pl.col(lu_col) > 0.0) & (pl.col(close_col) >= pl.col(lu_col) - 1e-4))
+            | ((pl.col(ld_col) > 0.0) & (pl.col(close_col) <= pl.col(ld_col) + 1e-4))
+        )
+    ).fill_null(False)
+
+
 def build_daily(
     dominant: pl.DataFrame,
     bars: pl.DataFrame,
@@ -76,6 +95,9 @@ def build_daily(
 
     成交额口径: 优先使用 ``total_turnover``; 若出现 ``volume>0`` 但成交额为 0 (郑商所历史异常,
     审计 R3 在分钟线上确认, 日线主力合约上实测为 0 例) 则以 ``volume × settlement × multiplier`` 近似。
+
+    物理单边市口径: 鉴于源表 ``bar_1d.is_unilateral`` 实为成交量单边统计归一化标记 (非一字封板),
+    统一由 OHLC 与涨跌停价物理计算 ``is_unilateral`` 与 ``is_unilateral_old``。
 
     同时关联旧合约 ``prev_contract`` 的乘数 (``prev_multiplier``) 与 T 日日线行情
     (``settle_raw_old``, ``open_raw_old``, ``limit_up_old``, ``limit_down_old``, ``is_unilateral_old``),
@@ -90,11 +112,13 @@ def build_daily(
         pl.col("contract").alias("prev_contract"),
         "trading_date",
         pl.col("open").alias("_old_open"),
+        pl.col("high").alias("_old_high"),
+        pl.col("low").alias("_old_low"),
+        pl.col("close").alias("_old_close"),
         pl.col("settlement").alias("_old_settle"),
         pl.col("prev_settlement").alias("_old_prev_settle"),
         pl.col("limit_up").alias("_old_limit_up"),
         pl.col("limit_down").alias("_old_limit_down"),
-        pl.col("is_unilateral").cast(pl.Boolean).alias("_old_unilateral"),
     )
     df = (
         dominant.join(bars, on=["contract", "trading_date"], how="left")
@@ -105,9 +129,15 @@ def build_daily(
         .sort(["symbol", "trading_date"])
     )
     est_turnover = pl.col("volume") * pl.col("settlement") * pl.col("multiplier")
+    cur_unilat = _physical_limit_lock_expr("high", "low", "close", "limit_up", "limit_down")
+    old_unilat = _physical_limit_lock_expr(
+        "_old_high", "_old_low", "_old_close", "_old_limit_up", "_old_limit_down"
+    )
     df = df.with_columns(
         turnover_fallback=(pl.col("volume") > 0) & (pl.col("total_turnover").fill_null(0.0) <= 0),
         _prev_sym_settle=pl.col("settlement").shift(1).over("symbol"),
+        _phys_unilateral=cur_unilat,
+        _phys_old_unilateral=old_unilat,
     ).with_columns(
         turnover=pl.when(pl.col("turnover_fallback"))
         .then(est_turnover)
@@ -137,9 +167,10 @@ def build_daily(
         limit_down_old=pl.when(pl.col("is_roll"))
         .then(pl.col("_old_limit_down"))
         .otherwise(pl.col("limit_down")),
+        is_unilateral=pl.col("_phys_unilateral"),
         is_unilateral_old=pl.when(pl.col("is_roll"))
-        .then(pl.col("_old_unilateral").fill_null(False))
-        .otherwise(pl.col("is_unilateral").cast(pl.Boolean).fill_null(False)),
+        .then(pl.col("_phys_old_unilateral"))
+        .otherwise(pl.col("_phys_unilateral")),
     )
     df = df.select(
         "trading_date",

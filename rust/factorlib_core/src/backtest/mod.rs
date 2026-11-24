@@ -14,7 +14,7 @@ pub mod stocks;
 pub use common::{compute_common_metrics, CommonMetrics};
 pub use fast::{run_fast_backtest, FastBacktestConfig, FastBacktestResult};
 pub use futures::{
-    run_futures_backtest, FeeType, FuturesBacktestConfig, FuturesBacktestResult, FuturesMetrics,
-    RoundingMode, SymbolSpec,
+    run_futures_backtest, run_futures_backtest_v2, FeeType, FuturesBacktestConfig,
+    FuturesBacktestResult, FuturesDynamicInputs, FuturesMetrics, RoundingMode, SymbolSpec,
 };
 pub use stocks::{run_stock_backtest, StockBacktestConfig, StockBacktestResult, StockMetrics};

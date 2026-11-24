@@ -50,27 +50,51 @@ class AdjustVerification:
     fallback_rolls: (
         pl.DataFrame
     )  # 因缺少前收盘价而回退 k=1 的换月, 列: symbol, trading_date, contract, prev_contract
+    in_universe_n_compared: int = 0
+    in_universe_max_rel_err: float = 0.0
+    in_universe_failures: pl.DataFrame | None = None
 
     @property
     def ok(self) -> bool:
         return self.failures.is_empty()
+
+    @property
+    def in_universe_ok(self) -> bool:
+        if self.in_universe_failures is None:
+            return self.ok
+        return self.in_universe_failures.is_empty()
 
 
 def compute_roll_ratios(daily: pl.DataFrame, bars: pl.DataFrame) -> pl.DataFrame:
     """计算每个换月日的比例因子 k_s。
 
     返回列: ``symbol, trading_date, contract, prev_contract, k, k_fallback``。
-    若新旧合约任一在 s 日之前无有效收盘价 (如死品种的新合约首日), ``k`` 回退为 1.0 并标记
-    ``k_fallback=True`` (这类品种成交量为 0, 不会进入品种池)。
+    若严格早于换月日的历史 ``close`` 缺失, 依次使用同合约同日 ``settlement`` 兜底;
+    仅当两者均缺失时 ``k`` 回退为 1.0 并标记 ``k_fallback=True``。
     """
     rolls = daily.filter(pl.col("is_roll")).select(
         ["symbol", "trading_date", "contract", "prev_contract"]
     )
-    closes = (
-        bars.select(["contract", "trading_date", "close"])
-        .filter(pl.col("close") > 0)
-        .sort("trading_date")
-    )
+    if "settlement" in bars.columns:
+        px_expr = (
+            pl.when(pl.col("close") > 0)
+            .then(pl.col("close"))
+            .when(pl.col("settlement") > 0)
+            .then(pl.col("settlement"))
+            .otherwise(None)
+            .alias("close")
+        )
+        closes = (
+            bars.select(["contract", "trading_date", px_expr])
+            .filter(pl.col("close").is_not_null())
+            .sort("trading_date")
+        )
+    else:
+        closes = (
+            bars.select(["contract", "trading_date", "close"])
+            .filter(pl.col("close") > 0)
+            .sort("trading_date")
+        )
     old = closes.rename({"contract": "prev_contract", "close": "close_old"})
     new = closes.rename({"close": "close_new"})
     out = (
@@ -151,8 +175,10 @@ def verify_against_official(
         )
         .collect()
     )
+    has_iu = "in_universe" in daily.columns
+    sel_cols = ["symbol", "trading_date", "adj_factor"] + (["in_universe"] if has_iu else [])
     joined = (
-        daily.select(["symbol", "trading_date", "adj_factor"])
+        daily.select(sel_cols)
         .join(official, on=["symbol", "trading_date"], how="inner")
         .drop_nulls(["adj_factor", "official"])
         .sort(["symbol", "trading_date"])
@@ -178,10 +204,31 @@ def verify_against_official(
         ["symbol", "trading_date", "contract", "prev_contract"]
     )
     max_err = float(joined["rel_err"].max()) if joined.height else 0.0
+
+    iu_n = 0
+    iu_max = 0.0
+    iu_failures: pl.DataFrame | None = None
+    if has_iu:
+        iu = joined.filter(pl.col("in_universe").fill_null(False))
+        iu_n = iu.height
+        iu_max = float(iu["rel_err"].max()) if iu.height else 0.0
+        iu_failures = (
+            iu.filter(pl.col("rel_err") > tol)
+            .group_by("symbol")
+            .agg(
+                pl.col("rel_err").max().alias("max_rel_err"),
+                pl.col("trading_date").min().alias("first_bad_date"),
+            )
+            .sort("max_rel_err", descending=True)
+        )
+
     return AdjustVerification(
         tolerance=tol,
         n_compared=joined.height,
         max_rel_err=max_err,
         failures=failures,
         fallback_rolls=fallback,
+        in_universe_n_compared=iu_n,
+        in_universe_max_rel_err=iu_max,
+        in_universe_failures=iu_failures,
     )

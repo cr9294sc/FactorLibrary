@@ -158,15 +158,21 @@ def aggregate_features(df: pl.DataFrame, mcfg: MinuteFeaturesConfig) -> pl.DataF
 
 
 def compute_minute_daily(raw_dir: Path, pairs: pl.DataFrame, cfg: DataConfig) -> pl.DataFrame:
-    """单次按月流式遍历分钟线, 同时产出执行价与微观结构特征。
+    """单次按月流式遍历分钟线, 同时产出双时钟执行价与微观结构特征。
 
     返回键 (order_book_id, trading_date) 唯一的日频表, 列为
-    ``exec_vwap, exec_volume, exec_nbars, n_bars, vwap_day`` + :data:`FEATURE_COLUMNS`。
+    ``exec_vwap_session_open, exec_vwap_day_open, exec_vwap, exec_volume, exec_nbars,
+    n_bars, vwap_day`` + :data:`FEATURE_COLUMNS`。
     ``cfg.features.intraday_minute_features`` 为 False 时仅产出执行价列。
     """
     parts = []
     for _, df in iter_minute_months(raw_dir, pairs):
-        ex = aggregate_exec(df, cfg.exec_price.window_minutes)
+        ex = aggregate_exec(
+            df,
+            cfg.exec_price.window_minutes,
+            night_start_hour=cfg.minute_features.night_start_hour,
+            night_end_hour=cfg.minute_features.night_end_hour,
+        )
         if cfg.features.intraday_minute_features:
             feats = aggregate_features(df, cfg.minute_features)
             ex = ex.join(feats, on=_KEYS, how="full", coalesce=True)
@@ -174,6 +180,12 @@ def compute_minute_daily(raw_dir: Path, pairs: pl.DataFrame, cfg: DataConfig) ->
         del df  # 立即释放单月原始分钟数据 (审计 R7)
     if not parts:
         return pl.DataFrame(
-            schema={"order_book_id": pl.String, "trading_date": pl.Date, "exec_vwap": pl.Float64}
+            schema={
+                "order_book_id": pl.String,
+                "trading_date": pl.Date,
+                "exec_vwap": pl.Float64,
+                "exec_vwap_session_open": pl.Float64,
+                "exec_vwap_day_open": pl.Float64,
+            }
         )
     return pl.concat(parts, how="diagonal").sort(_KEYS)

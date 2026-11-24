@@ -45,6 +45,73 @@ from .minute_features import compute_minute_daily
 logger = logging.getLogger(__name__)
 
 
+def _attach_roll_old_exec_price(
+    daily: pl.DataFrame,
+    min_daily: pl.DataFrame,
+    old_bars: pl.DataFrame,
+    *,
+    min_col: str,
+    cur_col: str,
+    out_col: str,
+    clock_label: str,
+) -> pl.DataFrame:
+    """为指定执行时钟关联换月日旧合约平仓执行价 (严格同合约 3 级回退, 严禁跨合约定价)。"""
+    if min_col not in min_daily.columns:
+        return daily.with_columns(pl.col(cur_col).alias(out_col))
+
+    rolls_exec = min_daily.select(
+        pl.col("order_book_id").alias("prev_contract"),
+        "trading_date",
+        pl.col(min_col).alias("_old_exec_vwap"),
+    )
+    df = (
+        daily.join(rolls_exec, on=["prev_contract", "trading_date"], how="left")
+        .join(old_bars, on=["prev_contract", "trading_date"], how="left")
+        .sort(["symbol", "trading_date"])
+    )
+
+    fallback_l2 = df.filter(
+        pl.col("is_roll")
+        & pl.col("_old_exec_vwap").is_null()
+        & pl.col("_old_bar_open").is_not_null()
+    )
+    for row in fallback_l2.iter_rows(named=True):
+        logger.warning(
+            "[%s] 换月日旧主力 30m VWAP 缺失，触发第 2 级回退 (日线开盘价): "
+            "symbol=%s, date=%s, prev_contract=%s, price=%.4f",
+            clock_label,
+            row["symbol"],
+            row["trading_date"],
+            row["prev_contract"],
+            row["_old_bar_open"],
+        )
+
+    fallback_l3 = df.filter(
+        pl.col("is_roll") & pl.col("_old_exec_vwap").is_null() & pl.col("_old_bar_open").is_null()
+    )
+    for row in fallback_l3.iter_rows(named=True):
+        logger.warning(
+            "[%s] 换月日旧主力开盘及全天无成交，触发第 3 级回退 (昨日结算价): "
+            "symbol=%s, date=%s, prev_contract=%s",
+            clock_label,
+            row["symbol"],
+            row["trading_date"],
+            row["prev_contract"],
+        )
+
+    return df.with_columns(
+        pl.when(pl.col("is_roll"))
+        .then(
+            pl.col("_old_exec_vwap")
+            .fill_null(pl.col("_old_bar_open"))
+            .fill_null(pl.col("_old_bar_prev_settle"))
+            .fill_null(pl.col("settle_raw").shift(1).over("symbol"))
+        )
+        .otherwise(pl.col(cur_col))
+        .alias(out_col)
+    ).drop(["_old_exec_vwap", "_old_bar_open", "_old_bar_prev_settle"])
+
+
 def build_panel(
     cfg: DataConfig,
     ucfg: UniverseConfig | None = None,
@@ -124,55 +191,23 @@ def build_panel(
     bars = load_bars_1d(cfg.raw_dir, all_contracts)
     daily = build_daily(dominant, bars, instruments, sectors)
 
-    # 4. 比例复权与官方因子对账
+    # 4. 比例复权
     _step("执行因果比例复权...")
     daily, rolls = apply_adjustment(daily, bars)
-    adjust_report: dict[str, Any] = {}
-    if verify_adjust and cfg.adjust.verify_with_ex_factor:
-        _step("与米筐官方 ex_cum_factor 对账...")
-        verif = verify_against_official(daily, rolls, cfg.raw_dir, cfg)
-        adjust_report = {
-            "n_compared": verif.n_compared,
-            "max_rel_err": verif.max_rel_err,
-            "pass_tolerance": verif.ok,
-            "tolerance": verif.tolerance,
-            "failures_count": len(verif.failures),
-            "fallback_rolls_count": len(verif.fallback_rolls),
-        }
-        if not verif.ok:
-            logger.warning(
-                "累计复权因子对账告警: %d 个品种相对误差超标 (max_rel_err=%.6e, 阈值=%.6e)",
-                len(verif.failures),
-                verif.max_rel_err,
-                verif.tolerance,
-            )
-        else:
-            logger.info(
-                "累计复权因子对账通过! 最大相对误差: %.4e (阈值: %.4e)",
-                verif.max_rel_err,
-                verif.tolerance,
-            )
 
-    # 5. 分钟线流式处理 (执行价 + 微观结构特征)
-    _step("按月流式处理分钟线 (开盘 30m VWAP + 微观结构特征)...")
+    # 5. 分钟线流式处理 (双执行时钟 + 微观结构特征)
+    _step("按月流式处理分钟线 (双执行时钟 30m VWAP + 微观结构特征)...")
     pairs = minute_pairs(daily, bars)
     min_daily = compute_minute_daily(cfg.raw_dir, pairs, cfg)
 
-    # 6. 关联主/旧合约开盘 VWAP 执行价
-    _step("组装主合约执行价与换月日旧合约平仓执行价...")
-    exec_main = min_daily.rename({"order_book_id": "contract"})
+    # 6. 关联主/旧合约双时钟开盘 VWAP 执行价
+    _step("组装主合约双时钟执行价与换月日旧合约平仓执行价...")
+    exec_main = min_daily.rename({"order_book_id": "contract"}).drop(
+        [c for c in ("exec_vwap", "exec_volume", "exec_nbars") if c in min_daily.columns]
+    )
     daily = daily.join(exec_main, on=["contract", "trading_date"], how="left")
 
-    # 提取换月日旧合约在 T 日的执行价 exec_vwap_old
-    rolls_exec = min_daily.select(
-        pl.col("order_book_id").alias("prev_contract"),
-        "trading_date",
-        pl.col("exec_vwap").alias("_old_exec_vwap"),
-    )
-    daily = daily.join(rolls_exec, on=["prev_contract", "trading_date"], how="left")
-
     # P0-02 修复: 换月日旧合约执行价严格同合约 3 级回退 (严禁跨合约回退至新合约价格)
-    # 提取旧合约当日日线数据 (open 与 prev_settlement)
     old_bars = bars.select(
         pl.col("contract").alias("prev_contract"),
         "trading_date",
@@ -182,49 +217,38 @@ def build_panel(
         .otherwise(None)
         .alias("_old_bar_prev_settle"),
     )
-    daily = daily.join(old_bars, on=["prev_contract", "trading_date"], how="left")
 
-    # 预先按 symbol, trading_date 排序以确保 shift(1) 准确取到旧合约昨结
-    daily = daily.sort(["symbol", "trading_date"])
-
-    # 审计打点: 统计并记录第 2 级 (日线开盘价) 与第 3 级 (昨日结算价) 回退事件
-    fallback_l2 = daily.filter(
-        pl.col("is_roll")
-        & pl.col("_old_exec_vwap").is_null()
-        & pl.col("_old_bar_open").is_not_null()
+    daily = _attach_roll_old_exec_price(
+        daily,
+        min_daily,
+        old_bars,
+        min_col="exec_vwap_session_open",
+        cur_col="exec_vwap_session_open",
+        out_col="exec_vwap_old_session_open",
+        clock_label="session_open_30m",
     )
-    for row in fallback_l2.iter_rows(named=True):
-        logger.warning(
-            "换月日旧主力早盘 30m VWAP 缺失，触发第 2 级回退 (日线开盘价): "
-            "symbol=%s, date=%s, prev_contract=%s, price=%.4f",
-            row["symbol"],
-            row["trading_date"],
-            row["prev_contract"],
-            row["_old_bar_open"],
-        )
-
-    fallback_l3 = daily.filter(
-        pl.col("is_roll") & pl.col("_old_exec_vwap").is_null() & pl.col("_old_bar_open").is_null()
+    daily = _attach_roll_old_exec_price(
+        daily,
+        min_daily,
+        old_bars,
+        min_col="exec_vwap_day_open",
+        cur_col="exec_vwap_day_open",
+        out_col="exec_vwap_old_day_open",
+        clock_label="day_open_30m",
     )
-    for row in fallback_l3.iter_rows(named=True):
-        logger.warning(
-            "换月日旧主力早盘及全天无成交，触发第 3 级回退 (昨日结算价): "
-            "symbol=%s, date=%s, prev_contract=%s",
-            row["symbol"],
-            row["trading_date"],
-            row["prev_contract"],
-        )
 
-    daily = daily.with_columns(
-        exec_vwap_old=pl.when(pl.col("is_roll"))
-        .then(
-            pl.col("_old_exec_vwap")
-            .fill_null(pl.col("_old_bar_open"))
-            .fill_null(pl.col("_old_bar_prev_settle"))
-            .fill_null(pl.col("settle_raw").shift(1).over("symbol"))
+    if cfg.exec_price.default_clock == "day_open_30m":
+        daily = daily.with_columns(
+            exec_vwap=pl.col("exec_vwap_day_open"),
+            exec_vwap_old=pl.col("exec_vwap_old_day_open"),
+            exec_volume=pl.col("exec_volume_day_open"),
         )
-        .otherwise(pl.col("exec_vwap"))
-    ).drop(["_old_exec_vwap", "_old_bar_open", "_old_bar_prev_settle"])
+    else:
+        daily = daily.with_columns(
+            exec_vwap=pl.col("exec_vwap_session_open"),
+            exec_vwap_old=pl.col("exec_vwap_old_session_open"),
+            exec_volume=pl.col("exec_volume_session_open"),
+        )
 
     # 7. 衍生特征清洗 (展期收益率、仓单库存、会员排名)
     max_date = daily["trading_date"].max()
@@ -265,6 +289,49 @@ def build_panel(
     _step("计算因果流动性品种池掩码 (in_universe)...")
     univ = build_universe(daily, first_listed, cal, ucfg)
     daily = daily.join(univ, on=["symbol", "trading_date"], how="left")
+
+    # 8.1 与官方复权因子对账 (区分全量品种与在池可交易品种)
+    adjust_report: dict[str, Any] = {}
+    if verify_adjust and cfg.adjust.verify_with_ex_factor:
+        _step("与米筐官方 ex_cum_factor 对账...")
+        verif = verify_against_official(daily, rolls, cfg.raw_dir, cfg)
+        iu_fail_cnt = (
+            len(verif.in_universe_failures) if verif.in_universe_failures is not None else 0
+        )
+        adjust_report = {
+            "n_compared": verif.n_compared,
+            "max_rel_err": verif.max_rel_err,
+            "pass_tolerance": verif.ok,
+            "tolerance": verif.tolerance,
+            "failures_count": len(verif.failures),
+            "fallback_rolls_count": len(verif.fallback_rolls),
+            "in_universe_n_compared": verif.in_universe_n_compared,
+            "in_universe_max_rel_err": verif.in_universe_max_rel_err,
+            "pass_in_universe_tolerance": verif.in_universe_ok,
+            "in_universe_failures_count": iu_fail_cnt,
+        }
+        if not verif.in_universe_ok:
+            logger.warning(
+                "在池品种累计复权因子对账失败: %d 个品种相对误差超标 (max_rel_err=%.6e, 阈值=%.6e)",
+                iu_fail_cnt,
+                verif.in_universe_max_rel_err,
+                verif.tolerance,
+            )
+        elif not verif.ok:
+            logger.info(
+                "在池品种累计复权因子对账全部通过 (max_rel_err=%.4e, 阈值=%.4e); "
+                "另有 %d 个非在池非活跃品种存在历史回退告警 (max_rel_err=%.4e)",
+                verif.in_universe_max_rel_err,
+                verif.tolerance,
+                len(verif.failures),
+                verif.max_rel_err,
+            )
+        else:
+            logger.info(
+                "累计复权因子对账全部通过! 最大相对误差: %.4e (阈值: %.4e)",
+                verif.max_rel_err,
+                verif.tolerance,
+            )
 
     # 复权全天 VWAP
     if "vwap_day" in daily.columns:

@@ -759,3 +759,126 @@ def test_lb_barra_and_bridge_perturbation_causality(tmp_path: Path):
     st_b = prof.style_factors(rq_clone_b)
     for s_name in BARRA_STYLE_FACTORS:
         np.testing.assert_array_equal(st_a[s_name][:t_cut, :], st_b[s_name][:t_cut, :])
+
+
+def test_futures_dual_clock_perturbation(tmp_path: Path):
+    """验证 M1: 含夜盘/日盘双执行时钟与历史合约乘数变更的期货 ETL 严格无未来泄露。"""
+    dates = [date(2024, 1, i) for i in range(1, 11)]
+    cutoff_date = dates[4]
+    cutoff_idx = 5
+
+    raw_base = tmp_path / "dual_raw_base"
+    raw_pert = tmp_path / "dual_raw_pert"
+    _generate_synthetic_raw(raw_base, dates, perturb_from=None)
+    _generate_synthetic_raw(raw_pert, dates, perturb_from=cutoff_date)
+
+    # 覆盖写入包含夜盘 + 日盘分钟线与跨换月乘数变化 (RB2405:10 -> RB2410:20)
+    for rdir, is_pert_run in ((raw_base, False), (raw_pert, True)):
+        inst = pl.read_parquet(rdir / "instruments_info" / "instruments_info.parquet").with_columns(
+            pl.when(pl.col("order_book_id") == "RB2410")
+            .then(20.0)
+            .otherwise(pl.col("contract_multiplier"))
+            .alias("contract_multiplier")
+        )
+        inst.write_parquet(rdir / "instruments_info" / "instruments_info.parquet")
+
+        b1d = pl.read_parquet(rdir / "bar_1d" / "full" / "bar_1d_2024_01.parquet")
+        m1_rows = []
+        for row in b1d.iter_rows(named=True):
+            d = row["trading_date"]
+            pert_shift = 200.0 if (is_pert_run and d > cutoff_date) else 0.0
+            # 夜盘 bar (前一晚 21:01, 归属 trading_date=d) 与日盘 bar (d 当日 09:01) 价差明显区分
+            from datetime import timedelta
+
+            for bar_dt, offset in (
+                (datetime(d.year, d.month, d.day, 21, 1) - timedelta(days=1), -25.0),
+                (datetime(d.year, d.month, d.day, 9, 1), 15.0),
+            ):
+                m1_rows.append(
+                    {
+                        "order_book_id": row["order_book_id"],
+                        "trading_date": d,
+                        "datetime": bar_dt,
+                        "open": row["open"] + offset + pert_shift,
+                        "high": row["high"] + offset + pert_shift,
+                        "low": row["low"] + offset + pert_shift,
+                        "close": row["close"] + offset + pert_shift,
+                        "volume": 500.0,
+                    }
+                )
+        pl.DataFrame(m1_rows).write_parquet(rdir / "bar_1m" / "full" / "bar_1m_2024_01.parquet")
+
+    from factorlib.core.config import ExecPriceConfig
+
+    cfg_base = DataConfig(
+        raw_dir=raw_base,
+        derived_dir=tmp_path / "dual_panel_base",
+        panel_version="v2_base",
+        start_date=dates[0],
+        end_date=dates[-1],
+        dominant=DominantConfig(rule=3, rank=1),
+        exec_price=ExecPriceConfig(window_minutes=30, default_clock="day_open_30m"),
+    )
+    cfg_pert = DataConfig(
+        raw_dir=raw_pert,
+        derived_dir=tmp_path / "dual_panel_pert",
+        panel_version="v2_pert",
+        start_date=dates[0],
+        end_date=dates[-1],
+        dominant=DominantConfig(rule=3, rank=1),
+        exec_price=ExecPriceConfig(window_minutes=30, default_clock="day_open_30m"),
+    )
+    ucfg = UniverseConfig(min_adv20_turnover=1000.0, min_listed_days=0, min_days_to_expiry=0)
+
+    build_panel(cfg_base, ucfg, verify_adjust=False, show_progress=False)
+    build_panel(cfg_pert, ucfg, verify_adjust=False, show_progress=False)
+
+    p_base = Panel.load(cfg_base.panel_dir)
+    p_pert = Panel.load(cfg_pert.panel_dir)
+
+    # 1. 双执行时钟价与旧合约列均物理隔离于 aux_fields 中, 不得污染 DSL fields
+    for aux_col in (
+        "exec_vwap_day_open",
+        "exec_vwap_old_day_open",
+        "exec_vwap_session_open",
+        "exec_vwap_old_session_open",
+        "prev_multiplier",
+        "settle_raw_old",
+        "is_unilateral_old",
+    ):
+        assert aux_col in p_base.aux_fields
+        assert aux_col not in p_base.fields
+
+    # 2. 日盘时钟与首开盘时钟在夜盘构造下确实分离
+    assert not np.allclose(
+        p_base.aux_fields["exec_vwap_day_open"], p_base.aux_fields["exec_vwap_session_open"]
+    )
+    np.testing.assert_array_equal(
+        p_base.aux_fields["exec_vwap"], p_base.aux_fields["exec_vwap_day_open"]
+    )
+
+    # 3. T <= cutoff_date 全量字段与辅助字段绝对 bit 等价
+    for fname, base_mat in p_base.fields.items():
+        np.testing.assert_array_equal(
+            base_mat[:cutoff_idx, :],
+            p_pert.fields[fname][:cutoff_idx, :],
+            err_msg=f"字段 {fname} 存在未来泄露",
+        )
+    for fname, base_mat in p_base.aux_fields.items():
+        np.testing.assert_array_equal(
+            base_mat[:cutoff_idx, :],
+            p_pert.aux_fields[fname][:cutoff_idx, :],
+            err_msg=f"辅助字段 {fname} 存在未来泄露",
+        )
+
+    # 4. 换月日 (index=5) RB 旧合约乘数为 10, 新合约乘数为 20
+    rb_idx = p_base.symbols.index("RB")
+    assert p_base.aux_fields["prev_multiplier"][5, rb_idx] == 10.0
+    assert p_base.aux_fields["multiplier"][5, rb_idx] == 20.0
+
+    # 5. T0 处的双时钟标签均受未来扰动影响, 验证前向边界清晰
+    for lbl in ("y_1", "y_day_1", "y_session_1"):
+        diff = np.nanmax(
+            np.abs(p_base.labels[lbl][cutoff_idx - 1, :] - p_pert.labels[lbl][cutoff_idx - 1, :])
+        )
+        assert diff > 0.001, f"{lbl} 在 T0 处应响应未来行情变化"

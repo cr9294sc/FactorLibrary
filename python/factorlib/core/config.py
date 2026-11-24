@@ -68,6 +68,7 @@ class AdjustConfig:
 class ExecPriceConfig:
     window_minutes: int = 30
     calc_method: str = "vwap_close_volume"
+    default_clock: str = "day_open_30m"
 
     def __post_init__(self) -> None:
         if self.window_minutes <= 0:
@@ -75,6 +76,10 @@ class ExecPriceConfig:
         if self.calc_method != "vwap_close_volume":
             # 严禁使用 turnover/volume (郑商所成交额历史置零, 见审计 R3)
             raise ConfigError("exec_price.calc_method 只允许 vwap_close_volume")
+        if self.default_clock not in ("day_open_30m", "session_open_30m"):
+            raise ConfigError(
+                f"exec_price.default_clock 只允许 'day_open_30m' 或 'session_open_30m', 实际 {self.default_clock!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -165,15 +170,21 @@ class UniverseConfig:
     min_listed_days: int = 60
     min_days_to_expiry: int = 5
     min_names_per_day: int = 10
+    sectors: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.min_listed_days < 0 or self.min_days_to_expiry < 0:
             raise ConfigError("universe 天数阈值不得为负")
         if self.min_names_per_day < 1:
             raise ConfigError("evaluation.min_names_per_day 必须 >= 1")
+        if self.sectors is not None:
+            cleaned = tuple(str(s).strip() for s in self.sectors if str(s).strip())
+            object.__setattr__(self, "sectors", cleaned if cleaned else None)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        out = asdict(self)
+        out["sectors"] = list(self.sectors) if self.sectors is not None else None
+        return out
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -255,11 +266,22 @@ def load_universe_config(path: Path) -> UniverseConfig:
     raw = _load_yaml(path)
     liq = _section(raw, "liquidity")
     ev = _section(raw, "evaluation")
+    raw_sectors = liq.get("sectors", raw.get("sectors"))
+    if raw_sectors is not None:
+        if isinstance(raw_sectors, str):
+            sectors: tuple[str, ...] | None = tuple(
+                s.strip() for s in raw_sectors.split(",") if s.strip()
+            )
+        else:
+            sectors = tuple(str(s).strip() for s in raw_sectors if str(s).strip())
+    else:
+        sectors = None
     return UniverseConfig(
         min_adv20_turnover=float(liq.get("min_adv20_turnover", 50_000_000.0)),
         min_listed_days=int(liq.get("min_listed_days", 60)),
         min_days_to_expiry=int(liq.get("min_days_to_expiry", 5)),
         min_names_per_day=int(ev.get("min_names_per_day", 10)),
+        sectors=sectors,
     )
 
 

@@ -470,3 +470,220 @@ def test_alt_data_lag_days_and_deterministic_dedup(tmp_path):
     # alt_data_lag_days=1 时，1月3日特征应前推至 1月4日，且 1月3日自身为空
     assert res1["wh_chg5"][1] is None
     assert abs(res1["wh_chg5"][2] - 0.5) < 1e-12
+
+
+def test_dual_clock_exec_price_aggregate():
+    """验证 M1: 双执行时钟 (session_open_30m 与 day_open_30m) 准确聚合与无夜盘品种对齐。"""
+    df = pl.DataFrame(
+        {
+            "order_book_id": ["RB2405", "RB2405", "RB2405", "RB2405", "LH2405", "LH2405"],
+            "trading_date": [date(2024, 1, 3)] * 6,
+            "datetime": [
+                dt.datetime(2024, 1, 2, 21, 1),
+                dt.datetime(2024, 1, 2, 21, 2),
+                dt.datetime(2024, 1, 3, 9, 1),
+                dt.datetime(2024, 1, 3, 9, 2),
+                dt.datetime(2024, 1, 3, 9, 1),
+                dt.datetime(2024, 1, 3, 9, 2),
+            ],
+            "symbol": ["RB", "RB", "RB", "RB", "LH", "LH"],
+            "close": [3800.0, 3810.0, 3850.0, 3870.0, 15000.0, 15200.0],
+            "volume": [100.0, 200.0, 100.0, 300.0, 50.0, 50.0],
+        }
+    )
+
+    res = aggregate_exec(df, window_minutes=30, night_start_hour=18, night_end_hour=3).sort(
+        "order_book_id"
+    )
+    lh_row = res.filter(pl.col("order_book_id") == "LH2405").to_dicts()[0]
+    rb_row = res.filter(pl.col("order_book_id") == "RB2405").to_dicts()[0]
+
+    assert abs(rb_row["exec_vwap_session_open"] - (3800.0 * 100 + 3810.0 * 200) / 300.0) < 1e-8
+    assert abs(rb_row["exec_vwap_day_open"] - (3850.0 * 100 + 3870.0 * 300) / 400.0) < 1e-8
+    assert rb_row["exec_volume_session_open"] == 300.0
+    assert rb_row["exec_volume_day_open"] == 400.0
+
+    # 无夜盘品种两套时钟完全一致
+    assert abs(lh_row["exec_vwap_session_open"] - 15100.0) < 1e-8
+    assert abs(lh_row["exec_vwap_day_open"] - 15100.0) < 1e-8
+
+
+def test_build_daily_dynamic_multiplier_and_old_contract_fields():
+    """验证 M1: build_daily 提取换月前旧合约乘数 prev_multiplier 与旧合约盯市辅助列。"""
+    from factorlib.markets.futures.etl.daily import build_daily
+
+    d0, d1 = date(2019, 12, 2), date(2019, 12, 3)
+    dominant = pl.DataFrame(
+        {
+            "trading_date": [d0, d1],
+            "symbol": ["FB", "FB"],
+            "contract": ["FB1911", "FB1912"],
+            "prev_contract": ["FB1911", "FB1911"],
+            "is_roll": [False, True],
+            "date_idx": [0, 1],
+        }
+    ).with_columns(pl.col("date_idx").cast(pl.Int64))
+
+    bars = pl.DataFrame(
+        {
+            "contract": ["FB1911", "FB1911", "FB1912"],
+            "trading_date": [d0, d1, d1],
+            "open": [60.0, 62.0, 59.0],
+            "high": [61.0, 62.0, 60.0],
+            "low": [59.0, 62.0, 58.0],
+            "close": [60.5, 62.0, 59.5],
+            "volume": [1000.0, 0.0, 5000.0],
+            "total_turnover": [3.0e7, 0.0, 2.975e6],
+            "open_interest": [2000.0, 1800.0, 3000.0],
+            "settlement": [60.2, 62.0, 59.5],
+            "prev_settlement": [60.0, 60.2, 59.0],
+            "limit_up": [63.0, 64.0, 65.0],
+            "limit_down": [57.0, 58.0, 55.0],
+            "is_unilateral": [False, True, False],
+            "oi_prev": [None, 2000.0, None],
+        }
+    )
+    instruments = pl.DataFrame(
+        {
+            "contract": ["FB1911", "FB1912"],
+            "symbol": ["FB", "FB"],
+            "exchange": ["DCE", "DCE"],
+            "multiplier": [500.0, 10.0],
+            "margin_rate": [0.08, 0.08],
+            "listed_date": [date(2018, 12, 1), date(2019, 1, 1)],
+            "maturity_date": [date(2019, 12, 15), date(2020, 1, 15)],
+        }
+    )
+    sectors = pl.DataFrame({"symbol": ["FB"], "sector": ["能源化工"]})
+
+    daily = build_daily(dominant, bars, instruments, sectors).sort("trading_date")
+    r0, r1 = daily.to_dicts()
+
+    assert r0["multiplier"] == 500.0
+    assert r0["prev_multiplier"] == 500.0
+    assert r0["settle_raw_old"] == 60.2
+    assert r0["is_unilateral_old"] is False
+
+    # 换月日: 新合约乘数为 10, 旧合约乘数为 500, 旧合约单边市且结算价 62.0 与新合约 59.5 严格隔离
+    assert r1["multiplier"] == 10.0
+    assert r1["prev_multiplier"] == 500.0
+    assert r1["settle_raw"] == 59.5
+    assert r1["settle_raw_old"] == 62.0
+    assert r1["limit_up_old"] == 64.0
+    assert r1["limit_down_old"] == 58.0
+    assert r1["is_unilateral_old"] is True
+
+
+def test_dual_clock_labels_and_sector_universe():
+    """验证 M1: 双执行时钟前向标签生成及 UniverseConfig.sectors 过滤。"""
+    cal = pl.DataFrame(
+        {
+            "trading_date": [date(2024, 1, i) for i in range(1, 6)],
+            "date_idx": list(range(5)),
+        }
+    ).with_columns(pl.col("date_idx").cast(pl.Int64))
+
+    panel = pl.DataFrame(
+        {
+            "symbol": ["RB"] * 4,
+            "trading_date": [date(2024, 1, i) for i in range(1, 5)],
+            "date_idx": [0, 1, 2, 3],
+            "exec_vwap": [100.0, 102.0, 105.06, 110.313],
+            "exec_vwap_old": [100.0, 102.0, 105.06, 110.313],
+            "exec_vwap_day_open": [100.0, 102.0, 105.06, 110.313],
+            "exec_vwap_old_day_open": [100.0, 102.0, 105.06, 110.313],
+            "exec_vwap_session_open": [100.0, 101.0, 105.04, 107.1408],
+            "exec_vwap_old_session_open": [100.0, 101.0, 105.04, 107.1408],
+        }
+    ).with_columns(pl.col("date_idx").cast(pl.Int64))
+
+    labels = build_labels(panel, cal, horizons=[1, 2]).sort("trading_date")
+    row0 = labels.to_dicts()[0]
+    assert abs(row0["y_1"] - 0.03) < 1e-5
+    assert abs(row0["y_day_1"] - 0.03) < 1e-5
+    assert abs(row0["r_exec_next_day"] - 0.03) < 1e-5
+    # session_open: T=1(101.0) -> T=2(105.04) = +4%, T=1 -> T=3(107.1408) = +6.08%
+    assert abs(row0["y_session_1"] - 0.04) < 1e-5
+    assert abs(row0["r_exec_next_session"] - 0.04) < 1e-5
+    assert abs(row0["y_session_2"] - 0.0608) < 1e-5
+
+    # 验证板块筛选
+    from factorlib.markets.futures.universe import resolve_sectors
+
+    assert resolve_sectors("commodities") == (
+        "农产品",
+        "能源化工",
+        "有色金属",
+        "黑色金属",
+        "贵金属",
+    )
+    daily_sec = pl.DataFrame(
+        {
+            "symbol": ["RB", "M"],
+            "trading_date": [date(2024, 1, 5), date(2024, 1, 5)],
+            "date_idx": [4, 4],
+            "sector": ["黑色金属", "农产品"],
+            "turnover": [1e9, 1e9],
+            "traded": [True, True],
+            "close_raw": [3800.0, 3200.0],
+            "maturity_date": [date(2024, 5, 15), date(2024, 5, 15)],
+        }
+    ).with_columns(pl.col("date_idx").cast(pl.Int64))
+    first_listed = pl.DataFrame(
+        {"symbol": ["RB", "M"], "first_listed_date": [date(2024, 1, 1), date(2024, 1, 1)]}
+    )
+    ucfg = UniverseConfig(
+        min_adv20_turnover=1000.0, min_listed_days=0, min_days_to_expiry=5, sectors=("黑色金属",)
+    )
+    # 注: adv20 需 20 天满窗才为 True; 构造仅验证不报错及板块过滤关闭/开启语义
+    univ = build_universe(daily_sec, first_listed, cal, ucfg)
+    assert not univ["in_universe"].any()
+
+
+def test_adjust_in_universe_split_verification(tmp_path):
+    """验证 M1: verify_against_official 对在池与非在池品种分别审计。"""
+    from factorlib.core.config import DataConfig, DominantConfig
+    from factorlib.markets.futures.etl.adjust import verify_against_official
+
+    raw_dir = tmp_path / "raw"
+    (raw_dir / "dominant_ex_factor" / "full").mkdir(parents=True)
+    dates = [date(2024, 1, 2), date(2024, 1, 3)]
+    pl.DataFrame(
+        {
+            "date": dates + dates,
+            "underlying_symbol": ["RB", "RB", "LR", "LR"],
+            "rule": [3] * 4,
+            "rank": [1] * 4,
+            "adjust_method": ["prev_close_ratio"] * 4,
+            "ex_cum_factor": [1.0, 1.0, 1.0, 0.90],
+        }
+    ).write_parquet(raw_dir / "dominant_ex_factor" / "full" / "ex.parquet")
+
+    daily = pl.DataFrame(
+        {
+            "symbol": ["RB", "RB", "LR", "LR"],
+            "trading_date": dates + dates,
+            "adj_factor": [1.0, 1.0, 1.0, 1.0],
+            "in_universe": [True, True, False, False],
+        }
+    )
+    rolls = pl.DataFrame(
+        {
+            "symbol": ["LR"],
+            "trading_date": [dates[1]],
+            "contract": ["LR2405"],
+            "prev_contract": ["LR2401"],
+            "k": [1.0],
+            "k_fallback": [True],
+        }
+    )
+    cfg = DataConfig(
+        raw_dir=raw_dir,
+        derived_dir=tmp_path / "der",
+        dominant=DominantConfig(rule=3, rank=1),
+    )
+    verif = verify_against_official(daily, rolls, raw_dir, cfg)
+    assert not verif.ok  # 全量中 LR 不通过
+    assert verif.in_universe_ok  # 在池品种 RB 100% 通过
+    assert verif.in_universe_n_compared == 2
+    assert verif.in_universe_max_rel_err == 0.0

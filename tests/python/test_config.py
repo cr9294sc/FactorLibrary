@@ -393,3 +393,59 @@ def test_stocks_dual_dataset_data_yaml(tmp_path: Path):
     )
     with pytest.raises(ConfigError, match="source"):
         load_stock_data_config(bad_src, root=tmp_path)
+
+
+def test_exec_price_default_clock_and_universe_sectors(tmp_path: Path):
+    """验证 M1: ExecPriceConfig.default_clock 与 UniverseConfig.sectors 校验与解析。"""
+    c_day = ExecPriceConfig(window_minutes=30, default_clock="day_open_30m")
+    c_sess = ExecPriceConfig(window_minutes=30, default_clock="session_open_30m")
+    assert c_day.default_clock == "day_open_30m"
+    assert c_sess.default_clock == "session_open_30m"
+
+    with pytest.raises(ConfigError, match="default_clock"):
+        ExecPriceConfig(window_minutes=30, default_clock="close_to_close")
+
+    u_yaml = tmp_path / "universe_sectors.yaml"
+    u_yaml.write_text(
+        """
+liquidity:
+  min_adv20_turnover: 10000000.0
+  min_listed_days: 30
+  min_days_to_expiry: 3
+  sectors: ["农产品", "黑色金属"]
+evaluation:
+  min_names_per_day: 5
+""",
+        encoding="utf-8",
+    )
+    ucfg = load_universe_config(u_yaml)
+    assert ucfg.sectors == ("农产品", "黑色金属")
+    assert ucfg.to_dict()["sectors"] == ["农产品", "黑色金属"]
+
+
+def test_futures_fees_yaml_covers_all_97_products():
+    """验证 M1: configs/futures/fees.yaml 覆盖全部 97 个期货品种且规格合法。"""
+    import polars as pl
+    import yaml
+
+    fees_path = Path("configs/futures/fees.yaml")
+    assert fees_path.exists()
+    raw = yaml.safe_load(fees_path.read_text(encoding="utf-8"))
+    products = raw.get("products", {})
+    assert isinstance(products, dict) and len(products) >= 97
+
+    for sym, spec in products.items():
+        assert spec["fee_type"] in ("rate", "fixed"), f"{sym} fee_type 非法"
+        assert float(spec["open"]) >= 0.0
+        assert float(spec["close"]) >= 0.0
+        assert float(spec["close_today"]) >= 0.0
+        assert float(spec["tick_size"]) > 0.0
+        assert float(spec["slip_ticks"]) >= 0.0
+        assert float(spec["multiplier"]) > 0.0
+        assert float(spec["margin_rate"]) > 0.0
+
+    ind_path = Path("exports/industry_mapping/industry_mapping.parquet")
+    if ind_path.exists():
+        ind_syms = set(pl.read_parquet(ind_path)["underlying_symbol"].to_list())
+        missing = ind_syms - set(products.keys())
+        assert not missing, f"fees.yaml 缺失品种: {sorted(missing)}"

@@ -1,12 +1,15 @@
-"""分钟级开盘 30m 执行价 (etl/exec_price.py)。
+"""分钟级双执行时钟开盘 30m 执行价 (etl/exec_price.py)。
 
 执行价定义 (白皮书 4.1 / 审计 R3):
 
     P_exec(c, T) = sum(close_m * volume_m) / sum(volume_m),   m ∈ 合约 c 在交易日 T 开盘后 30 分钟窗口
 
-- 窗口起点取该品种当日**所有参与计算的合约分钟 bar 的最早时间** (夜盘品种为 21:01 标签,
-  日盘品种为 09:01/09:31 标签; 米筐 1m bar 以结束时刻标注), 窗口为 ``[open, open+30min)``,
-  因此恰好覆盖 30 根 1 分钟 bar。窗口完全基于时间而非 bar 序号, 对缺 bar 的低流动性合约稳健;
+支持双执行时钟并行聚合:
+- **交易日首开盘 30m (`session_open_30m`)**: 取该品种当日所有分钟 bar 的最早时间起算 30 分钟
+  (夜盘品种为 21:01 标签起算, 日盘品种为 09:01/09:31 标签起算);
+- **统一日盘开盘 30m (`day_open_30m`)**: 剔除夜盘 bar 后取该品种当日盘分钟 bar 的最早时间起算
+  30 分钟 (商品 09:01 起算, 金融 09:31 起算), 实现全品种截面同步撮合, 消除 12 小时夜盘/日盘错位。
+
 - **严禁**使用 ``total_turnover / volume``: 郑商所历史成交额大量置零 (审计 R3), 会得到 0 价格;
 - 窗口内总成交量为 0 时执行价记为 null (无成交, 不可执行)。
 
@@ -20,6 +23,20 @@ from pathlib import Path
 import polars as pl
 
 from .io import iter_minute_months
+
+_EMPTY_EXEC_SCHEMA: dict[str, pl.DataType] = {
+    "order_book_id": pl.String(),
+    "trading_date": pl.Date(),
+    "exec_vwap_session_open": pl.Float64(),
+    "exec_volume_session_open": pl.Float64(),
+    "exec_nbars_session_open": pl.Int64(),
+    "exec_vwap_day_open": pl.Float64(),
+    "exec_volume_day_open": pl.Float64(),
+    "exec_nbars_day_open": pl.Int64(),
+    "exec_vwap": pl.Float64(),
+    "exec_volume": pl.Float64(),
+    "exec_nbars": pl.Int64(),
+}
 
 
 def minute_pairs(daily: pl.DataFrame, bars: pl.DataFrame) -> pl.DataFrame:
@@ -50,48 +67,117 @@ def minute_pairs(daily: pl.DataFrame, bars: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def aggregate_exec(df: pl.DataFrame, window_minutes: int) -> pl.DataFrame:
-    """对单月分钟 bar 聚合开盘窗口执行价。
+def _agg_window_vwap(
+    df: pl.DataFrame,
+    window_minutes: int,
+    *,
+    vwap_col: str,
+    vol_col: str,
+    nbars_col: str,
+) -> pl.DataFrame:
+    """对给定切片 df 按品种当日最早 bar 起算 ``window_minutes`` 聚合开盘 VWAP。"""
+    if df.is_empty():
+        return pl.DataFrame(
+            schema={
+                "order_book_id": pl.String(),
+                "trading_date": pl.Date(),
+                vwap_col: pl.Float64(),
+                vol_col: pl.Float64(),
+                nbars_col: pl.Int64(),
+            }
+        )
 
-    ``df`` 需含 ``symbol, order_book_id, trading_date, datetime, close, volume``。
-    返回列: ``order_book_id, trading_date, exec_vwap, exec_volume, exec_nbars``。
-    """
-    session_open = df.group_by(["symbol", "trading_date"]).agg(
-        pl.col("datetime").min().alias("_session_open")
+    anchor = df.group_by(["symbol", "trading_date"]).agg(
+        pl.col("datetime").min().alias("_win_open")
     )
-    window = df.join(session_open, on=["symbol", "trading_date"], how="inner").filter(
-        pl.col("datetime") < pl.col("_session_open") + pl.duration(minutes=window_minutes)
+    window = df.join(anchor, on=["symbol", "trading_date"], how="inner").filter(
+        pl.col("datetime") < pl.col("_win_open") + pl.duration(minutes=window_minutes)
     )
     out = window.group_by(["order_book_id", "trading_date"]).agg(
-        (pl.col("close") * pl.col("volume")).sum().alias("_pv"),
-        pl.col("volume").sum().alias("exec_volume"),
-        pl.len().cast(pl.Int64).alias("exec_nbars"),
+        (pl.col("close") * pl.col("volume")).sum().cast(pl.Float64).alias("_pv"),
+        pl.col("volume").sum().cast(pl.Float64).alias(vol_col),
+        pl.len().cast(pl.Int64).alias(nbars_col),
     )
     return out.select(
-        "order_book_id",
-        "trading_date",
-        pl.when(pl.col("exec_volume") > 0)
-        .then(pl.col("_pv") / pl.col("exec_volume"))
+        pl.col("order_book_id").cast(pl.String),
+        pl.col("trading_date").cast(pl.Date),
+        pl.when(pl.col(vol_col) > 0)
+        .then(pl.col("_pv") / pl.col(vol_col))
         .otherwise(None)
-        .alias("exec_vwap"),
-        "exec_volume",
-        "exec_nbars",
+        .cast(pl.Float64)
+        .alias(vwap_col),
+        pl.col(vol_col).cast(pl.Float64),
+        pl.col(nbars_col).cast(pl.Int64),
+    )
+
+
+def aggregate_exec(
+    df: pl.DataFrame,
+    window_minutes: int,
+    *,
+    night_start_hour: int = 18,
+    night_end_hour: int = 3,
+) -> pl.DataFrame:
+    """对单月分钟 bar 同步聚合双时钟开盘窗口执行价。
+
+    ``df`` 需含 ``symbol, order_book_id, trading_date, datetime, close, volume``。
+    同时产出:
+    - ``exec_vwap_session_open``, ``exec_volume_session_open``, ``exec_nbars_session_open``
+    - ``exec_vwap_day_open``, ``exec_volume_day_open``, ``exec_nbars_day_open``
+    并保留兼容别名 ``exec_vwap`` / ``exec_volume`` / ``exec_nbars`` (指向 ``session_open``)。
+    """
+    if df.is_empty():
+        return pl.DataFrame(schema=_EMPTY_EXEC_SCHEMA)
+
+    out_session = _agg_window_vwap(
+        df,
+        window_minutes,
+        vwap_col="exec_vwap_session_open",
+        vol_col="exec_volume_session_open",
+        nbars_col="exec_nbars_session_open",
+    )
+
+    hour = pl.col("datetime").dt.hour()
+    day_df = df.filter(~((hour >= night_start_hour) | (hour < night_end_hour)))
+    out_day = _agg_window_vwap(
+        day_df,
+        window_minutes,
+        vwap_col="exec_vwap_day_open",
+        vol_col="exec_volume_day_open",
+        nbars_col="exec_nbars_day_open",
+    )
+
+    merged = out_session.join(
+        out_day,
+        on=["order_book_id", "trading_date"],
+        how="full",
+        coalesce=True,
+    )
+    return merged.with_columns(
+        pl.col("exec_vwap_session_open").alias("exec_vwap"),
+        pl.col("exec_volume_session_open").alias("exec_volume"),
+        pl.col("exec_nbars_session_open").alias("exec_nbars"),
     )
 
 
 def compute_exec_prices(
-    raw_dir: Path, pairs: pl.DataFrame, window_minutes: int = 30
+    raw_dir: Path,
+    pairs: pl.DataFrame,
+    window_minutes: int = 30,
+    *,
+    night_start_hour: int = 18,
+    night_end_hour: int = 3,
 ) -> pl.DataFrame:
-    """独立遍历分钟线, 仅计算执行价 (主要用于测试与单独重算)。"""
-    parts = [aggregate_exec(df, window_minutes) for _, df in iter_minute_months(raw_dir, pairs)]
-    if not parts:
-        return pl.DataFrame(
-            schema={
-                "order_book_id": pl.String,
-                "trading_date": pl.Date,
-                "exec_vwap": pl.Float64,
-                "exec_volume": pl.Float64,
-                "exec_nbars": pl.Int64,
-            }
+    """独立遍历分钟线, 仅计算双时钟执行价 (主要用于测试与单独重算)。"""
+    parts = [
+        aggregate_exec(
+            df,
+            window_minutes,
+            night_start_hour=night_start_hour,
+            night_end_hour=night_end_hour,
         )
-    return pl.concat(parts)
+        for _, df in iter_minute_months(raw_dir, pairs)
+    ]
+    if not parts:
+        return pl.DataFrame(schema=_EMPTY_EXEC_SCHEMA)
+    return pl.concat(parts, how="diagonal")

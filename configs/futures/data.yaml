@@ -17,6 +17,7 @@ adjust:
 exec_price:
   window_minutes: 30             # 开盘后 30 分钟窗口内的 1m bar
   calc_method: "vwap_close_volume"  # sum(close*volume)/sum(volume)
+  default_clock: "day_open_30m"  # 默认别名 exec_vwap 指向时钟: day_open_30m (日盘同步) | session_open_30m (首开盘)
 
 # 时间跨度与盘后另类数据可用性开关
 timeline:

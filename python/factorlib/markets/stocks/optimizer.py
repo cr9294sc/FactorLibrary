@@ -35,12 +35,25 @@
 from __future__ import annotations
 
 import contextlib
-import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from typing import Any
 
 import numpy as np
+
+from factorlib.core.optimizer_base import (
+    BaseSignalShaper,
+    BaseSignalShaperConfig,
+    CvxpySolverRunner,
+    PositionDriftBase,
+    _average_rank_1d,
+    _kwargs_from_raw,
+    available_cvxpy_solvers,
+    centered_rank_scores,
+    drift_positions,
+    mosek_license_env,
+    soft_industry_neutralize,
+)
 
 try:  # pragma: no cover - 依赖探测分支
     import cvxpy as cp
@@ -90,41 +103,6 @@ _SPEC_VAR_FIELD_CANDIDATES: tuple[str, ...] = (
 # ==============================================================================
 
 
-def _coerce_like(value: Any, default: Any) -> Any:
-    """按默认值类型对 YAML 标量做宽松类型转换（用于 ``from_dict``）。"""
-    if default is None:
-        return value
-    if isinstance(default, bool):
-        return bool(value)
-    if isinstance(default, int):
-        return int(value)
-    if isinstance(default, float):
-        return float(value)
-    if isinstance(default, tuple):
-        if value is None:
-            return None
-        items = tuple(value)
-        if items and all(isinstance(seed, int) for seed in default):
-            return tuple(int(v) for v in items)
-        if items and all(isinstance(seed, float) for seed in default):
-            return tuple(float(v) for v in items)
-        return items
-    if isinstance(default, dict):
-        return {str(k).upper(): float(v) for k, v in dict(value or {}).items()}
-    if isinstance(default, str):
-        return str(value)
-    return value
-
-
-def _kwargs_from_raw(raw: Mapping[str, Any], defaults: Any, names: Sequence[str]) -> dict[str, Any]:
-    """从原始字典中提取已知键并按默认值类型转换，未知键忽略。"""
-    out: dict[str, Any] = {}
-    for name in names:
-        if name in raw:
-            out[name] = _coerce_like(raw[name], getattr(defaults, name))
-    return out
-
-
 def _pop_section(raw: dict[str, Any], keys: Sequence[str]) -> dict[str, Any]:
     """弹出并合并嵌套配置小节（兼容多个别名键）。"""
     merged: dict[str, Any] = {}
@@ -133,86 +111,6 @@ def _pop_section(raw: dict[str, Any], keys: Sequence[str]) -> dict[str, Any]:
         if isinstance(value, Mapping):
             merged.update(dict(value))
     return merged
-
-
-def _average_rank_1d(values: np.ndarray) -> np.ndarray:
-    """一维平均秩（1-based），并列样本取平均名次。"""
-    n = int(values.size)
-    ranks = np.empty(n, dtype=np.float64)
-    if n == 0:
-        return ranks
-    order = np.argsort(values, kind="mergesort")
-    sorted_vals = values[order]
-    boundaries = np.flatnonzero(sorted_vals[1:] != sorted_vals[:-1]) + 1
-    starts = np.concatenate((np.array([0], dtype=np.int64), boundaries))
-    ends = np.concatenate((boundaries, np.array([n], dtype=np.int64)))
-    avg = 0.5 * (starts.astype(np.float64) + ends.astype(np.float64) + 1.0)
-    ranks[order] = np.repeat(avg, ends - starts)
-    return ranks
-
-
-def centered_rank_scores(values: np.ndarray) -> np.ndarray:
-    """单行居中秩映射 ``r = (2*rank(s) - (k+1)) / (k-1)``。
-
-    - ``k`` 为当日有效（有限）样本数；缺失样本输出 0.0；
-    - ``k <= 1`` 时整行为 0.0；
-    - 采用平均秩处理并列，输出取值范围 ``[-1, 1]``。
-    """
-    arr = np.asarray(values, dtype=np.float64).ravel()
-    out = np.zeros(arr.size, dtype=np.float64)
-    valid = np.isfinite(arr)
-    k = int(np.count_nonzero(valid))
-    if k <= 1:
-        return out
-    ranks = _average_rank_1d(arr[valid])
-    out[valid] = (2.0 * ranks - (k + 1.0)) / (k - 1.0)
-    return out
-
-
-def soft_industry_neutralize(
-    ranks: np.ndarray,
-    industry: np.ndarray | None,
-    eta: float,
-    *,
-    valid: np.ndarray | None = None,
-) -> np.ndarray:
-    """软行业中性化 ``r' = r - eta * mean_{j in industry(i)}(r)``。
-
-    行业编码缺失（NaN）的股票不施加行业均值修正；``eta`` 为 1.0 时组内均值为 0。
-    ``valid`` 可显式指定参与行业均值计算的样本（例如剔除当日信号缺失的股票）。
-    """
-    r = np.asarray(ranks, dtype=np.float64).ravel().copy()
-    if industry is None or float(eta) == 0.0:
-        return r
-    ind = np.asarray(industry, dtype=np.float64).ravel()
-    if ind.size != r.size:
-        raise ValueError(f"industry 长度 {ind.size} 与 ranks 长度 {r.size} 不一致")
-    mask = np.isfinite(ind)
-    if valid is not None:
-        mask &= np.asarray(valid, dtype=bool).ravel()
-    if not np.any(mask):
-        return r
-    targets = np.flatnonzero(mask)
-    codes = np.rint(ind[mask]).astype(np.int64)
-    for code in np.unique(codes):
-        sel = targets[codes == code]
-        if sel.size == 0:
-            continue
-        r[sel] -= float(eta) * float(np.mean(r[sel]))
-    return r
-
-
-def _demean_standardize(row: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    """截面去均值并除以标准差（``center_rank=False`` 时的原始信号标准化分支）。"""
-    out = np.zeros(row.size, dtype=np.float64)
-    if not np.any(valid):
-        return out
-    vals = row[valid]
-    mean = float(np.mean(vals))
-    std = float(np.std(vals))
-    if std > _EPS:
-        out[valid] = (vals - mean) / std
-    return out
 
 
 def _as_row_matrix(values: Any, n_rows: int, n_cols: int, name: str) -> np.ndarray | None:
@@ -302,161 +200,8 @@ def _solve_ratio(total: float) -> float:
 # ==============================================================================
 
 
-@dataclass(frozen=True)
-class SignalShaperConfig:
-    """信号塑形配置。
-
-    Attributes
-    ----------
-    center_rank:
-        是否使用居中秩映射（``False`` 时改为原始截面标准化）。
-    ind_neutral_weight:
-        软行业中性化权重 ``eta_ind``，取值范围 ``[0, 1]``。
-    vol_weight:
-        低波倾斜权重 ``eta_vol``（非负）。
-    power:
-        头部幂次放大指数 ``p``，要求 ``>= 1.0``。
-    memory:
-        EMA 慢速记忆系数 ``mu``，取值范围 ``[0, 1)``。
-    """
-
-    center_rank: bool = True
-    ind_neutral_weight: float = 0.42
-    vol_weight: float = 0.12
-    power: float = 1.8
-    memory: float = 0.75
-
-    def __post_init__(self) -> None:
-        if not (0.0 <= float(self.ind_neutral_weight) <= 1.0):
-            raise ValueError(
-                f"shaper.ind_neutral_weight 必须在 [0, 1] 之间, 实际 {self.ind_neutral_weight}"
-            )
-        if float(self.vol_weight) < 0.0:
-            raise ValueError(f"shaper.vol_weight 必须 >= 0, 实际 {self.vol_weight}")
-        if float(self.power) < 1.0:
-            raise ValueError(f"shaper.power 必须 >= 1.0, 实际 {self.power}")
-        if not (0.0 <= float(self.memory) < 1.0):
-            raise ValueError(f"shaper.memory 必须在 [0, 1) 之间, 实际 {self.memory}")
-
-    @classmethod
-    def from_dict(cls, raw: Mapping[str, Any] | None) -> SignalShaperConfig:
-        """解析嵌套 YAML 字典（未知键忽略，非法取值抛 ``ValueError``）。"""
-        data = dict(raw or {})
-        if isinstance(data.get("signal_shaper"), Mapping):
-            data = dict(data["signal_shaper"])
-        base = cls()
-        names = tuple(f.name for f in fields(cls))
-        return cls(**_kwargs_from_raw(data, base, names))
-
-
-class SignalShaper:
-    """信号塑形器（逐日截面处理，NaN 保留为 NaN，跨日仅维护 EMA 状态）。
-
-    单日处理顺序（严格只依赖当日截面）：
-
-    1. 居中秩映射 ``r = (2*rank(s) - (k+1)) / (k-1)``，缺失置 0.0，``k <= 1`` 整行为 0；
-    2. 软行业中性化 ``r' = r - eta_ind * mean_{j in industry(i)}(r)``；
-    3. 低波倾斜 ``a = rank_score(r') - eta_vol * rank_score(resvol)``；
-    4. 幂次放大 ``alpha = sign(a) * |a|^p``；
-    5. 风控可选注入 ``alpha += size_tilt * rank_score(size)``（默认 ``size_tilt=0``）；
-    6. EMA 慢速记忆 ``state_t = mu*state_{t-1} + (1-mu)*alpha_t``，首日 ``state=alpha``。
-    """
-
-    def __init__(self, cfg: SignalShaperConfig | None = None) -> None:
-        self.cfg = cfg if cfg is not None else SignalShaperConfig()
-        self._state: np.ndarray | None = None
-
-    def reset(self) -> None:
-        """清空 EMA 慢速记忆状态（新一轮回测/换组合时调用）。"""
-        self._state = None
-
-    @property
-    def state(self) -> np.ndarray | None:
-        """返回 EMA 状态的副本；尚未处理过任何截面时返回 ``None``。"""
-        return None if self._state is None else self._state.copy()
-
-    def shape_scores(
-        self,
-        scores: np.ndarray,
-        *,
-        industry: np.ndarray | None = None,
-        resvol: np.ndarray | None = None,
-        vol_weight: float | None = None,
-        power: float | None = None,
-        size: np.ndarray | None = None,
-        size_tilt: float = 0.0,
-    ) -> np.ndarray:
-        """对 ``(T, N)`` 原始信号逐日塑形并返回 ``(T, N)`` 目标 alpha（Fortran 顺序）。
-
-        Parameters
-        ----------
-        scores:
-            原始信号矩阵 ``(T, N)``（亦接受单日 ``(N,)``）。
-        industry:
-            行业编码矩阵 ``(T, N)`` 或单日 ``(N,)``；缺失用 NaN 表示。
-        resvol:
-            低波风格（RESVOL）暴露矩阵；缺失时低波倾斜项视为 0。
-        vol_weight, power:
-            可选的当日覆盖值（供 :class:`DynamicRiskGuard` 动态调节），
-            默认取配置中的 ``vol_weight`` / ``power``。
-        size:
-            市值矩阵；仅在 ``size_tilt != 0`` 时用于注入大市值正向倾斜。
-        size_tilt:
-            大市值正向倾斜强度（防守体制下由风控守卫给出，默认 0）。
-        """
-        raw = np.asarray(scores, dtype=np.float64)
-        if raw.ndim == 1:
-            raw = raw.reshape(1, -1)
-        if raw.ndim != 2:
-            raise ValueError(f"scores 必须为 (T, N) 二维矩阵, 实际 {raw.shape}")
-        n_rows, n_cols = raw.shape
-        ind_mat = _as_row_matrix(industry, n_rows, n_cols, "industry")
-        vol_mat = _as_row_matrix(resvol, n_rows, n_cols, "resvol")
-        size_mat = _as_row_matrix(size, n_rows, n_cols, "size")
-
-        eta_ind = float(self.cfg.ind_neutral_weight)
-        eff_vol = max(0.0, float(self.cfg.vol_weight if vol_weight is None else vol_weight))
-        eff_power = max(0.0, float(self.cfg.power if power is None else power))
-        mu = float(self.cfg.memory)
-        tilt = float(size_tilt)
-
-        state = self._state
-        if state is not None and state.size != n_cols:
-            state = None
-        out = np.full((n_rows, n_cols), np.nan, dtype=np.float64)
-        for t in range(n_rows):
-            row = raw[t]
-            valid = np.isfinite(row)
-            if not np.any(valid):
-                alpha = np.zeros(n_cols, dtype=np.float64)
-            else:
-                # 步骤 1：居中秩映射（或原始标准化）
-                if self.cfg.center_rank:
-                    ranks = centered_rank_scores(row)
-                else:
-                    ranks = _demean_standardize(row, valid)
-                # 步骤 2：软行业中性化
-                neutral_ranks = soft_industry_neutralize(
-                    ranks, ind_mat[t] if ind_mat is not None else None, eta_ind, valid=valid
-                )
-                # 步骤 3：低波倾斜
-                tilted = centered_rank_scores(neutral_ranks)
-                if vol_mat is not None and eff_vol > 0.0:
-                    vol_ranks = centered_rank_scores(vol_mat[t])
-                    tilted = tilted - eff_vol * vol_ranks
-                # 步骤 4：头部幂次放大
-                alpha = np.sign(tilted) * np.power(np.abs(tilted), eff_power)
-                # 步骤 5：风控注入的大市值正向倾斜
-                if size_mat is not None and tilt != 0.0:
-                    alpha = alpha + tilt * centered_rank_scores(size_mat[t])
-            # 步骤 6：EMA 慢速记忆（仅在有有效信号的样本上更新状态）
-            if state is None:
-                state = np.where(valid, alpha, 0.0)
-            else:
-                state = np.where(valid, mu * state + (1.0 - mu) * alpha, state)
-            out[t] = np.where(valid, state, np.nan)
-        self._state = state
-        return np.asfortranarray(out, dtype=np.float64)
+SignalShaperConfig = BaseSignalShaperConfig
+SignalShaper = BaseSignalShaper
 
 
 # ==============================================================================
@@ -810,23 +555,6 @@ class OptimizerResult:
     diagnostics: dict[str, Any] = field(default_factory=dict)
 
 
-_SOLVER_CACHE: tuple[str, ...] | None = None
-
-
-def available_cvxpy_solvers() -> tuple[str, ...]:
-    """返回当前环境 cvxpy 已安装的求解器名称元组；cvxpy 缺失时返回空元组。"""
-    global _SOLVER_CACHE
-    if _SOLVER_CACHE is None:
-        if cp is None:  # pragma: no cover - 由测试通过 monkeypatch 覆盖
-            _SOLVER_CACHE = ()
-        else:
-            try:
-                _SOLVER_CACHE = tuple(str(s) for s in cp.installed_solvers())
-            except Exception:  # pragma: no cover - 求解器插件异常
-                _SOLVER_CACHE = ()
-    return _SOLVER_CACHE
-
-
 @dataclass(frozen=True)
 class _SolveContext:
     """单日求解的规范化输入上下文（内部使用）。"""
@@ -880,6 +608,11 @@ class ConvexOptimizer:
     ) -> None:
         self.cfg = cfg if cfg is not None else ConvexOptimizerConfig()
         self.force_numpy = bool(force_numpy)
+        self._solver_runner = CvxpySolverRunner(
+            solver_priority=self.cfg.solver_priority,
+            max_iterations=int(self.cfg.max_iterations),
+            mosek_license_file=self.cfg.mosek_license_file,
+        )
 
     # ------------------------------------------------------------------
     # 公开求解入口
@@ -1251,43 +984,17 @@ class ConvexOptimizer:
 
     def _solver_order(self) -> list[str]:
         """按配置优先级筛选当前环境已安装的 cvxpy 求解器。"""
-        installed = set(available_cvxpy_solvers())
-        order = [s for s in self.cfg.solver_priority if s in installed]
-        if not order:
-            for fallback in ("CLARABEL", "SCS", "OSQP", "SCIPY", "HIGHS"):
-                if fallback in installed:
-                    order.append(fallback)
-                    break
-        return order
+        return self._solver_runner.solver_order()
 
     def _solver_kwargs(self, solver: str) -> dict[str, Any]:
         """构造求解器专属参数（MOSEK 强制单线程）。"""
-        if solver == "MOSEK":
-            return {"mosek_params": {"MSK_IPAR_NUM_THREADS": 1}}
-        if solver == "CLARABEL":
-            return {"max_iter": int(self.cfg.max_iterations)}
-        if solver == "OSQP":
-            return {"max_iter": int(self.cfg.max_iterations), "eps_abs": 1e-8, "eps_rel": 1e-8}
-        if solver == "SCS":
-            return {"max_iters": int(self.cfg.max_iterations)}
-        return {}
+        return self._solver_runner.solver_kwargs(solver)
 
     @contextlib.contextmanager
     def _mosek_license_env(self) -> Any:
         """在求解期间临时指向 ``MOSEKLM_LICENSE_FILE``（退出后还原）。"""
-        path = self.cfg.mosek_license_file
-        if path is None:
+        with mosek_license_env(self.cfg.mosek_license_file):
             yield
-            return
-        previous = os.environ.get("MOSEKLM_LICENSE_FILE")
-        os.environ["MOSEKLM_LICENSE_FILE"] = str(path)
-        try:
-            yield
-        finally:
-            if previous is None:
-                os.environ.pop("MOSEKLM_LICENSE_FILE", None)
-            else:
-                os.environ["MOSEKLM_LICENSE_FILE"] = previous
 
     def _build_problem(self, ctx: _SolveContext, *, relaxed: bool) -> tuple[Any, dict[str, Any]]:
         """构造 cvxpy 问题；``relaxed=True`` 时引入风格/行业/换手的 L1 松弛。"""
@@ -2235,91 +1942,11 @@ def _symbol_index(symbols: Sequence[Any]) -> dict[str, int]:
 # ==============================================================================
 
 
-def drift_positions(
-    prev_weights: np.ndarray,
-    prev_exec_price: np.ndarray,
-    prev_close_price: np.ndarray,
-    *,
-    reserve_cash: float = 1.0,
-) -> np.ndarray:
-    """按真实价格变动漂移昨日持仓并归一化到 ``reserve_cash``。
-
-    ``w_i' = w_i * (p_close_i / p_exec_i)``；成交价/收盘价缺失或非正时该标的不做漂移
-    （``w_i' = w_i``）。归一化 ``w_i'' = reserve_cash * w_i' / sum(w')``；
-    全部价格无效或漂移后总权重非正时原样返回 ``prev_weights``。
-    """
-    weights = np.asarray(prev_weights, dtype=np.float64).ravel()
-    exec_price = np.asarray(prev_exec_price, dtype=np.float64).ravel()
-    close_price = np.asarray(prev_close_price, dtype=np.float64).ravel()
-    if exec_price.size != weights.size or close_price.size != weights.size:
-        raise ValueError(
-            "prev_weights / prev_exec_price / prev_close_price 长度必须一致, "
-            f"实际 {weights.size} / {exec_price.size} / {close_price.size}"
-        )
-    usable = (
-        np.isfinite(exec_price)
-        & np.isfinite(close_price)
-        & (exec_price > 0.0)
-        & (close_price > 0.0)
-    )
-    if not np.any(usable):
-        return weights.copy()
-    ratio = np.ones_like(weights)
-    ratio[usable] = close_price[usable] / exec_price[usable]
-    drifted = weights * ratio
-    total = float(np.nansum(drifted))
-    if not np.isfinite(total) or total <= _EPS:
-        return weights.copy()
-    return np.ascontiguousarray(reserve_cash * drifted / total, dtype=np.float64)
-
-
-class PositionDriftTracker:
-    """逐日持仓漂移追踪器（严格因果，只使用传入的当期成交价与收盘价）。
-
-    每个交易日调用 :meth:`update` 传入当日目标权重与该日的成交价、收盘价，
-    内部按当日「成交价 -> 收盘价」的价格变动盯市并归一化，``last_hold`` 即最新
-    的漂移后真实持仓（次日作为 ``w_prev`` 传入优化器）。
-    """
+class PositionDriftTracker(PositionDriftBase):
+    """A 股逐日仅多头持仓漂移追踪器（复用 ``PositionDriftBase``）。"""
 
     def __init__(self, *, reserve_cash: float = 1.0) -> None:
-        if not (0.0 < float(reserve_cash) <= 1.0):
-            raise ValueError(f"reserve_cash 必须在 (0, 1] 之间, 实际 {reserve_cash}")
-        self.reserve_cash = float(reserve_cash)
-        self._last_hold: np.ndarray | None = None
-
-    @property
-    def last_hold(self) -> np.ndarray | None:
-        """返回最新漂移后持仓的副本；尚未更新时返回 ``None``。"""
-        return None if self._last_hold is None else self._last_hold.copy()
-
-    def reset(self) -> None:
-        """清空内部持仓状态。"""
-        self._last_hold = None
-
-    def update(
-        self,
-        target_weights: np.ndarray,
-        exec_price_row: np.ndarray | None = None,
-        close_price_row: np.ndarray | None = None,
-        *,
-        reserve_cash: float | None = None,
-    ) -> np.ndarray:
-        """更新并返回漂移后的持仓（价格行缺失时仅按目标权重归一化）。"""
-        weights = np.asarray(target_weights, dtype=np.float64).ravel()
-        cash = self.reserve_cash if reserve_cash is None else float(reserve_cash)
-        if not (0.0 < cash <= 1.0):
-            raise ValueError(f"reserve_cash 必须在 (0, 1] 之间, 实际 {cash}")
-        if exec_price_row is None or close_price_row is None:
-            total = float(np.nansum(weights))
-            drifted = (
-                weights.copy()
-                if total <= _EPS
-                else np.ascontiguousarray(cash * weights / total, dtype=np.float64)
-            )
-        else:
-            drifted = drift_positions(weights, exec_price_row, close_price_row, reserve_cash=cash)
-        self._last_hold = np.ascontiguousarray(drifted, dtype=np.float64)
-        return self._last_hold.copy()
+        super().__init__(reserve_cash=reserve_cash, long_only=True)
 
 
 #: 供 ``profile.py`` 等上层模块按需导入的公开 API 清单

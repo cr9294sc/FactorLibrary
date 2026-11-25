@@ -1561,3 +1561,6 @@ class StockMarketAdapter(MarketAdapter):
 6. **P0 精度收口与双市场 Stage 2 锁箱评分卡升级 (`risk_model.py`, `optimizer.py`, `futures/closed_loop.py`, `core/workbench.py`, `stage2_factors.js`)**：
    - **期货 P0 精准收口**：① Stage 6 改用 Rust 回测后真实离散名义持仓权重 `realized_positions` 执行 14 因子与分品种归因，并提高 WLS 风格/板块斜率自适应岭正则（默认 `ridge=1e-2`、保留市场截距无偏）；② Stage 4 优化器新增与执行时钟绑定的开盘 30m 流动性占比门槛 (`min_exec_volume_20d_rate=0.80`) 与单手资金超限过滤 (`min_lot_capital`) 及高换手预警 (`turnover_penalty` 建议 `0.002~0.005`)；③ Stage 3 `LightGBM` 调用真实 Purged WF `LGBMRegressor`，`DL` 无 `pred_parquet` 时显式报错拒绝静默线性降级；
    - **双市场 Stage 2 锁箱极速评分卡**：`FactorWorkbenchService.probe` 在物理截断 OOS Lockbox 尾部（A 股 `>= 2023`、期货 `>= 2022`）的前提下，单次点击同步输出 `Train` / `Valid` 双段 `RankIC`、`Idio RankIC`、`ICIR`、5 分位单调性、多空年化、换手率、期货 TS 诊断以及 Rust `calc_spanning_test` 正交增量 `t_stat_adj` 与 `PASS / WARN / FAIL` 准入判定。
+7. **会员持仓拥挤度与一致性 CTA 扩展包及策略模板 (`markets/futures/member_signals.py`, `scripts/build_member_extension.py`, `configs/futures/member_crowd_consist_strategy.py`)**：
+   - 基于 `exports/member_rank/full/` 主力合约口径 (`rule=3, rank=1`) 离线构建 `member_crowd_consist@v1` 扩展特征包（`mr_crowd1..3` 拥挤度 + `N=5, T∈{20,60,120}` 一致性 15 维特征，`lag_days=0`, `asof_rule="T_close"`），期货工作台加载真实 `v2` 面板时自动挂载；
+   - 预置 `MemberCrowdConsistCtaStrategy(StrategyBase)` 支持 `uniform` 统一基准与 `report_composite` 研报三资产复合（股指延续 vs 商品/国债反转、规则一/二因果重构），零前端修改即可通过工作台 Stage 2/4/5/6 完成端到端验证。

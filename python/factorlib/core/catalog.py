@@ -382,6 +382,44 @@ _FALLBACK_FIELDS: list[dict[str, Any]] = [
         "description": "净多头占比 5 日变化",
     },
     {
+        "name": "mr_crowd1",
+        "dtype": "float64",
+        "role": "dsl",
+        "group": "positioning",
+        "description": "席位换手率识别短线投机净多头占比 (Crowding 1)",
+    },
+    {
+        "name": "mr_crowd2",
+        "dtype": "float64",
+        "role": "dsl",
+        "group": "positioning",
+        "description": "单日持仓变化匹配率识别投机净多头占比 (Crowding 2)",
+    },
+    {
+        "name": "mr_crowd3",
+        "dtype": "float64",
+        "role": "dsl",
+        "group": "positioning",
+        "description": "4日滚动匹配率识别投机净多头占比 (Crowding 3)",
+    },
+    *[
+        {
+            "name": col,
+            "dtype": "float64",
+            "role": "dsl",
+            "group": "positioning",
+            "description": desc,
+        }
+        for w in (20, 60, 120)
+        for col, desc in (
+            (f"mr_c1_long_{w}", f"{w}日多头前5席位净头寸平均相关系数"),
+            (f"mr_c1_short_{w}", f"{w}日空头前5席位净头寸平均相关系数"),
+            (f"mr_slope_long_{w}", f"{w}日多头前5席位净头寸回归斜率"),
+            (f"mr_slope_short_{w}", f"{w}日空头前5席位净头寸回归斜率"),
+            (f"mr_c3_{w}", f"{w}日多空一致性合力净值 (Consist3)"),
+        )
+    ],
+    {
         "name": "sector",
         "dtype": "float64",
         "role": "aux",

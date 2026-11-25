@@ -396,6 +396,20 @@ class FactorWorkbenchService:
             try:
                 p = self._load_via_profile_spec(market, target_dir)
                 p.meta.setdefault("market", market)
+                if market == "futures":
+                    profile = resolve_profile(market)
+                    ext_dir = getattr(profile.paths(), "extensions_dir", None)
+                    if (
+                        ext_dir is not None
+                        and (Path(ext_dir) / "member_crowd_consist" / "pack.json").exists()
+                    ):
+                        try:
+                            profile.attach_extensions(p, ["member_crowd_consist"])
+                        except Exception:
+                            logger.warning(
+                                "工作台挂载期货会员持仓扩展包 member_crowd_consist 失败",
+                                exc_info=True,
+                            )
                 return p, "real"
             except Exception:
                 logger.warning(

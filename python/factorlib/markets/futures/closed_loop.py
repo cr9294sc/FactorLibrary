@@ -450,6 +450,14 @@ class FuturesClosedLoopController(ClosedLoopControllerBase):
                     aux_field_names=AUX_BACKTEST_FIELDS,
                 )
                 panel.meta.setdefault("market", "futures")
+                ext_dir = self.root / "data" / "extensions" / "futures"
+                if (ext_dir / "member_crowd_consist" / "pack.json").exists():
+                    try:
+                        panel.attach_extension("member_crowd_consist", extensions_dir=ext_dir)
+                    except Exception:
+                        logger.warning(
+                            "挂载会员持仓扩展包 member_crowd_consist 失败", exc_info=True
+                        )
 
             self._panel = panel
             self._loaded_version = ver

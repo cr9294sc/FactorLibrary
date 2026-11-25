@@ -311,6 +311,16 @@ export function applyMarketUI(market) {
 
   const lastRun = ms.runs.find((r) => r.id === ms.currentRunId) || ms.runs[ms.runs.length - 1] || null;
   renderStage5ExecSummary(lastRun, m);
+  if (!store.isRunningBacktest || store.runningMarket !== m) {
+    const pBox = document.getElementById('btProgressBox');
+    const s6Banner = document.getElementById('stage6RunningBanner');
+    if (pBox) pBox.classList.add('hidden');
+    if (s6Banner) s6Banner.classList.add('hidden');
+  }
+  ['oneDaySolveResultBox', 'futRuleSolveResultBox', 'customSolveResultBox'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.classList.add('hidden');
+  });
   renderReturnsView();
   updateTuningBanner();
   updateStepCompletionDots();

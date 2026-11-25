@@ -882,3 +882,390 @@ def test_futures_dual_clock_perturbation(tmp_path: Path):
             np.abs(p_base.labels[lbl][cutoff_idx - 1, :] - p_pert.labels[lbl][cutoff_idx - 1, :])
         )
         assert diff > 0.001, f"{lbl} 在 T0 处应响应未来行情变化"
+
+
+def test_futures_closed_loop_full_pipeline_perturbation(tmp_path: Path):
+    """M5 期货双时钟全链路因果摄动测试：ETL -> 6风格 -> 14因子风险模型 -> 组合优化 -> Rust futures.rs v2。"""
+    from datetime import timedelta
+
+    from factorlib.core.config import (
+        BacktestConfig,
+        CapitalConfig,
+        ExecPriceConfig,
+        ExecutionConfig,
+        PortfolioConfig,
+    )
+    from factorlib.markets.futures.adapter import FuturesMarketAdapter
+    from factorlib.markets.futures.backtest import run_futures_backtest_pipeline
+    from factorlib.markets.futures.etl.fields import AUX_BACKTEST_FIELDS
+    from factorlib.markets.futures.optimizer import (
+        FuturesOptimizerConfig,
+        FuturesPortfolioOptimizer,
+    )
+    from factorlib.markets.futures.risk_model import FuturesRiskModel
+    from factorlib.markets.futures.styles import compute_futures_styles
+
+    n_days = 40
+    dates = [date(2024, 1, 2) + timedelta(days=i) for i in range(n_days)]
+    cutoff_idx = 28
+    cutoff_date = dates[cutoff_idx - 1]
+
+    symbols_meta = [
+        ("RB", "黑色金属", 10.0, 3800.0),
+        ("HC", "黑色金属", 10.0, 3950.0),
+        ("SC", "能源化工", 1000.0, 560.0),
+        ("MA", "能源化工", 10.0, 2450.0),
+        ("M", "农产品", 10.0, 3100.0),
+        ("CF", "农产品", 5.0, 15400.0),
+    ]
+
+    def _build_multi_raw(raw_dir: Path, perturb_from: date | None) -> None:
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        (raw_dir / "calendar").mkdir(parents=True, exist_ok=True)
+        pl.DataFrame({"trading_date": dates}).write_parquet(
+            raw_dir / "calendar" / "calendar.parquet"
+        )
+
+        inst_rows = []
+        ind_rows = []
+        dm_rows = []
+        b1d_rows = []
+        b1m_rows = []
+        ry_rows = []
+        wh_rows = []
+        mr_rows = []
+
+        for sym, sec, mult, base_px in symbols_meta:
+            ind_rows.append({"underlying_symbol": sym, "level1_industry": sec})
+            c1 = f"{sym}2405"
+            c2 = f"{sym}2409"
+            inst_rows.append(
+                {
+                    "order_book_id": c1,
+                    "underlying_symbol": sym,
+                    "exchange": "SHFE",
+                    "contract_multiplier": mult,
+                    "margin_rate": 0.10,
+                    "listed_date": "2023-01-01",
+                    "maturity_date": "2024-05-15",
+                }
+            )
+            inst_rows.append(
+                {
+                    "order_book_id": c2,
+                    "underlying_symbol": sym,
+                    "exchange": "SHFE",
+                    "contract_multiplier": mult,
+                    "margin_rate": 0.12,
+                    "listed_date": "2023-05-01",
+                    "maturity_date": "2024-09-15",
+                }
+            )
+
+            for d_i, d in enumerate(dates):
+                is_pert = perturb_from is not None and d > perturb_from
+                # RB 在 d_i==15 正常换月；MA 仅在扰动端于 d_i==32 额外换月
+                if sym == "RB" and d_i >= 15:
+                    dom_c = c2
+                elif sym == "MA" and is_pert and d_i >= 32:
+                    dom_c = c2
+                else:
+                    dom_c = c1
+                dm_rows.append(
+                    {
+                        "date": d,
+                        "underlying_symbol": sym,
+                        "order_book_id": dom_c,
+                        "rule": 3,
+                        "rank": 1,
+                    }
+                )
+
+                # 为保证差异性：给各品种注入周期性波浪走势与扰动放大
+                wave = np.sin(0.35 * d_i + len(sym)) * 0.02
+                scale = (1.6 + 0.05 * (d_i - cutoff_idx)) if is_pert else 1.0
+                vol_mult = 2.8 if is_pert else 1.0
+
+                for cid, spread in ((c1, 0.0), (c2, -0.025)):
+                    if cid == c1 or d_i >= 12:
+                        px = base_px * (1.0 + 0.002 * d_i + wave + spread) * scale
+                        b1d_rows.append(
+                            {
+                                "order_book_id": cid,
+                                "trading_date": d,
+                                "open": px * 0.996,
+                                "high": px * 1.012,
+                                "low": px * 0.988,
+                                "close": px,
+                                "settlement": px * 1.001,
+                                "volume": 80000.0 * vol_mult,
+                                "total_turnover": 80000.0 * vol_mult * px * mult,
+                                "open_interest": 160000.0 + d_i * 500.0 * vol_mult,
+                                "prev_settlement": px * 0.998,
+                                "limit_up": px * 1.15,
+                                "limit_down": px * 0.85,
+                                "is_unilateral": 0,
+                            }
+                        )
+                        for bar_dt, shift in (
+                            (datetime(d.year, d.month, d.day, 21, 1) - timedelta(days=1), -0.004),
+                            (datetime(d.year, d.month, d.day, 9, 1), 0.003),
+                        ):
+                            m_px = px * (1.0 + shift)
+                            b1m_rows.append(
+                                {
+                                    "order_book_id": cid,
+                                    "trading_date": d,
+                                    "datetime": bar_dt,
+                                    "open": m_px,
+                                    "high": m_px * 1.002,
+                                    "low": m_px * 0.998,
+                                    "close": m_px,
+                                    "volume": 1000.0 * vol_mult,
+                                }
+                            )
+
+                ry_val = (0.04 * np.cos(0.2 * d_i + base_px)) * (2.5 if is_pert else 1.0)
+                ry_rows.append(
+                    {
+                        "trading_date": d,
+                        "underlying_symbol": sym,
+                        "roll_type": "main_sub",
+                        "rule": 3,
+                        "from_contract": dom_c,
+                        "to_contract": c2,
+                        "roll_yield": float(ry_val * 0.25),
+                        "annualized_yield_trading": float(ry_val),
+                    }
+                )
+                wh_rows.append(
+                    {
+                        "trading_date": d,
+                        "underlying_symbol": sym,
+                        "on_warrant": float(10000.0 + d_i * 100.0 + (25000.0 if is_pert else 0.0)),
+                    }
+                )
+                for rk in range(1, 4):
+                    mr_rows.append(
+                        {
+                            "trading_date": d,
+                            "order_book_id": dom_c,
+                            "rank_by": "long",
+                            "member_rank": rk,
+                            "volume": float((1200.0 + d_i * 15.0) * (2.2 if is_pert else 1.0)),
+                        }
+                    )
+                    mr_rows.append(
+                        {
+                            "trading_date": d,
+                            "order_book_id": dom_c,
+                            "rank_by": "short",
+                            "member_rank": rk,
+                            "volume": float((900.0 + d_i * 10.0) * (1.5 if is_pert else 1.0)),
+                        }
+                    )
+
+        (raw_dir / "instruments_info").mkdir(parents=True, exist_ok=True)
+        pl.DataFrame(inst_rows).write_parquet(
+            raw_dir / "instruments_info" / "instruments_info.parquet"
+        )
+        (raw_dir / "industry_mapping").mkdir(parents=True, exist_ok=True)
+        pl.DataFrame(ind_rows).write_parquet(
+            raw_dir / "industry_mapping" / "industry_mapping.parquet"
+        )
+        (raw_dir / "dominant_mapping").mkdir(parents=True, exist_ok=True)
+        pl.DataFrame(dm_rows).write_parquet(
+            raw_dir / "dominant_mapping" / "dominant_mapping.parquet"
+        )
+        (raw_dir / "bar_1d" / "full").mkdir(parents=True, exist_ok=True)
+        pl.DataFrame(b1d_rows).write_parquet(raw_dir / "bar_1d" / "full" / "bar_1d_2024.parquet")
+        (raw_dir / "bar_1m" / "full").mkdir(parents=True, exist_ok=True)
+        b1m_df = pl.DataFrame(b1m_rows).with_columns(
+            pl.col("trading_date").dt.year().alias("_yr"),
+            pl.col("trading_date").dt.month().alias("_mo"),
+        )
+        for (yr_v, mo_v), grp in b1m_df.group_by(["_yr", "_mo"], maintain_order=True):
+            grp.drop(["_yr", "_mo"]).write_parquet(
+                raw_dir / "bar_1m" / "full" / f"bar_1m_{int(yr_v)}_{int(mo_v):02d}.parquet"
+            )
+        (raw_dir / "roll_yield" / "full").mkdir(parents=True, exist_ok=True)
+        pl.DataFrame(ry_rows).write_parquet(
+            raw_dir / "roll_yield" / "full" / "roll_yield_2024.parquet"
+        )
+        (raw_dir / "warehouse_stocks" / "full").mkdir(parents=True, exist_ok=True)
+        pl.DataFrame(wh_rows).write_parquet(
+            raw_dir / "warehouse_stocks" / "full" / "warehouse_stocks_2024.parquet"
+        )
+        (raw_dir / "member_rank" / "full").mkdir(parents=True, exist_ok=True)
+        pl.DataFrame(mr_rows).write_parquet(
+            raw_dir / "member_rank" / "full" / "member_rank_2024.parquet"
+        )
+        (raw_dir / "dominant_ex_factor" / "full").mkdir(parents=True, exist_ok=True)
+        pl.DataFrame(
+            {
+                "underlying_symbol": ["RB"],
+                "trading_date": [dates[0]],
+                "ex_cum_factor": [1.0],
+            }
+        ).write_parquet(raw_dir / "dominant_ex_factor" / "full" / "dummy.parquet")
+
+    raw_base = tmp_path / "fut_cl_raw_base"
+    raw_pert = tmp_path / "fut_cl_raw_pert"
+    _build_multi_raw(raw_base, None)
+    _build_multi_raw(raw_pert, cutoff_date)
+
+    ucfg = UniverseConfig(min_adv20_turnover=1000.0, min_listed_days=0, min_days_to_expiry=0)
+    cfg_base = DataConfig(
+        raw_dir=raw_base,
+        derived_dir=tmp_path / "fut_cl_panel_base",
+        panel_version="v2_base",
+        start_date=dates[0],
+        end_date=dates[-1],
+        dominant=DominantConfig(rule=3, rank=1),
+        exec_price=ExecPriceConfig(window_minutes=30, default_clock="day_open_30m"),
+    )
+    cfg_pert = DataConfig(
+        raw_dir=raw_pert,
+        derived_dir=tmp_path / "fut_cl_panel_pert",
+        panel_version="v2_pert",
+        start_date=dates[0],
+        end_date=dates[-1],
+        dominant=DominantConfig(rule=3, rank=1),
+        exec_price=ExecPriceConfig(window_minutes=30, default_clock="day_open_30m"),
+    )
+
+    build_panel(cfg_base, ucfg, verify_adjust=False, show_progress=False)
+    build_panel(cfg_pert, ucfg, verify_adjust=False, show_progress=False)
+
+    p_base = Panel.load(cfg_base.panel_dir, load_labels=True, aux_field_names=AUX_BACKTEST_FIELDS)
+    p_pert = Panel.load(cfg_pert.panel_dir, load_labels=True, aux_field_names=AUX_BACKTEST_FIELDS)
+
+    # 层 1: ETL 面板字段、辅助列与掩码在 T <= T0 严格 bit 等价
+    for fname, base_mat in p_base.fields.items():
+        np.testing.assert_array_equal(
+            base_mat[:cutoff_idx, :], p_pert.fields[fname][:cutoff_idx, :]
+        )
+    for fname, base_mat in p_base.aux_fields.items():
+        np.testing.assert_array_equal(
+            base_mat[:cutoff_idx, :], p_pert.aux_fields[fname][:cutoff_idx, :]
+        )
+    np.testing.assert_array_equal(p_base.mask[:cutoff_idx, :], p_pert.mask[:cutoff_idx, :])
+
+    # 层 2: 6 大期货风格因子在 T <= T0 严格 bit 等价
+    st_base = compute_futures_styles(p_base)
+    st_pert = compute_futures_styles(p_pert)
+    assert len(st_base) == 6
+    for s_name, s_mat in st_base.items():
+        np.testing.assert_array_equal(
+            s_mat[:cutoff_idx, :],
+            st_pert[s_name][:cutoff_idx, :],
+            err_msg=f"期货风格 {s_name} 在 T <= {cutoff_date} 存在未来泄露",
+        )
+
+    # 层 3~5: 覆盖 day_open_30m 与 session_open_30m 双执行时钟
+    root_dir = Path(__file__).resolve().parent.parent.parent
+    adapter = FuturesMarketAdapter(fees_config_path=root_dir / "configs" / "futures" / "fees.yaml")
+
+    for clock in ("day_open_30m", "session_open_30m"):
+        rm_base = FuturesRiskModel.fit(p_base, exec_clock=clock, min_obs=3)
+        rm_pert = FuturesRiskModel.fit(p_pert, exec_clock=clock, min_obs=3)
+        np.testing.assert_array_equal(
+            rm_base.exposures[:cutoff_idx, :, :], rm_pert.exposures[:cutoff_idx, :, :]
+        )
+        np.testing.assert_array_equal(
+            rm_base.factor_returns[:cutoff_idx, :], rm_pert.factor_returns[:cutoff_idx, :]
+        )
+        np.testing.assert_array_equal(
+            rm_base.daily_returns[:cutoff_idx, :], rm_pert.daily_returns[:cutoff_idx, :]
+        )
+
+        # 层 4a: 规则模式权重在 T <= T0 bit 等价
+        rule_cfg = FuturesOptimizerConfig(
+            mode="rule",
+            strategy_style="cs",
+            target_volatility=0.12,
+            vol_lookback=10,
+            cov_shrink_lookback=15,
+            max_single_weight=0.35,
+            max_gross_leverage=1.5,
+        )
+        opt_rule_base = FuturesPortfolioOptimizer(rule_cfg, risk_model=rm_base, adapter=adapter)
+        opt_rule_pert = FuturesPortfolioOptimizer(rule_cfg, risk_model=rm_pert, adapter=adapter)
+        w_rule_base, _ = opt_rule_base.build_weights(
+            p_base, p_base.fields["ry_ann"], exec_clock=clock
+        )
+        w_rule_pert, _ = opt_rule_pert.build_weights(
+            p_pert, p_pert.fields["ry_ann"], exec_clock=clock
+        )
+        np.testing.assert_array_equal(w_rule_base[:cutoff_idx, :], w_rule_pert[:cutoff_idx, :])
+
+        # 层 4b: 14 因子 QP 模式权重在 T <= T0 因果一致
+        qp_cfg = FuturesOptimizerConfig(
+            mode="qp",
+            strategy_style="cs",
+            max_single_weight=0.35,
+            max_gross_leverage=1.5,
+            max_margin_ratio=0.60,
+            risk_aversion=1.0,
+            turnover_penalty=0.002,
+            mosek_license_file=None,
+        )
+        w_qp_base, _ = FuturesPortfolioOptimizer(
+            qp_cfg, risk_model=rm_base, adapter=adapter
+        ).build_weights(p_base, p_base.fields["ry_ann"], exec_clock=clock)
+        w_qp_pert, _ = FuturesPortfolioOptimizer(
+            qp_cfg, risk_model=rm_pert, adapter=adapter
+        ).build_weights(p_pert, p_pert.fields["ry_ann"], exec_clock=clock)
+        np.testing.assert_allclose(w_qp_base[:cutoff_idx, :], w_qp_pert[:cutoff_idx, :], atol=1e-10)
+
+        # 层 5: Rust futures.rs v2 回测状态机全账本在 T <= T0 严格 bit 等价
+        bt_cfg = BacktestConfig(
+            capital=CapitalConfig(init_cash=20_000_000.0),
+            portfolio=PortfolioConfig(mode="cs", max_single_weight=0.35, max_gross_leverage=1.5),
+            execution=ExecutionConfig(
+                exec_clock=clock,
+                fee_mode="realistic",
+                use_panel_specs=True,
+                max_margin_ratio=0.60,
+            ),
+        )
+        res_base = run_futures_backtest_pipeline(
+            p_base, w_rule_base, config=bt_cfg, adapter=adapter
+        )
+        res_pert = run_futures_backtest_pipeline(
+            p_pert, w_rule_pert, config=bt_cfg, adapter=adapter
+        )
+        for arr_name in (
+            "equity",
+            "cash",
+            "margin_used",
+            "gross_pnl",
+            "fee",
+            "slippage",
+            "roll_cost",
+        ):
+            np.testing.assert_array_equal(
+                getattr(res_base, arr_name)[:cutoff_idx],
+                getattr(res_pert, arr_name)[:cutoff_idx],
+                err_msg=f"时钟 {clock} 回测账本 {arr_name} 在 T <= {cutoff_date} 存在未来泄露",
+            )
+        np.testing.assert_array_equal(
+            res_base.positions[:cutoff_idx, :], res_pert.positions[:cutoff_idx, :]
+        )
+
+        # 反向断言：T > T0 的行情、因子收益与回测净值必须发生实质变化
+        assert (
+            float(np.nanmax(np.abs(res_base.equity[cutoff_idx:] - res_pert.equity[cutoff_idx:])))
+            > 100.0
+        )
+        assert (
+            float(
+                np.nanmax(
+                    np.abs(
+                        rm_base.factor_returns[cutoff_idx:, :]
+                        - rm_pert.factor_returns[cutoff_idx:, :]
+                    )
+                )
+            )
+            > 1e-3
+        )

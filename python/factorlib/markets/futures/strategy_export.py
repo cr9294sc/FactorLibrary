@@ -229,7 +229,14 @@ class ExportedFuturesStrategy(StrategyBase):
 
         if self.dataloader is not None and hasattr(self.dataloader, "vol"):
             vols = np.asarray(self.dataloader.vol, dtype=np.float64)
-            if vols.size == len(keys):
+            all_syms = getattr(self.dataloader, "symbols", None)
+            if all_syms is not None and len(all_syms) == vols.size:
+                vol_map = dict(zip(all_syms, vols.tolist(), strict=False))
+                aligned_vols = np.array(
+                    [float(vol_map.get(k, 0.20)) for k in keys], dtype=np.float64
+                )
+                s = s / np.maximum(aligned_vols, 0.02)
+            elif vols.size == len(keys):
                 s = s / np.maximum(vols, 0.02)
 
         abs_sum = float(np.sum(np.abs(s)))

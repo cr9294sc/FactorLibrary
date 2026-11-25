@@ -1,6 +1,6 @@
 # FactorLibrary 期货六阶闭环投研平台与双市场统一工作台架构规划
 
-> **文档状态**：规划设计定稿（待审阅，尚未修改业务代码）  
+> **文档状态**：M1–M5 全部实施并验收交付（全量自动化门禁与双市场浏览器 E2E 实测通过，详见 [`futures_frontend_testing_report.md`](file:///home/cr9294/repos/FactorLibrary/futures_frontend_testing_report.md)）  
 > **编制日期**：2026-11-24  
 > **对标基线**：A 股六阶闭环工作台全功能实测（[`frontend_testing_report.md`](file:///home/cr9294/repos/FactorLibrary/frontend_testing_report.md)）、米筐期货数据规范（[`Ricequant.md`](file:///home/cr9294/repos/FactorLibrary/Ricequant.md)、[`DATA_DOCUMENTATION.md`](file:///home/cr9294/repos/FactorLibrary/DATA_DOCUMENTATION.md)）与 [`AGENTS.md`](file:///home/cr9294/repos/FactorLibrary/AGENTS.md) 六阶闭环契约。
 

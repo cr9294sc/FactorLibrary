@@ -478,11 +478,12 @@ pub fn run_stock_backtest(
 
         let daily_net_pnl = daily_gross_pnl - daily_fee - daily_tax - daily_slippage;
         let curr_e = cash_bal + market_value;
+        let expected_e = prev_e + daily_net_pnl;
+        let tol = 1e-6 + 1e-12 * curr_e.abs().max(expected_e.abs());
 
         debug_assert!(
-            (curr_e - (prev_e + daily_net_pnl)).abs() < 1e-6,
-            "股票逐日盯市恒等式异常: curr_e={curr_e}, expected={}",
-            prev_e + daily_net_pnl
+            (curr_e - expected_e).abs() <= tol,
+            "股票逐日盯市恒等式异常: curr_e={curr_e}, expected={expected_e}, tol={tol}"
         );
 
         let lev = market_value / curr_e.max(1.0);

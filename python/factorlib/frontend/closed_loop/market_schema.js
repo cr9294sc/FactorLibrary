@@ -203,7 +203,15 @@ class FuturesVolTargetCtaStrategy(StrategyBase):
             s[valid] = s[valid] - float(np.mean(s[valid]))
 
         vols = np.asarray(self.dataloader.vol, dtype=np.float64)
-        inv_vol = 1.0 / np.maximum(vols, 0.03)
+        all_syms = getattr(self.dataloader, "symbols", None)
+        if all_syms is not None and len(all_syms) == vols.size:
+            vol_map = dict(zip(all_syms, vols.tolist()))
+            aligned_vols = np.array([float(vol_map.get(k, 0.20)) for k in keys], dtype=np.float64)
+        elif vols.size == len(keys):
+            aligned_vols = vols
+        else:
+            aligned_vols = np.full(len(keys), 0.20, dtype=np.float64)
+        inv_vol = 1.0 / np.maximum(aligned_vols, 0.03)
         raw_w = s * inv_vol
         gross = float(np.sum(np.abs(raw_w)))
         if gross > 1e-12:

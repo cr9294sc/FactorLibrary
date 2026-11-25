@@ -27,6 +27,7 @@
 15. [分阶段实施路线图与文件级执行清单](#15-分阶段实施路线图与文件级执行清单)
 16. [风险审计矩阵与测试验证策略](#16-风险审计矩阵与测试验证策略)
 17. [后续 A 股股票市场接入规范说明](#17-后续-a-股股票市场接入规范说明)
+18. [双市场闭环演进附录（第 22–26 章：ES 统一工作台、1d DL、A 股闭环与期货六阶闭环 M1–M5）](#26-期货六阶闭环与双市场统一-es-模块工作台升级-m1--m5)
 
 ---
 
@@ -1534,3 +1535,26 @@ class StockMarketAdapter(MarketAdapter):
 3. **3. Predictions（四模态信号合成与跨源桥接）**：打通直接透传/自定义线性加权、Purged Walk-Forward ML（`LightGBM` / `Ridge`）、PyTorch `1d` DL（`st_attention` / `gated_mlp` / `gru` / `tcn`）后台训练及外部 Parquet 导入，统一经 `SignalBridge` 投影至 `barra` 并输出覆盖率与特质 RankIC。
 4. **4. Positions（零默认风格约束的 Barra 凸优化与规则构建）**：默认无隐藏风格限制、扩展模块（`SignalShaper`、`Horizon Mode`、`Asymmetric Trade Penalty`、`DynamicRiskGuard`）默认全关，支持一键执行「单日 MOSEK 求解快速诊断 (`solve_one_day`)」；规则构建模式扩展支持分位分层、`Top-N`、信号加权、调仓周期、行业中性选股与换手缓冲带。
 5. **5. Orders & 6. Returns / Adjustment**：严格锁定 `vwap_open_30m_adj` / `open_adj` 无前视成交价与 `asymmetric` / `flat` 双费率模型，调用 Rust `run_stock_backtest` 状态机生成净值/水下回撤、成本拆解、五分位收益、Barra CNE5 10 维风格暴露与分年度超额绩效表，支持任意历史 Run 锁定为 Adjustment 基线对比，并一键导出 `backtest.yaml`、`fees.yaml`、CLI 复现命令与 `factorsim` 兼容 `strategy.py`。
+
+---
+
+## 26. 期货六阶闭环与双市场统一 ES 模块工作台升级 (M1 ~ M5)
+
+依据 [`docs/futures_closed_loop_plan.md`](file:///home/cr9294/repos/FactorLibrary/docs/futures_closed_loop_plan.md) 规划，平台在 M1 ~ M5 五个里程碑中全面补齐期货回测精度、14 因子风险模型、共享组合骨架与双市场零构建 ES 模块前端：
+
+1. **M1 — 97 品种费率补全与双执行时钟 v2 全历史底座 (`etl/{exec_price,daily,adjust,labels,build}.py`, `configs/futures/{data,fees,universe}.yaml`)**：
+   - 补齐全部 97 个期货品种的合约乘数、`tick_size`、手续费与保证金配置，消除 74/97 品种静默回退 `default` 导致的名义本金失真；
+   - 按月流式构建 `data/derived/futures/v2`（`2010-01-04 ~ 2026-08-31`，`4,046` 交易日 $\times$ `97` 品种），同步预计算 **统一日盘开盘 30m (`day_open_30m`)** 与 **交易日首 30m (`session_open_30m`)** 双执行价、双时钟标签以及逐合约 `multiplier`、`prev_multiplier`、`margin_rate`、`settle_raw_old`、`is_unilateral_old` 辅助矩阵；
+   - 修复 `adjust.py` 前收盘缺失回退链路，实现在池品种复权验证 `in_universe_failures_count == 0`。
+2. **M2 — Rust `futures.rs` v2 高精度动态撮合与独立 Python Oracle 对账 (`rust/factorlib_core/src/backtest/futures.rs`, `tests/python/oracles/futures_ledger_ref.py`)**：
+   - 升级 `run_futures_backtest_v2`，支持逐日 2D 乘数/保证金矩阵、换月单边市/涨跌停延迟平旧仓账本（`pending_roll_lots` 按旧合约结算价与旧乘数独立盯市）、`realistic` / `flat` 双费率模式、逐日 5 类阻断与多空名义杠杆遥测；
+   - 建立完全独立于 Rust 的 `futures_ledger_ref.py` 参考账本，全周期逐日盯市对账误差严格 `< 1e-8`，资金恒等式守恒 `< 1e-7`。
+3. **M3 — 14 因子因果期货风险模型、共享 `optimizer_base` 与对称闭环 API (`core/{optimizer_base,closed_loop_base}.py`, `markets/futures/{risk_model,optimizer,closed_loop,strategy_export}.py`)**：
+   - 落地全因果 14 因子期货风险模型（1 市场 + 6 标准风格 + 7 一级板块零和约束 WLS + EWMA/Ledoit-Wolf 收缩协方差 + 纯特质收益标签 `y_idio_h` + 14 因子收益归因）；
+   - 抽离 `BaseSignalShaper`、`CvxpySolverRunner`、`CustomStrategyRunner`、`PositionDriftBase` 与 `ClosedLoopControllerBase`，实现期货四模式优化器（Rule 波动率平价 / Horizon LP / 14 因子 QP / Custom `StrategyBase`，兼容 CS & TS）及 `/api/futures/closed-loop/*` 全量 REST/SSE 接口。
+4. **M4 — 双市场零构建 ES 模块重构与 4 项已知缺陷关闭 (`python/factorlib/frontend/{index.html,styles/editorial.css,closed_loop/*.js}`)**：
+   - 将原 4,926 行单文件 `index.html` 拆分为 `editorial.css` 与 12 个原生 ES 模块（`app, state, api, market_schema, stage1..6, export_modal, charts`），上线顶部 `[A 股 | 期货]` 市场切换器并实现状态/草稿/迭代记录严格隔离；
+   - 彻底关闭 `frontend_testing_report.md` 遗留的 4 项问题（导出原生 YAML `invest_ratio` / `cash_reserve_ratio` 语义对齐、Stage 2 Probe AST 依赖精确绑定、GP 轮询持久保留 `PID`、市场感知 LP 单标的上限引导）。
+5. **M5 — 全链路因果摄动门禁与三大流派 E2E 验收 (`tests/python/test_perturbation.py`, `futures_frontend_testing_report.md`)**：
+   - 新增 `test_futures_closed_loop_full_pipeline_perturbation`，验证原始数据扰动下从 ETL → 6 风格 → 14 因子风险模型 → Rule/QP 优化权重 → Rust `futures.rs` v2 双时钟全账本的历史 `[:cutoff_idx]` 严格无前视等价；
+   - 完成浏览器端到端期货 TC1（Carry）、TC2（STGP + Ridge + MOSEK QP）、TC3（TS CTA + StrategyBase + 3bps 平费率 + 3-Tab 导出）及 A 股切回隔离全流程实测验收并归档验收报告。

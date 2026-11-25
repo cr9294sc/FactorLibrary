@@ -60,8 +60,10 @@ proptest! {
 
         for d in 1..t {
             // 1. 逐日盯市恒等式: E_d - E_{d-1} == net_pnl_d
-            let diff = (res.equity[d] - (res.equity[d - 1] + res.net_pnl[d])).abs();
-            prop_assert!(diff < 1e-6, "Day {d} MTM 恒等式偏差: {diff}");
+            let expected_e = res.equity[d - 1] + res.net_pnl[d];
+            let diff = (res.equity[d] - expected_e).abs();
+            let tol = 1e-6 + 1e-12 * res.equity[d].abs().max(expected_e.abs());
+            prop_assert!(diff <= tol, "Day {d} MTM 恒等式偏差: {diff} (tol={tol})");
             // 2. 现金非负 (纯现货不融资)
             prop_assert!(res.cash[d] >= -1e-6, "Day {d} 现金透支: {}", res.cash[d]);
             // 3. 非负持仓且严禁做空

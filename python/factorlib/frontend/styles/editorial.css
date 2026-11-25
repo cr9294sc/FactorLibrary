@@ -1198,6 +1198,88 @@ table.data-table tr:hover td {
 .toast-item.ok { border-left-color: var(--ok-green); }
 .toast-item.warn { border-left-color: var(--accent-red); }
 
+/* Stage 2 Lockbox Fast Scorecard */
+.scorecard-wrap {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: var(--border-soft);
+}
+
+.lockbox-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 10px;
+  background-color: #F2EEE4;
+  border: var(--border-navy);
+  border-left: 3px solid var(--ink-navy);
+  font-size: 11.5px;
+  margin-bottom: 10px;
+}
+
+.verdict-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  border-radius: 2px;
+}
+
+.verdict-badge.pass {
+  background-color: #E7F4EC;
+  color: #166534;
+  border: 1px solid #166534;
+}
+
+.verdict-badge.warn {
+  background-color: #FFF6E0;
+  color: #92520B;
+  border: 1px solid #92520B;
+}
+
+.verdict-badge.fail {
+  background-color: #FDECEB;
+  color: var(--accent-red);
+  border: 1px solid var(--accent-red);
+}
+
+.scorecard-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  margin-bottom: 10px;
+}
+
+.scorecard-table th,
+.scorecard-table td {
+  padding: 6px 8px;
+  border: 1px solid var(--border-color, #D5CFC2);
+  text-align: right;
+}
+
+.scorecard-table th {
+  background-color: var(--bg-muted);
+  font-weight: 700;
+  color: var(--ink-navy);
+}
+
+.scorecard-table th:first-child,
+.scorecard-table td:first-child {
+  text-align: left;
+  font-weight: 700;
+}
+
+.spanning-box {
+  padding: 8px 10px;
+  background-color: var(--bg-muted);
+  border: var(--border-soft);
+  font-size: 12px;
+}
+
 /* =========================================================================
    11. RESPONSIVE BREAKPOINTS
    ========================================================================= */

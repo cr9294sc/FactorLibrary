@@ -388,6 +388,10 @@ async function syncFuturesPanels(action) {
   const minAdv20 = parseFloat((document.getElementById('futMinAdv20Input') && document.getElementById('futMinAdv20Input').value) || '50000000');
   const minListed = parseInt((document.getElementById('futMinListedInput') && document.getElementById('futMinListedInput').value) || '60', 10);
   const minExp = parseInt((document.getElementById('futMinExpInput') && document.getElementById('futMinExpInput').value) || '5', 10);
+  const minExecVolRateEl = document.getElementById('futMinExecVolRateInput');
+  const minExecVolRate = minExecVolRateEl && minExecVolRateEl.value !== '' ? parseFloat(minExecVolRateEl.value) : 0.80;
+  const filterLotEl = document.getElementById('futFilterOversizedLotCheck');
+  const filterOversizedLot = filterLotEl ? !!filterLotEl.checked : true;
 
   ms.futuresMeta = {
     ...ms.futuresMeta,
@@ -397,7 +401,9 @@ async function syncFuturesPanels(action) {
     execClock,
     minAdv20: String(Number.isFinite(minAdv20) ? minAdv20 : 50000000),
     minListedDays: String(Number.isFinite(minListed) ? minListed : 60),
-    minDaysToExpiry: String(Number.isFinite(minExp) ? minExp : 5)
+    minDaysToExpiry: String(Number.isFinite(minExp) ? minExp : 5),
+    minExecVolRate: String(Number.isFinite(minExecVolRate) ? minExecVolRate : 0.80),
+    filterOversizedLot
   };
 
   isSyncingPanels = true;
@@ -419,7 +425,9 @@ async function syncFuturesPanels(action) {
         exec_clock: execClock,
         min_adv20_turnover: Number.isFinite(minAdv20) ? minAdv20 : null,
         min_listed_days: Number.isFinite(minListed) ? minListed : null,
-        min_days_to_expiry: Number.isFinite(minExp) ? minExp : null
+        min_days_to_expiry: Number.isFinite(minExp) ? minExp : null,
+        min_exec_volume_20d_rate: Number.isFinite(minExecVolRate) ? minExecVolRate : null,
+        filter_oversized_lot: filterOversizedLot
       };
       const res = await apiFetch(closedLoopApiPath('futures', 'reload'), {
         method: 'POST',

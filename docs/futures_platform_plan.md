@@ -1558,3 +1558,6 @@ class StockMarketAdapter(MarketAdapter):
 5. **M5 — 全链路因果摄动门禁与三大流派 E2E 验收 (`tests/python/test_perturbation.py`, `futures_frontend_testing_report.md`)**：
    - 新增 `test_futures_closed_loop_full_pipeline_perturbation`，验证原始数据扰动下从 ETL → 6 风格 → 14 因子风险模型 → Rule/QP 优化权重 → Rust `futures.rs` v2 双时钟全账本的历史 `[:cutoff_idx]` 严格无前视等价；
    - 完成浏览器端到端期货 TC1（Carry）、TC2（STGP + Ridge + MOSEK QP）、TC3（TS CTA + StrategyBase + 3bps 平费率 + 3-Tab 导出）及 A 股切回隔离全流程实测验收并归档验收报告。
+6. **P0 精度收口与双市场 Stage 2 锁箱评分卡升级 (`risk_model.py`, `optimizer.py`, `futures/closed_loop.py`, `core/workbench.py`, `stage2_factors.js`)**：
+   - **期货 P0 精准收口**：① Stage 6 改用 Rust 回测后真实离散名义持仓权重 `realized_positions` 执行 14 因子与分品种归因，并提高 WLS 风格/板块斜率自适应岭正则（默认 `ridge=1e-2`、保留市场截距无偏）；② Stage 4 优化器新增与执行时钟绑定的开盘 30m 流动性占比门槛 (`min_exec_volume_20d_rate=0.80`) 与单手资金超限过滤 (`min_lot_capital`) 及高换手预警 (`turnover_penalty` 建议 `0.002~0.005`)；③ Stage 3 `LightGBM` 调用真实 Purged WF `LGBMRegressor`，`DL` 无 `pred_parquet` 时显式报错拒绝静默线性降级；
+   - **双市场 Stage 2 锁箱极速评分卡**：`FactorWorkbenchService.probe` 在物理截断 OOS Lockbox 尾部（A 股 `>= 2023`、期货 `>= 2022`）的前提下，单次点击同步输出 `Train` / `Valid` 双段 `RankIC`、`Idio RankIC`、`ICIR`、5 分位单调性、多空年化、换手率、期货 TS 诊断以及 Rust `calc_spanning_test` 正交增量 `t_stat_adj` 与 `PASS / WARN / FAIL` 准入判定。

@@ -975,3 +975,145 @@ class RollingShimStrategy(StrategyBase):
     report_txt = (out_dir / "report.html").read_text(encoding="utf-8")
     assert "A 股 Barra CNE5 风格" in report_txt
     assert "期货标准风格" not in report_txt
+
+
+def test_stage2_probe_lockbox_scorecard_and_isolation(tmp_path: Path) -> None:
+    """验证双市场 Stage 2 Probe 锁箱极速评分卡、Spanning 正交准入与 Lockbox 严格隔离。"""
+    import numpy as np
+
+    svc = FactorWorkbenchService(
+        db_path=tmp_path / "wb_scorecard.sqlite",
+        runs_dir=tmp_path / "runs",
+        force_synthetic=True,
+        market="futures",
+    )
+    client = TestClient(create_app(svc))
+
+    # 1. 期货 CS & TS 评分卡（初始无基线因子）
+    r_fut_cs = client.post(
+        "/api/futures/probe",
+        json={
+            "name": "sc_carry",
+            "factor_type": "expression",
+            "expression": "cs_zscore(ry_ann)",
+            "postprocess": [],
+            "horizon": 5,
+            "strategy_style": "cs",
+            "include_scorecard": True,
+        },
+    )
+    assert r_fut_cs.status_code == 200
+    sc_cs = r_fut_cs.json()["scorecard"]
+    assert sc_cs["lockbox_hidden"] is True
+    assert sc_cs["verdict"] in ("PASS", "WARN", "FAIL")
+    assert sc_cs["spanning"]["status"] == "no_baseline"
+    assert sc_cs["train"]["n_days"] > 0 and sc_cs["valid"]["n_days"] > 0
+    assert sc_cs["valid"]["idio_rank_ic"] is not None
+
+    r_fut_ts = client.post(
+        "/api/futures/probe",
+        json={
+            "name": "sc_cta",
+            "factor_type": "expression",
+            "expression": "ts_mean(ts_delta(close, 5), 10)",
+            "postprocess": [],
+            "horizon": 5,
+            "strategy_style": "ts",
+            "include_scorecard": True,
+        },
+    )
+    assert r_fut_ts.status_code == 200
+    sc_ts = r_fut_ts.json()["scorecard"]
+    assert sc_ts["strategy_style"] == "ts"
+    assert "ts_metrics" in sc_ts["valid"]
+    assert "direction_win_rate" in sc_ts["valid"]["ts_metrics"]
+
+    # 2. A 股 Probe 评分卡
+    r_stk = client.post(
+        "/api/stocks/probe",
+        json={
+            "name": "sc_stk_rev",
+            "factor_type": "expression",
+            "expression": "-ts_sum(c2c_ret, 5)",
+            "postprocess": [{"op": "baseUniMask"}, {"op": "zScore"}],
+            "horizon": 5,
+            "include_scorecard": True,
+        },
+    )
+    assert r_stk.status_code == 200
+    sc_stk = r_stk.json()["scorecard"]
+    assert sc_stk["lockbox_hidden"] is True
+    assert sc_stk["verdict"] in ("PASS", "WARN", "FAIL")
+    assert sc_stk["valid"]["n_days"] > 0
+
+    # 3. 写入一条 accepted 基线因子后触发 Rust Spanning 正交检定
+    r_draft = client.post(
+        "/api/futures/factors/draft",
+        json={
+            "name": "base_mom5",
+            "factor_type": "expression",
+            "expression": "ts_delta(close, 5) / delay(close, 5)",
+            "postprocess": [],
+        },
+    )
+    assert r_draft.status_code == 200
+    base_fid = int(r_draft.json()["factor_id"])
+    svc.registry.update_factor_status(base_fid, "accepted")
+
+    r_fut_span = client.post(
+        "/api/futures/probe",
+        json={
+            "name": "sc_carry_span",
+            "factor_type": "expression",
+            "expression": "cs_zscore(ry_ann)",
+            "postprocess": [],
+            "horizon": 5,
+            "strategy_style": "cs",
+            "include_scorecard": True,
+        },
+    )
+    assert r_fut_span.status_code == 200
+    sc_before = r_fut_span.json()["scorecard"]
+    assert sc_before["spanning"]["status"] == "ok"
+    assert sc_before["spanning"]["n_lib_factors"] == 1
+    assert np.isfinite(sc_before["spanning"]["max_corr"])
+    assert np.isfinite(sc_before["spanning"]["t_stat_adj"])
+
+    # 4. 锁箱隔离摄动证明：篡改 Lockbox 尾部 [valid_end_excl:] 的价格与标签，Train/Valid/Spanning 必须 0 变化
+    fut_panel = svc._ensure_market_loaded("futures")
+    splits = svc._resolve_lockbox_splits(fut_panel.dates, "futures")
+    v_end = int(splits["valid_end_excl"])
+    assert v_end < fut_panel.T
+
+    close_mut = np.array(fut_panel.fields["close"], copy=True)
+    close_mut[v_end:, :] *= 500.0
+    close_mut.flags.writeable = False
+    fut_panel.fields["close"] = close_mut
+
+    y5_mut = np.array(fut_panel.labels["y_5"], copy=True)
+    y5_mut[v_end:, :] = -0.95
+    y5_mut.flags.writeable = False
+    fut_panel.labels["y_5"] = y5_mut
+
+    svc._probe_eval_panel_cache.clear()
+    svc._probe_idio_label_cache.clear()
+    svc._probe_lib_cache.clear()
+
+    r_fut_after = client.post(
+        "/api/futures/probe",
+        json={
+            "name": "sc_carry_span",
+            "factor_type": "expression",
+            "expression": "cs_zscore(ry_ann)",
+            "postprocess": [],
+            "horizon": 5,
+            "strategy_style": "cs",
+            "include_scorecard": True,
+        },
+    )
+    assert r_fut_after.status_code == 200
+    sc_after = r_fut_after.json()["scorecard"]
+    assert sc_after["train"] == sc_before["train"]
+    assert sc_after["valid"] == sc_before["valid"]
+    assert sc_after["spanning"] == sc_before["spanning"]
+    assert sc_after["verdict"] == sc_before["verdict"]

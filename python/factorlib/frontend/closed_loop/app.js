@@ -27,6 +27,7 @@ import {
   importSingleRegFactor,
   loadFullCatalogFromBackend,
   movePostprocessRow,
+  onProbeStyleChange,
   removeFactorFromPool,
   removePostprocessRow,
   renderDictionary,
@@ -54,6 +55,7 @@ import {
 import {
   addSectorBoundRow,
   addStyleBoundRow,
+  applyFutTurnoverRecommended,
   applyLpRecommendedCap,
   loadWorkspaceStrategyFile,
   onOptModeChange,
@@ -71,6 +73,7 @@ import {
   updateSectorBoundVal,
   updateStyleBoundFactor,
   updateStyleBoundVal,
+  updateTurnoverGuidance,
   validateCustomStrategyConfigJson
 } from './stage4_positions.js';
 import {
@@ -281,10 +284,16 @@ export function applyMarketUI(market) {
     if (clk5) clk5.value = ms.futuresMeta.execClock || 'day_open_30m';
     renderFuturesSectors();
     renderSectorBounds();
+    const s2Style = document.getElementById('probeStyleSelect');
     const s3Style = document.getElementById('futStrategyStyleSelect');
     const s4Style = document.getElementById('futPosStyleSelect');
+    if (s2Style) s2Style.value = ms.strategyStyle || 'cs';
     if (s3Style) s3Style.value = ms.strategyStyle || 'cs';
     if (s4Style) s4Style.value = ms.strategyStyle || 'cs';
+    const evInp = document.getElementById('futMinExecVolRateInput');
+    if (evInp) evInp.value = ms.futuresMeta.minExecVolRate || '0.80';
+    const lotChk = document.getElementById('futFilterOversizedLotCheck');
+    if (lotChk) lotChk.checked = ms.futuresMeta.filterOversizedLot !== false;
     const dirMethodSel = document.getElementById('futDirectMethodSelect');
     if (dirMethodSel) dirMethodSel.value = ms.directFuturesMethod || 'direct';
     onFutFeeModeChange();
@@ -308,6 +317,7 @@ export function applyMarketUI(market) {
   renderStyleBounds();
   validateCustomStrategyConfigJson(false);
   updateLpCapGuidance();
+  updateTurnoverGuidance();
 
   const lastRun = ms.runs.find((r) => r.id === ms.currentRunId) || ms.runs[ms.runs.length - 1] || null;
   renderStage5ExecSummary(lastRun, m);
@@ -417,6 +427,7 @@ Object.assign(window, {
   movePostprocessRow,
   removePostprocessRow,
   runProbeCheck,
+  onProbeStyleChange,
   addFactorToPool,
   saveCurrentFactorToRegistry,
   importFactorsFromRegistry,
@@ -435,6 +446,8 @@ Object.assign(window, {
   switchPosTab,
   updateLpCapGuidance,
   applyLpRecommendedCap,
+  updateTurnoverGuidance,
+  applyFutTurnoverRecommended,
   onOptModeChange,
   loadWorkspaceStrategyFile,
   onUploadStrategyFile,

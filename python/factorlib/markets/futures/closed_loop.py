@@ -44,7 +44,11 @@ from factorlib.core.synthetic import create_synthetic_futures_panel
 from factorlib.core.workbench import _sanitize_json_value
 from factorlib.markets.futures.backtest import run_futures_backtest_pipeline
 from factorlib.markets.futures.etl.fields import AUX_BACKTEST_FIELDS
-from factorlib.markets.futures.optimizer import FuturesOptimizerConfig, FuturesPortfolioOptimizer
+from factorlib.markets.futures.optimizer import (
+    FuturesOptimizerConfig,
+    FuturesPortfolioOptimizer,
+    _resolve_margin_and_multiplier_mats,
+)
 from factorlib.markets.futures.profile import FuturesProfile
 from factorlib.markets.futures.risk_model import (
     FUTURES_ASSET_CLASS_SECTORS,
@@ -168,6 +172,136 @@ def _compute_ts_diagnostics(
         autocorr = 0.0
         avg_hold = 0.0
     return win_rate, autocorr, avg_hold
+
+
+def _compute_realized_notional_weights(
+    panel: Panel,
+    bt_res: Any,
+    adapter: Any | None = None,
+) -> np.ndarray:
+    """从 Rust 回测真实离散手数 (`positions` + `pending_roll_positions`) 反算逐日真实名义持仓权重。"""
+    T, N = panel.shape
+    pos = np.asarray(bt_res.positions, dtype=np.float64)
+    equity = np.maximum(np.asarray(bt_res.equity, dtype=np.float64), 1.0)
+    mult_mat, _ = _resolve_margin_and_multiplier_mats(panel, adapter)
+
+    px_mat: np.ndarray | None = None
+    for pc in ("settle_raw", "close_raw", "close"):
+        if panel.has_any_field(pc):
+            px_mat = np.asarray(panel.get_any_field(pc), dtype=np.float64)
+            break
+    if px_mat is None:
+        return np.zeros((T, N), dtype=np.float64, order="F")
+
+    px_clean = np.where(np.isfinite(px_mat) & (px_mat > 0.0), px_mat, 0.0)
+    notional = pos * px_clean * mult_mat
+
+    pending = (
+        bt_res.extras.get("pending_roll_positions") if isinstance(bt_res.extras, dict) else None
+    )
+    if pending is not None:
+        pend_arr = np.asarray(pending, dtype=np.float64)
+        if pend_arr.shape == (T, N) and np.any(pend_arr != 0.0):
+            old_px = (
+                np.asarray(panel.get_any_field("settle_raw_old"), dtype=np.float64)
+                if panel.has_any_field("settle_raw_old")
+                else px_clean
+            )
+            old_px_clean = np.where(np.isfinite(old_px) & (old_px > 0.0), old_px, px_clean)
+            old_mult = (
+                np.asarray(panel.get_any_field("prev_multiplier"), dtype=np.float64)
+                if panel.has_any_field("prev_multiplier")
+                else mult_mat
+            )
+            old_mult_clean = np.where(np.isfinite(old_mult) & (old_mult > 0.0), old_mult, mult_mat)
+            notional = notional + pend_arr * old_px_clean * old_mult_clean
+
+    realized = notional / equity[:, None]
+    return np.asfortranarray(np.nan_to_num(realized, nan=0.0, posinf=0.0, neginf=0.0))
+
+
+def _fit_purged_walk_forward_lgbm(
+    factor_mats: list[np.ndarray],
+    label_mat: np.ndarray,
+    mask: np.ndarray,
+    *,
+    purge_days: int = 5,
+    refit_every: int = 20,
+    min_train_days: int = 60,
+    train_window_days: int = 480,
+    min_obs_per_day: int = 5,
+    standardize_output: bool = True,
+) -> np.ndarray:
+    """严格因果 Purged Walk-Forward 浅层正则化 LightGBM 期货多因子合成。"""
+    import lightgbm as lgb
+
+    K = len(factor_mats)
+    T, N = label_mat.shape
+    z_mats = [cs_zscore_matrix(m, mask) for m in factor_mats]
+    out = np.full((T, N), np.nan, dtype=np.float64, order="F")
+    model: lgb.LGBMRegressor | None = None
+    last_fit_t = -10_000
+
+    # 先预提取每日截面标准化目标（仅在训练窗使用）与有效样本索引
+    eff_purge = max(1, int(purge_days))
+    eff_min_train = max(20, int(min_train_days))
+    eff_step = max(5, int(refit_every))
+
+    for t in range(T):
+        train_end = t - eff_purge
+        if train_end >= eff_min_train and (model is None or (t - last_fit_t) >= eff_step):
+            train_start = max(0, train_end - int(train_window_days))
+            xs: list[np.ndarray] = []
+            ys: list[np.ndarray] = []
+            for tau in range(train_start, train_end):
+                y_row = label_mat[tau, :]
+                valid = mask[tau, :] & np.isfinite(y_row)
+                for k in range(K):
+                    valid &= np.isfinite(z_mats[k][tau, :])
+                cnt = int(np.sum(valid))
+                if cnt < min_obs_per_day:
+                    continue
+                x_tau = np.column_stack([z_mats[k][tau, valid] for k in range(K)])
+                y_tau = y_row[valid]
+                y_std = float(np.std(y_tau))
+                if y_std > 1e-12:
+                    y_tau = (y_tau - float(np.mean(y_tau))) / y_std
+                else:
+                    y_tau = y_tau - float(np.mean(y_tau))
+                xs.append(x_tau)
+                ys.append(y_tau)
+            if len(xs) >= 10:
+                x_tr = np.vstack(xs)
+                y_tr = np.concatenate(ys)
+                if x_tr.shape[0] >= 50:
+                    est = lgb.LGBMRegressor(
+                        n_estimators=60,
+                        max_depth=3,
+                        num_leaves=7,
+                        learning_rate=0.05,
+                        min_child_samples=25,
+                        subsample=0.8,
+                        colsample_bytree=0.8,
+                        reg_alpha=1.0,
+                        reg_lambda=10.0,
+                        random_state=42,
+                        n_jobs=1,
+                        verbosity=-1,
+                    )
+                    est.fit(x_tr, y_tr)
+                    model = est
+                    last_fit_t = t
+
+        if model is not None:
+            valid_t = mask[t, :].copy()
+            for k in range(K):
+                valid_t &= np.isfinite(z_mats[k][t, :])
+            if int(np.sum(valid_t)) >= 1:
+                x_pred = np.column_stack([z_mats[k][t, valid_t] for k in range(K)])
+                preds = np.asarray(model.predict(x_pred), dtype=np.float64)
+                out[t, valid_t] = preds
+
+    return cs_zscore_matrix(out, mask) if standardize_output else out
 
 
 class FuturesClosedLoopController(ClosedLoopControllerBase):
@@ -648,40 +782,73 @@ class FuturesClosedLoopController(ClosedLoopControllerBase):
             scores_full = _load_futures_external_parquet(p_path, panel)
             source_desc = f"外部信号: {p_path.name}"
 
-        elif method in ("ml", "dl"):
-            sub_cfg = dict(body.get(method) or {})
+        elif method == "dl":
+            sub_cfg = dict(body.get("dl") or {})
+            pred_pq = str(sub_cfg.get("pred_parquet") or "").strip()
+            if not pred_pq:
+                raise ValueError(
+                    "DL 深度模型合成不支持前端同步降级拟合，请先运行后台 PyTorch 训练脚本 (scripts/run_dl.py) 或在下方选择已生成的 predictions.parquet 文件"
+                )
+            p_path = self._resolve_path(pred_pq, pred_pq)
+            if not p_path.exists():
+                raise ValueError(f"指定的 DL 预测文件不存在: {pred_pq}")
+            scores_full = _load_futures_external_parquet(p_path, panel)
+            source_desc = f"DL 预测表: {p_path.parent.name}/{p_path.name}"
+
+        elif method == "ml":
+            sub_cfg = dict(body.get("ml") or {})
             pred_pq = str(sub_cfg.get("pred_parquet") or "").strip()
             if pred_pq:
                 p_path = self._resolve_path(pred_pq, pred_pq)
                 if not p_path.exists():
-                    raise ValueError(f"指定的预测文件不存在: {pred_pq}")
+                    raise ValueError(f"指定的 ML 预测文件不存在: {pred_pq}")
                 scores_full = _load_futures_external_parquet(p_path, panel)
-                source_desc = f"{method.upper()} 预测表: {p_path.parent.name}/{p_path.name}"
+                source_desc = f"ML 预测表: {p_path.parent.name}/{p_path.name}"
             else:
                 if not factors_payload:
-                    raise ValueError(
-                        f"{method.upper()} 合成需要在「2. Factors」至少输入或暂存 1 个因子"
-                    )
+                    raise ValueError("ML 合成需要在「2. Factors」至少输入或暂存 1 个因子")
                 evaluated = self._evaluate_pool_factors(panel, factors_payload)
                 if not evaluated:
                     raise ValueError("未能从因子池求值出任何有效因子矩阵")
-                purge_str = str(sub_cfg.get("purge") or "5").split("/")[0].strip()
-                purge_days = max(1, int(purge_str) if purge_str.isdigit() else 5)
-                model_tag = str(sub_cfg.get("model") or sub_cfg.get("arch") or "Ridge")
-                l2_val = 25.0 if model_tag in ("Ridge", "ElasticNet") else 5.0
-                scores_full = self._fit_purged_walk_forward_linear(
-                    [m for _, m in evaluated],
-                    y_target,
-                    panel.mask,
-                    purge_days=purge_days,
-                    l2_alpha=l2_val,
-                    min_train_days=min(60, max(15, panel.T // 4)),
-                    min_obs_per_day=5,
-                    standardize_output=(strategy_style == "cs"),
-                )
-                source_desc = (
-                    f"{method.upper()} Purged WF ({model_tag} -> {lbl_key}, {len(evaluated)} 因子)"
-                )
+                h_part = lbl_key.split("_")[-1]
+                h_lbl = int(h_part) if h_part.isdigit() else 5
+                purge_str = str(sub_cfg.get("purge") or str(h_lbl)).split("/")[0].strip()
+                purge_days = max(h_lbl, int(purge_str) if purge_str.isdigit() else h_lbl)
+                model_tag = str(sub_cfg.get("model") or "Ridge").strip()
+                model_key = model_tag.lower()
+                min_tr = min(60, max(15, panel.T // 4))
+                if model_key in ("lightgbm", "lgbm", "gbdt"):
+                    scores_full = _fit_purged_walk_forward_lgbm(
+                        [m for _, m in evaluated],
+                        y_target,
+                        panel.mask,
+                        purge_days=purge_days,
+                        min_train_days=min_tr,
+                        min_obs_per_day=5,
+                        standardize_output=(strategy_style == "cs"),
+                    )
+                    source_desc = (
+                        f"ML Purged WF LightGBM ({model_tag} -> {lbl_key}, {len(evaluated)} 因子)"
+                    )
+                elif model_key in ("ridge", "elasticnet", "linear"):
+                    l2_val = 25.0 if model_key in ("ridge", "elasticnet") else 5.0
+                    scores_full = self._fit_purged_walk_forward_linear(
+                        [m for _, m in evaluated],
+                        y_target,
+                        panel.mask,
+                        purge_days=purge_days,
+                        l2_alpha=l2_val,
+                        min_train_days=min_tr,
+                        min_obs_per_day=5,
+                        standardize_output=(strategy_style == "cs"),
+                    )
+                    source_desc = (
+                        f"ML Purged WF Ridge ({model_tag} -> {lbl_key}, {len(evaluated)} 因子)"
+                    )
+                else:
+                    raise ValueError(
+                        f"不支持的期货即时 ML 模型: {model_tag}（支持 Ridge / ElasticNet / LightGBM）"
+                    )
 
         elif method in ("equal_weight", "rolling_icir"):
             if not factors_payload:
@@ -823,7 +990,11 @@ class FuturesClosedLoopController(ClosedLoopControllerBase):
         self,
         pos_cfg: Mapping[str, Any],
         ord_cfg: Mapping[str, Any],
+        *,
+        data_cfg: Mapping[str, Any] | None = None,
+        is_synthetic: bool = False,
     ) -> FuturesOptimizerConfig:
+        d_cfg = dict(data_cfg or {})
         style_bounds = {
             str(s["factor"]).upper(): float(s["bound"])
             for s in (pos_cfg.get("style_bounds") or [])
@@ -862,6 +1033,27 @@ class FuturesClosedLoopController(ClosedLoopControllerBase):
             else (max_gross if style == "ts" else 0.05)
         )
 
+        init_cash = float(
+            ord_cfg.get("initial_capital") or ord_cfg.get("init_cash") or 20_000_000.0
+        )
+        raw_ev_rate = d_cfg.get("min_exec_volume_20d_rate")
+        if raw_ev_rate in (None, ""):
+            raw_ev_rate = pos_cfg.get("min_exec_volume_20d_rate")
+        min_exec_vol_rate = (
+            float(raw_ev_rate) if raw_ev_rate not in (None, "") else (0.0 if is_synthetic else 0.80)
+        )
+
+        filter_lot_raw = d_cfg.get("filter_oversized_lot")
+        if filter_lot_raw is None:
+            filter_lot_raw = pos_cfg.get("filter_oversized_lot")
+        filter_oversized_lot = (
+            (not is_synthetic) if filter_lot_raw is None else bool(filter_lot_raw)
+        )
+        min_lot_cap = init_cash if filter_oversized_lot else 0.0
+
+        raw_tp = pos_cfg.get("turnover_penalty")
+        turnover_pen = float(raw_tp) if raw_tp not in (None, "") else 0.003
+
         return FuturesOptimizerConfig(
             mode=mode,
             strategy_style=style,
@@ -877,9 +1069,11 @@ class FuturesClosedLoopController(ClosedLoopControllerBase):
             net_exposure_min=net_min,
             net_exposure_max=net_max,
             max_daily_turnover=float(pos_cfg.get("max_daily_turnover") or 1.0),
+            min_exec_volume_20d_rate=min_exec_vol_rate,
+            min_lot_capital=min_lot_cap,
             risk_aversion=float(pos_cfg.get("risk_aversion") or 1.0),
             alpha_scale=float(pos_cfg.get("alpha_scale") or 1.0),
-            turnover_penalty=float(pos_cfg.get("turnover_penalty") or 0.002),
+            turnover_penalty=turnover_pen,
             buy_penalty=float(pos_cfg.get("buy_penalty") or 1.0),
             sell_penalty=float(pos_cfg.get("sell_penalty") or 1.0),
             horizon_enabled=bool(pos_cfg.get("horizon_enabled", False)),
@@ -911,7 +1105,12 @@ class FuturesClosedLoopController(ClosedLoopControllerBase):
 
         sliced_panel, _, keep_mask, _ = self._apply_stage1_filters(panel, None, data_cfg)
         rm = self._get_or_fit_risk_model(sliced_panel, exec_clock=exec_clock)
-        opt_cfg = self._build_optimizer_from_ui(pos_cfg, ord_cfg)
+        opt_cfg = self._build_optimizer_from_ui(
+            pos_cfg,
+            ord_cfg,
+            data_cfg=data_cfg,
+            is_synthetic=bool(sliced_panel.meta.get("synthetic", False)),
+        )
         opt = FuturesPortfolioOptimizer(opt_cfg, risk_model=rm)
 
         t_idx = sliced_panel.T - 1
@@ -932,7 +1131,9 @@ class FuturesClosedLoopController(ClosedLoopControllerBase):
 
         t0 = time.perf_counter()
         try:
-            res = opt.solve_one_day(alpha_1d, panel=sliced_panel, t_idx=t_idx)
+            res = opt.solve_one_day(
+                alpha_1d, panel=sliced_panel, t_idx=t_idx, exec_clock=exec_clock
+            )
         except Exception as exc:  # noqa: BLE001
             solve_ms = (time.perf_counter() - t0) * 1000.0
             return {
@@ -1032,7 +1233,12 @@ class FuturesClosedLoopController(ClosedLoopControllerBase):
         rm = FuturesRiskModel.fit(exec_panel, exec_clock=exec_clock)
 
         _report(25.0, "3/5 执行四模式逐日组合优化...", 0, exec_panel.T)
-        opt_cfg = self._build_optimizer_from_ui(pos_cfg, ord_cfg)
+        opt_cfg = self._build_optimizer_from_ui(
+            pos_cfg,
+            ord_cfg,
+            data_cfg=data_cfg,
+            is_synthetic=bool(exec_panel.meta.get("synthetic", False)),
+        )
         opt = FuturesPortfolioOptimizer(opt_cfg, risk_model=rm)
 
         def _on_opt_day(cur_d: int, tot_d: int, d_str: str) -> None:
@@ -1079,13 +1285,15 @@ class FuturesClosedLoopController(ClosedLoopControllerBase):
         bench_ret, bench_nav = compute_equal_weight_benchmark(
             exec_panel, exec_clock=exec_clock, mask=exec_panel.mask
         )
+        realized_weights = _compute_realized_notional_weights(exec_panel, bt_res, opt.adapter)
         attribution = rm.attribute_portfolio_returns(
-            weights,
+            realized_weights,
             gross_pnl=bt_res.gross_pnl,
             fee=bt_res.fee,
             slippage=bt_res.slippage,
             roll_cost=bt_res.roll_cost,
             equity=bt_res.equity,
+            weight_basis="realized_positions",
         )
 
         # 持久化 runs 目录产物 (daily_equity.csv / metrics.json / report.html)
@@ -1217,11 +1425,11 @@ class FuturesClosedLoopController(ClosedLoopControllerBase):
                 }
             )
 
-        # 按品种穿透贡献榜 Top 10 / Bottom 10
+        # 按品种穿透贡献榜 Top 10 / Bottom 10 (基于真实离散持仓权重)
         sym_contribs: list[dict[str, Any]] = []
         if exec_panel.T > 1:
             sym_ret = np.nansum(
-                np.nan_to_num(weights[:-1, :], nan=0.0)
+                np.nan_to_num(realized_weights[:-1, :], nan=0.0)
                 * np.nan_to_num(rm.daily_returns[1:, :], nan=0.0),
                 axis=0,
             )

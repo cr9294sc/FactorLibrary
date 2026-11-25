@@ -103,6 +103,8 @@ class FuturesOptimizerConfig:
     net_exposure_min: float = -0.05
     net_exposure_max: float = 0.05
     max_daily_turnover: float = 1.0
+    min_exec_volume_20d_rate: float = 0.0
+    min_lot_capital: float = 0.0
 
     # 信号塑形
     enable_shaper: bool = False
@@ -366,15 +368,86 @@ def _resolve_margin_and_multiplier_mats(
     return mult, mr
 
 
-def _resolve_futures_tradable_mask(panel: Panel, t: int) -> np.ndarray:
+def _resolve_exec_clock_cols(exec_clock: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """按执行时钟选择对应的执行价字段与开盘成交量字段优先级。"""
+    if str(exec_clock or "default").strip().lower() == "session_open_30m":
+        return (
+            ("exec_vwap_session_open", "exec_vwap", "exec_vwap_day_open"),
+            ("exec_volume_session_open", "exec_volume", "exec_volume_day_open"),
+        )
+    return (
+        ("exec_vwap_day_open", "exec_vwap", "exec_vwap_session_open"),
+        ("exec_volume_day_open", "exec_volume", "exec_volume_session_open"),
+    )
+
+
+def _precompute_causal_tradability_mats(
+    panel: Panel,
+    *,
+    exec_clock: str,
+    min_exec_volume_20d_rate: float,
+    min_lot_capital: float,
+    max_single_weight: float,
+    mult_mat: np.ndarray,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """严格因果预计算开盘 30m 流动性合格掩码与最小 1 手资金门槛掩码。"""
+    T, N = panel.shape
+    exec_vol_ok: np.ndarray | None = None
+    one_lot_ok: np.ndarray | None = None
+
+    if float(min_exec_volume_20d_rate) > 0.0:
+        _, vol_cols = _resolve_exec_clock_cols(exec_clock)
+        vol_mat: np.ndarray | None = None
+        for vc in vol_cols:
+            if panel.has_any_field(vc):
+                vol_mat = np.asarray(panel.get_any_field(vc), dtype=np.float64)
+                break
+        if vol_mat is not None and T > 0:
+            pos = (np.isfinite(vol_mat) & (vol_mat > 0.0)).astype(np.int32)
+            csum = np.vstack([np.zeros((1, N), dtype=np.int32), np.cumsum(pos, axis=0)])
+            lo_idx = np.maximum(0, np.arange(T) - 19)
+            hi_idx = np.arange(T) + 1
+            win_len = (hi_idx - lo_idx)[:, None].astype(np.float64)
+            rate = (csum[hi_idx] - csum[lo_idx]) / np.maximum(win_len, 1.0)
+            exec_vol_ok = rate >= float(min_exec_volume_20d_rate)
+
+    if float(min_lot_capital) > 0.0 and float(max_single_weight) > 0.0:
+        px_mat: np.ndarray | None = None
+        for pc in ("settle_raw", "close_raw", "close"):
+            if panel.has_any_field(pc):
+                px_mat = np.asarray(panel.get_any_field(pc), dtype=np.float64)
+                break
+        if px_mat is not None:
+            one_lot_val = np.abs(px_mat) * np.maximum(mult_mat, 0.0)
+            max_lot_budget = float(min_lot_capital) * float(max_single_weight) * 1.25
+            one_lot_ok = (
+                np.isfinite(one_lot_val) & (one_lot_val > 0.0) & (one_lot_val <= max_lot_budget)
+            )
+
+    return exec_vol_ok, one_lot_ok
+
+
+def _resolve_futures_tradable_mask(
+    panel: Panel,
+    t: int,
+    *,
+    exec_clock: str = "default",
+    exec_vol_ok_row: np.ndarray | None = None,
+    one_lot_ok_row: np.ndarray | None = None,
+) -> np.ndarray:
     mask_row = np.asarray(panel.mask[t], dtype=bool).copy()
     if panel.has_any_field("is_unilateral"):
         mask_row &= ~(np.asarray(panel.get_any_field("is_unilateral")[t], dtype=np.float64) > 0.5)
-    for ep_col in ("exec_vwap_day_open", "exec_vwap_session_open", "exec_vwap"):
+    ep_cols, _ = _resolve_exec_clock_cols(exec_clock)
+    for ep_col in ep_cols:
         if panel.has_any_field(ep_col):
             ep = np.asarray(panel.get_any_field(ep_col)[t], dtype=np.float64)
             mask_row &= np.isfinite(ep) & (ep > 0.0)
             break
+    if exec_vol_ok_row is not None:
+        mask_row &= np.asarray(exec_vol_ok_row, dtype=bool)
+    if one_lot_ok_row is not None:
+        mask_row &= np.asarray(one_lot_ok_row, dtype=bool)
     return mask_row
 
 
@@ -836,6 +909,9 @@ class FuturesPortfolioOptimizer:
         risk_model: FuturesRiskModel | None = None,
         margin_row: np.ndarray | None = None,
         loader: FuturesCausalDataLoader | None = None,
+        exec_clock: str = "default",
+        exec_vol_ok_row: np.ndarray | None = None,
+        one_lot_ok_row: np.ndarray | None = None,
     ) -> FuturesSolveResult:
         """在指定交易日 ``t_idx`` 上求解四模式之一并返回完整权重与风格/板块/保证金诊断。"""
         N = panel.N
@@ -844,15 +920,41 @@ class FuturesPortfolioOptimizer:
             if w_prev is None
             else np.asarray(w_prev, dtype=np.float64)
         )
-        tradable = _resolve_futures_tradable_mask(panel, t_idx)
+        mult_mat: np.ndarray | None = None
+        if margin_row is None or (one_lot_ok_row is None and self.cfg.min_lot_capital > 0.0):
+            mult_mat, mr_mat = _resolve_margin_and_multiplier_mats(panel, self.adapter)
+            if margin_row is None:
+                margin_row = mr_mat[t_idx]
+        if (exec_vol_ok_row is None and self.cfg.min_exec_volume_20d_rate > 0.0) or (
+            one_lot_ok_row is None and self.cfg.min_lot_capital > 0.0
+        ):
+            assert mult_mat is not None or panel.N >= 0
+            ev_mat, ol_mat = _precompute_causal_tradability_mats(
+                panel,
+                exec_clock=exec_clock,
+                min_exec_volume_20d_rate=self.cfg.min_exec_volume_20d_rate,
+                min_lot_capital=self.cfg.min_lot_capital,
+                max_single_weight=self.cfg.max_single_weight,
+                mult_mat=mult_mat
+                if mult_mat is not None
+                else _resolve_margin_and_multiplier_mats(panel, self.adapter)[0],
+            )
+            if exec_vol_ok_row is None and ev_mat is not None:
+                exec_vol_ok_row = ev_mat[t_idx]
+            if one_lot_ok_row is None and ol_mat is not None:
+                one_lot_ok_row = ol_mat[t_idx]
+
+        tradable = _resolve_futures_tradable_mask(
+            panel,
+            t_idx,
+            exec_clock=exec_clock,
+            exec_vol_ok_row=exec_vol_ok_row,
+            one_lot_ok_row=one_lot_ok_row,
+        )
         rm = risk_model or self.risk_model
         if rm is None:
-            rm = FuturesRiskModel.fit(panel)
+            rm = FuturesRiskModel.fit(panel, exec_clock=exec_clock)
             self.risk_model = rm
-
-        if margin_row is None:
-            _, mr_mat = _resolve_margin_and_multiplier_mats(panel, self.adapter)
-            margin_row = mr_mat[t_idx]
 
         exposures_t, factor_cov, spec_var = rm.estimate_covariance(
             t_idx, lookback=self.cfg.cov_shrink_lookback
@@ -1006,6 +1108,20 @@ class FuturesPortfolioOptimizer:
         rm = self.risk_model or FuturesRiskModel.fit(panel, exec_clock=exec_clock)
         self.risk_model = rm
         mult_mat, mr_mat = _resolve_margin_and_multiplier_mats(panel, self.adapter)
+        exec_vol_ok_mat, one_lot_ok_mat = _precompute_causal_tradability_mats(
+            panel,
+            exec_clock=exec_clock,
+            min_exec_volume_20d_rate=self.cfg.min_exec_volume_20d_rate,
+            min_lot_capital=self.cfg.min_lot_capital,
+            max_single_weight=self.cfg.max_single_weight,
+            mult_mat=mult_mat,
+        )
+        filtered_illiquid_count = (
+            int(np.sum(panel.mask & ~exec_vol_ok_mat)) if exec_vol_ok_mat is not None else 0
+        )
+        filtered_oversized_lot_count = (
+            int(np.sum(panel.mask & ~one_lot_ok_mat)) if one_lot_ok_mat is not None else 0
+        )
         self.shaper.reset()
 
         weights = np.zeros((T, N), dtype=np.float64, order="F")
@@ -1050,6 +1166,9 @@ class FuturesPortfolioOptimizer:
                 risk_model=rm,
                 margin_row=mr_mat[t],
                 loader=loader,
+                exec_clock=exec_clock,
+                exec_vol_ok_row=exec_vol_ok_mat[t] if exec_vol_ok_mat is not None else None,
+                one_lot_ok_row=one_lot_ok_mat[t] if one_lot_ok_mat is not None else None,
             )
             weights[t, :] = res.weights
             tracker.update(res.weights, ep_mat[t], sp_mat[t])
@@ -1063,6 +1182,8 @@ class FuturesPortfolioOptimizer:
             "strategy_style": self.cfg.strategy_style,
             "solver_counts": solver_counts,
             "fallback_counts": fallback_counts,
+            "filtered_illiquid_count": filtered_illiquid_count,
+            "filtered_oversized_lot_count": filtered_oversized_lot_count,
         }
 
 

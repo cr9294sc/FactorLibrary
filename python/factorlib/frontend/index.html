@@ -271,6 +271,18 @@
               <input id="futMinExpInput" type="number" class="mono" value="5" step="1" min="0" />
             </div>
           </div>
+          <div class="grid-2" style="margin-bottom:12px;">
+            <div>
+              <label class="field-label" for="futMinExecVolRateInput">min_exec_volume_20d_rate (执行窗有量占比 0~1)</label>
+              <input id="futMinExecVolRateInput" type="number" class="mono" value="0.80" step="0.05" min="0" max="1" />
+            </div>
+            <div style="display:flex; align-items:flex-end; padding-bottom:6px;">
+              <label class="row-inline" style="cursor:pointer; font-size:12.5px;">
+                <input id="futFilterOversizedLotCheck" type="checkbox" checked />
+                <span>过滤单手名义价值超限大合约 (防 1 手超 SingleCap 误判)</span>
+              </label>
+            </div>
+          </div>
           <div>
             <span class="field-label">7 大一级板块过滤 (sectors)</span>
             <div id="futSectorsContainer" class="sector-pill-grid"></div>
@@ -433,11 +445,20 @@ def compute(context):
             <div class="card-section">
               <div class="row-between">
                 <div>
-                  <h2 class="section-title">因子静态探针检查 (probe_factor)</h2>
-                  <p class="section-desc" style="margin-bottom:0;">调用后端真实 <span class="mono">POST /api/{market}/probe</span>：静态解析显式/隐式依赖、推导 4 级预热窗口、防未来函数审计与 20 分箱分布直方图。</p>
+                  <h2 class="section-title">因子静态探针与锁箱极速评分卡 (Probe Scorecard)</h2>
+                  <p class="section-desc" style="margin-bottom:0;">调用 <span class="mono">POST /api/{market}/probe</span>：静态解析依赖与 4 级预热、隔离 OOS Lockbox 统计 Train/Valid IC/单调性/换手，并执行 Rust Spanning 正交检定。</p>
                 </div>
                 <div class="row-inline">
-                  <button class="btn btn-primary" onclick="runProbeCheck()">检查因子 (Probe)</button>
+                  <select id="probeHorizonSelect" class="mono" title="评分卡评估标签周期" style="width:auto; min-width:86px;">
+                    <option value="1">1d 标签</option>
+                    <option value="5" selected>5d 标签</option>
+                    <option value="10">10d 标签</option>
+                  </select>
+                  <select id="probeStyleSelect" data-market-only="futures" class="mono hidden" title="期货评分流派" onchange="onProbeStyleChange(this.value)" style="width:auto; min-width:96px;">
+                    <option value="cs" selected>CS 截面</option>
+                    <option value="ts">TS 时序</option>
+                  </select>
+                  <button class="btn btn-primary" onclick="runProbeCheck()">检查并打分 (Probe)</button>
                   <button class="btn btn-navy" onclick="addFactorToPool()">加入因子池</button>
                   <button class="btn btn-sm" onclick="saveCurrentFactorToRegistry()" title="持久化保存至 data/registry/factors.sqlite">存至本地 SQLite 库</button>
                 </div>
@@ -643,18 +664,18 @@ def compute(context):
               <label class="field-label" for="dlBatchSize">batch_size</label>
               <input id="dlBatchSize" type="number" class="mono" value="256" />
             </div>
-            <div>
-              <label class="field-label" for="dlExistingParquet">或选择已有 DL 预测表 (可选)</label>
-              <select id="dlExistingParquet" class="mono">
-                <option value="">-- 使用上方因子池合成 --</option>
-              </select>
+              <div>
+                <label class="field-label" for="dlExistingParquet">或选择已有 DL 预测表 (期货必须先训练)</label>
+                <select id="dlExistingParquet" class="mono">
+                  <option value="">-- 请先训练或选择已有 predictions.parquet --</option>
+                </select>
+              </div>
             </div>
-          </div>
 
-          <div class="row-between" style="padding-top:6px; border-top:var(--border-soft);">
-            <span id="dlAsyncJobStatus" class="mono muted" style="font-size:12px;">可启动后台 PyTorch 子进程训练或直接合成</span>
-            <button class="btn btn-sm" onclick="launchAsyncTrainingJob('dl')">启动后台 run_dl.py 训练子进程</button>
-          </div>
+            <div class="row-between" style="padding-top:6px; border-top:var(--border-soft);">
+              <span id="dlAsyncJobStatus" class="mono muted" style="font-size:12px;">DL 合成严禁静默降级：请先启动后台 run_dl.py 生成 predictions.parquet 再挂载</span>
+              <button class="btn btn-sm" onclick="launchAsyncTrainingJob('dl')">启动后台 run_dl.py 训练子进程</button>
+            </div>
         </div>
 
         <div id="ppanel-ext" class="card-section hidden">
@@ -779,7 +800,7 @@ def compute(context):
               </div>
               <div>
                 <label class="field-label" for="turnoverPenaltyInput">turnover_penalty (换手惩罚 γ)</label>
-                <input id="turnoverPenaltyInput" type="number" class="mono" step="0.0005" value="0.0015" placeholder="例如 0.0015" />
+                <input id="turnoverPenaltyInput" type="number" class="mono" step="0.0005" value="0.003" placeholder="例如 0.003" oninput="updateTurnoverGuidance()" />
               </div>
               <div style="display:flex; align-items:flex-end; padding-bottom:6px;">
                 <label class="row-inline" style="cursor:pointer; font-size:12.5px;">
@@ -874,6 +895,12 @@ def compute(context):
               <div class="row-between" style="gap:10px;">
                 <span id="lpCapAdviceText" class="mono" style="font-size:12px; color:#7A440C;"><strong>[LP 集中度提示]</strong> 纯线性规划 (LP) 无二阶方差风险惩罚，若 <span class="mono">max_single_weight</span> 留空或过高将极度集中持股；建议限制单票上限在 <strong>1%~2%</strong>（如 <span class="mono">0.015</span>）。</span>
                 <button id="lpCapAdviceBtn" type="button" class="btn btn-sm" style="flex-shrink:0; border-color:#A65E14; color:#7A440C;" onclick="applyLpRecommendedCap()">一键填入推荐上限 (0.015)</button>
+              </div>
+            </div>
+            <div id="futTurnoverAdviceBanner" class="hidden role-callout" style="margin-top:10px; border-left-color:#A65E14; background:#FFF9EC;">
+              <div class="row-between" style="gap:10px;">
+                <span class="mono" style="font-size:12px; color:#7A440C;"><strong>[期货高换手滑点预警]</strong> 当前 <span class="mono">turnover_penalty</span> 偏低，期货 QP/LP 易产生高换手滑点拖累（M5 实测可达 100%+ 日换手）；推荐设在 <strong>0.002~0.005</strong>（如 <span class="mono">0.003</span>）。</span>
+                <button type="button" class="btn btn-sm" style="flex-shrink:0; border-color:#A65E14; color:#7A440C;" onclick="applyFutTurnoverRecommended()">套用 0.003</button>
               </div>
             </div>
           </div>

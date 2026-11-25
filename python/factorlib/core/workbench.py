@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import hashlib
 import json
 import logging
 import math
@@ -24,10 +25,15 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import factorlib_core
 import numpy as np
 
 from factorlib.core._hooks import resolve_profile
-from factorlib.core.admission_audit import audit_candidates, compare_factors
+from factorlib.core.admission_audit import (
+    _factor_record_to_definition,
+    audit_candidates,
+    compare_factors,
+)
 from factorlib.core.backtest import BacktestResult
 from factorlib.core.catalog import (
     POSTPROCESS_SPECS,
@@ -296,13 +302,22 @@ class FactorWorkbenchService:
         market: str = "futures",
     ) -> None:
         self.market = _normalize_market(market)
-        default_futures_dir = Path("data/derived/futures/v1")
+        v2_futures_dir = Path("data/derived/futures/v2")
+        default_futures_dir = (
+            v2_futures_dir
+            if (v2_futures_dir / "panel_daily.parquet").exists()
+            else Path("data/derived/futures/v1")
+        )
         default_stocks_dir = Path("data/derived/stocks/rq")
         if panel_dir is None:
             eff_panel_dir = default_stocks_dir if self.market == "stocks" else default_futures_dir
         else:
             raw_p = Path(panel_dir)
-            if self.market == "stocks" and raw_p == default_futures_dir:
+            if self.market == "stocks" and raw_p in (
+                Path("data/derived/futures/v1"),
+                Path("data/derived/futures/v2"),
+                default_futures_dir,
+            ):
                 eff_panel_dir = default_stocks_dir
             else:
                 eff_panel_dir = raw_p
@@ -327,6 +342,11 @@ class FactorWorkbenchService:
         }
         self._mounted_extensions: dict[str, list[str]] = {"futures": [], "stocks": []}
         self._catalogs: dict[str, FactorCatalog] = {}
+        self._probe_eval_panel_cache: dict[tuple[str, int, int, str], Panel] = {}
+        self._probe_lib_cache: dict[
+            tuple[str, int, int, str], tuple[list[np.ndarray], list[str], list[str]]
+        ] = {}
+        self._probe_idio_label_cache: dict[tuple[str, int, int, int, str], np.ndarray | None] = {}
 
         # 预热默认市场面板以保持向后兼容 (.panel / .catalog 属性立即可用)
         self._ensure_market_loaded(self.market)
@@ -1042,14 +1062,625 @@ class FactorWorkbenchService:
             data["market"] = self._resolve_market(market)
         return FactorDefinition.from_dict(data)
 
+    @staticmethod
+    def _resolve_lockbox_splits(dates: np.ndarray, market: str) -> dict[str, Any]:
+        """解析严格防过拟合锁箱样本切分；短/合成面板优雅降级为比例切分并锁定尾部 20%。"""
+        T = int(len(dates))
+        iso_dates = [str(d)[:10] for d in dates]
+        if T < 12:
+            return {
+                "valid_end_excl": T,
+                "train_start": 0,
+                "train_end": max(1, T // 2),
+                "valid_start": max(1, T // 2),
+                "valid_end": T,
+                "train_range": [iso_dates[0], iso_dates[max(0, T // 2 - 1)]] if iso_dates else [],
+                "valid_range": [iso_dates[max(0, T // 2)], iso_dates[-1]] if iso_dates else [],
+                "lockbox_range": [],
+                "lockbox_mode": "short_panel",
+            }
+
+        if market == "stocks":
+            tr_lo, tr_hi = "2016-01-01", "2020-12-31"
+            va_lo, va_hi = "2021-01-01", "2022-12-31"
+            lb_lo = "2023-01-01"
+        else:
+            tr_lo, tr_hi = "2011-01-01", "2018-12-31"
+            va_lo, va_hi = "2019-01-01", "2021-12-31"
+            lb_lo = "2022-01-01"
+
+        tr_idx = [i for i, d in enumerate(iso_dates) if tr_lo <= d <= tr_hi]
+        va_idx = [i for i, d in enumerate(iso_dates) if va_lo <= d <= va_hi]
+        lb_idx = [i for i, d in enumerate(iso_dates) if d >= lb_lo]
+
+        if len(tr_idx) >= 20 and len(va_idx) >= 20:
+            v_end = int(va_idx[-1]) + 1
+            if lb_idx:
+                v_end = min(v_end, int(lb_idx[0]))
+            return {
+                "valid_end_excl": v_end,
+                "train_start": int(tr_idx[0]),
+                "train_end": int(tr_idx[-1]) + 1,
+                "valid_start": int(va_idx[0]),
+                "valid_end": v_end,
+                "train_range": [iso_dates[tr_idx[0]], iso_dates[tr_idx[-1]]],
+                "valid_range": [iso_dates[va_idx[0]], iso_dates[v_end - 1]],
+                "lockbox_range": [iso_dates[lb_idx[0]], iso_dates[lb_idx[-1]]] if lb_idx else [],
+                "lockbox_mode": "calendar_lockbox",
+            }
+
+        # 短样本 / 合成面板回退: 50% Train / 30% Valid / 尾部 20% 锁箱隐藏
+        v_end = max(6, min(T - 2, int(T * 0.80)))
+        tr_end = max(3, min(v_end - 3, int(T * 0.50)))
+        return {
+            "valid_end_excl": v_end,
+            "train_start": 0,
+            "train_end": tr_end,
+            "valid_start": tr_end,
+            "valid_end": v_end,
+            "train_range": [iso_dates[0], iso_dates[tr_end - 1]],
+            "valid_range": [iso_dates[tr_end], iso_dates[v_end - 1]],
+            "lockbox_range": [iso_dates[v_end], iso_dates[-1]] if v_end < T else [],
+            "lockbox_mode": "proportional_fallback",
+        }
+
+    def _get_lockbox_base_panel(self, panel: Panel, market: str, valid_end_excl: int) -> Panel:
+        """构造并缓存严格剔除 Lockbox 尾部行的前置面板（小截面直接全量切片；大截面浅引用）。"""
+        key = (market, id(panel), int(valid_end_excl), str(len(panel.fields)))
+        cached = self._probe_eval_panel_cache.get(key)
+        if cached is not None:
+            return cached
+
+        if valid_end_excl >= panel.T:
+            sliced = panel
+        else:
+            sliced = Panel(
+                dates=panel.dates[:valid_end_excl],
+                symbols=panel.symbols,
+                fields={k: np.asfortranarray(v[:valid_end_excl]) for k, v in panel.fields.items()},
+                mask=np.asfortranarray(panel.mask[:valid_end_excl]),
+                labels={k: np.asfortranarray(v[:valid_end_excl]) for k, v in panel.labels.items()},
+                aux_fields={
+                    k: np.asfortranarray(v[:valid_end_excl]) for k, v in panel.aux_fields.items()
+                },
+                meta=dict(panel.meta),
+            )
+        self._probe_eval_panel_cache[key] = sliced
+        return sliced
+
+    def _build_light_eval_panel(
+        self,
+        panel: Panel,
+        market: str,
+        valid_end_excl: int,
+        defn: FactorDefinition,
+        rep: dict[str, Any],
+        extra_labels: dict[str, np.ndarray],
+    ) -> Panel:
+        """在保证 Lockbox 严格不可见的前提下，对大截面股票面板仅拷贝必要列，控制探针延迟。"""
+        if panel.N <= 500 or defn.factor_type == "code":
+            base = self._get_lockbox_base_panel(panel, market, valid_end_excl)
+            lbls = dict(base.labels)
+            lbls.update(extra_labels)
+            return Panel(
+                dates=base.dates,
+                symbols=base.symbols,
+                fields=base.fields,
+                mask=base.mask,
+                labels=lbls,
+                aux_fields=base.aux_fields,
+                meta=base.meta,
+            )
+
+        needed: set[str] = set()
+        for item in (rep.get("dependencies") or {}).get("variables", []):
+            if isinstance(item, dict) and item.get("name"):
+                needed.add(str(item["name"]))
+        for item in (rep.get("postprocess_dependencies") or {}).get("variables", []):
+            if isinstance(item, dict) and item.get("name"):
+                needed.add(str(item["name"]))
+        for always_keep in ("sector", "listed_days", "in_universe_mask", "limit_mask"):
+            if always_keep in panel.fields or always_keep in panel.aux_fields:
+                needed.add(always_keep)
+
+        fields_sub = {
+            k: np.asfortranarray(panel.fields[k][:valid_end_excl])
+            for k in needed
+            if k in panel.fields
+        }
+        aux_sub = {
+            k: np.asfortranarray(panel.aux_fields[k][:valid_end_excl])
+            for k in needed
+            if k in panel.aux_fields
+        }
+        if not fields_sub and panel.fields:
+            first_k = next(iter(panel.fields))
+            fields_sub[first_k] = np.asfortranarray(panel.fields[first_k][:valid_end_excl])
+
+        lbls = {
+            k: np.asfortranarray(v[:valid_end_excl])
+            for k, v in panel.labels.items()
+            if k in extra_labels or k in ("y_1", "r_exec_next")
+        }
+        lbls.update(extra_labels)
+        return Panel(
+            dates=panel.dates[:valid_end_excl],
+            symbols=panel.symbols,
+            fields=fields_sub,
+            mask=np.asfortranarray(panel.mask[:valid_end_excl]),
+            labels=lbls,
+            aux_fields=aux_sub,
+            meta=dict(panel.meta),
+        )
+
+    def _get_probe_target_labels(
+        self,
+        panel: Panel,
+        market: str,
+        valid_end_excl: int,
+        *,
+        horizon: int = 5,
+        exec_clock: str = "day_open_30m",
+    ) -> tuple[str, np.ndarray, str, np.ndarray, str | None, np.ndarray | None]:
+        """获取严格截断至 `valid_end_excl` 的主目标标签、1日收益标签及特质收益标签。"""
+        h_int = max(1, int(horizon))
+        lbl_candidates: list[str] = []
+        if market == "futures":
+            if str(exec_clock).strip().lower() == "session_open_30m":
+                lbl_candidates.extend([f"y_session_{h_int}", f"y_{h_int}", "y_session_5", "y_5"])
+            else:
+                lbl_candidates.extend([f"y_day_{h_int}", f"y_{h_int}", "y_day_5", "y_5"])
+            ret1_candidates = (
+                ["r_exec_next_session", "r_exec_next", "y_session_1", "y_1"]
+                if str(exec_clock).strip().lower() == "session_open_30m"
+                else ["r_exec_next_day", "r_exec_next", "y_day_1", "y_1"]
+            )
+        else:
+            lbl_candidates.extend([f"y_{h_int}", "y_5", "y_1"])
+            ret1_candidates = ["y_1", "r_exec_next"]
+
+        lbl_name = next((c for c in lbl_candidates if c in panel.labels), "")
+        if not lbl_name and panel.labels:
+            lbl_name = next(iter(panel.labels.keys()))
+        if not lbl_name:
+            raise ValueError("当前面板不包含可用于评分卡评估的收益标签")
+        lbl_mat = np.asfortranarray(panel.labels[lbl_name][:valid_end_excl], dtype=np.float64)
+
+        ret1_name = next((c for c in ret1_candidates if c in panel.labels), lbl_name)
+        ret1_mat = np.asfortranarray(panel.labels[ret1_name][:valid_end_excl], dtype=np.float64)
+
+        idio_name = f"y_idio_{h_int}"
+        cache_key = (market, id(panel), int(valid_end_excl), h_int, str(exec_clock))
+        if cache_key in self._probe_idio_label_cache:
+            idio_mat = self._probe_idio_label_cache[cache_key]
+        else:
+            idio_mat = None
+            if idio_name in panel.labels:
+                idio_mat = np.asfortranarray(
+                    panel.labels[idio_name][:valid_end_excl], dtype=np.float64
+                )
+            else:
+                base_pre_lockbox = self._get_lockbox_base_panel(panel, market, valid_end_excl)
+                profile = resolve_profile(market)
+                fn = getattr(profile, "compute_idiosyncratic_labels", None)
+                if callable(fn):
+                    try:
+                        res_map = fn(base_pre_lockbox, horizons=(h_int,), exec_clock=exec_clock)
+                        if idio_name in res_map:
+                            idio_mat = np.asfortranarray(res_map[idio_name], dtype=np.float64)
+                    except Exception:
+                        idio_mat = None
+            self._probe_idio_label_cache[cache_key] = idio_mat
+
+        return (
+            lbl_name,
+            lbl_mat,
+            ret1_name,
+            ret1_mat,
+            (idio_name if idio_mat is not None else None),
+            idio_mat,
+        )
+
+    def _get_cached_library_factors(
+        self,
+        panel: Panel,
+        market: str,
+        valid_end_excl: int,
+    ) -> tuple[list[np.ndarray], list[str], list[str]]:
+        """加载并缓存 `accepted` / `active` 同市场基准库因子（严格截断在 Lockbox 之前）。"""
+        records = self.registry.list_factors(
+            status="active", market=market
+        ) + self.registry.list_factors(status="accepted", market=market)
+        fp_src = "|".join(f"{r.id}:{r.canon_hash}:{r.sign}:{r.status}" for r in records)
+        fp = hashlib.sha1(fp_src.encode("utf-8")).hexdigest()[:16]
+        key = (market, id(panel), int(valid_end_excl), fp)
+        if key in self._probe_lib_cache:
+            return self._probe_lib_cache[key]
+
+        if not records:
+            empty_res: tuple[list[np.ndarray], list[str], list[str]] = ([], [], [])
+            self._probe_lib_cache[key] = empty_res
+            return empty_res
+
+        from factorlib.core.probe import evaluate_factor_definition
+
+        base_pre = self._get_lockbox_base_panel(panel, market, valid_end_excl)
+        profile = resolve_profile(market)
+        engine = base_pre.to_rust_engine()
+        mats: list[np.ndarray] = []
+        names: list[str] = []
+        hashes: list[str] = []
+        for rec in records:
+            try:
+                defn = _factor_record_to_definition(rec, profile=profile)
+                mat, _ = evaluate_factor_definition(defn, base_pre, engine=engine, profile=profile)
+                sign = 1 if int(rec.sign or 1) >= 0 else -1
+                mats.append(np.asfortranarray(np.asarray(mat, dtype=np.float64) * float(sign)))
+                names.append(rec.name or rec.canon_expr[:24])
+                hashes.append(str(rec.canon_hash or ""))
+            except Exception:
+                continue
+
+        res = (mats, names, hashes)
+        self._probe_lib_cache[key] = res
+        return res
+
+    @staticmethod
+    def _compute_ts_slice_metrics(
+        f_mat: np.ndarray,
+        ret1_mat: np.ndarray,
+        mask_mat: np.ndarray,
+        start_row: int,
+        end_row: int,
+    ) -> dict[str, Any]:
+        """计算时序 CTA 切片指标：方向胜率、自相关、均持天数与扣费前理论 Sharpe。"""
+        f_sub = np.asarray(f_mat[start_row:end_row], dtype=np.float64)
+        r_sub = np.asarray(ret1_mat[start_row:end_row], dtype=np.float64)
+        m_sub = np.asarray(mask_mat[start_row:end_row], dtype=bool)
+        T_sub = f_sub.shape[0]
+        if T_sub < 2:
+            return {
+                "direction_win_rate": 0.0,
+                "signal_autocorr": 0.0,
+                "avg_holding_days": 0.0,
+                "ts_sharpe": 0.0,
+            }
+
+        valid_dir = m_sub & np.isfinite(f_sub) & np.isfinite(r_sub) & (np.abs(f_sub) > 1e-12)
+        if np.any(valid_dir):
+            win_rate = float(np.mean((f_sub[valid_dir] * r_sub[valid_dir]) > 0.0))
+        else:
+            win_rate = 0.0
+
+        pair = m_sub[:-1] & m_sub[1:] & np.isfinite(f_sub[:-1]) & np.isfinite(f_sub[1:])
+        if np.any(pair):
+            a = f_sub[:-1][pair]
+            b = f_sub[1:][pair]
+            ac_c = a - float(np.mean(a))
+            bc_c = b - float(np.mean(b))
+            denom = float(np.sqrt(np.sum(ac_c * ac_c) * np.sum(bc_c * bc_c)))
+            autocorr = float(np.sum(ac_c * bc_c) / denom) if denom > 1e-12 else 0.0
+            flip_rate = float(np.mean((a * b) < 0.0))
+            avg_hold = (
+                min(float(T_sub), 1.0 / flip_rate) if flip_rate > 1e-4 else float(min(T_sub, 252))
+            )
+        else:
+            autocorr = 0.0
+            avg_hold = 0.0
+
+        # 扣费前理论 TS Sharpe (截面有符号 tanh 缩放等权组合)
+        sig_scaled = np.tanh(np.nan_to_num(f_sub, nan=0.0))
+        sig_masked = np.where(m_sub & np.isfinite(f_sub) & np.isfinite(r_sub), sig_scaled, 0.0)
+        denom_d = np.sum(np.abs(sig_masked), axis=1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            daily_ret = np.where(
+                denom_d > 1e-12,
+                np.sum(sig_masked * np.nan_to_num(r_sub, nan=0.0), axis=1) / denom_d,
+                np.nan,
+            )
+        fin_r = daily_ret[np.isfinite(daily_ret)]
+        if fin_r.size >= 5 and float(np.std(fin_r)) > 1e-12:
+            ts_sharpe = float((np.mean(fin_r) / np.std(fin_r)) * math.sqrt(252.0))
+        else:
+            ts_sharpe = 0.0
+
+        return {
+            "direction_win_rate": round(win_rate * 100.0, 2),
+            "signal_autocorr": round(autocorr, 4),
+            "avg_holding_days": round(avg_hold, 1),
+            "ts_sharpe": round(ts_sharpe, 2),
+        }
+
+    def _compute_probe_scorecard(
+        self,
+        *,
+        panel: Panel,
+        market: str,
+        defn: FactorDefinition,
+        rep: dict[str, Any],
+        horizon: int = 5,
+        strategy_style: str = "cs",
+        exec_clock: str = "day_open_30m",
+    ) -> dict[str, Any]:
+        """计算 Stage 2 锁箱隔离极速评分卡（Train/Valid 指标 + Rust Spanning 正交准入判定）。"""
+        from factorlib.core.probe import evaluate_factor_definition
+
+        splits = self._resolve_lockbox_splits(panel.dates, market)
+        v_end = int(splits["valid_end_excl"])
+        h_int = max(1, int(horizon))
+        norm_style = (
+            "ts" if (market == "futures" and str(strategy_style).strip().lower() == "ts") else "cs"
+        )
+
+        lbl_name, lbl_mat, ret1_name, ret1_mat, idio_name, idio_mat = self._get_probe_target_labels(
+            panel, market, v_end, horizon=h_int, exec_clock=exec_clock
+        )
+        extra_lbls: dict[str, np.ndarray] = {
+            "_probe_lbl": lbl_mat,
+            "_probe_ret1": ret1_mat,
+        }
+        if idio_mat is not None:
+            extra_lbls["_probe_idio"] = idio_mat
+
+        eval_panel = self._build_light_eval_panel(panel, market, v_end, defn, rep, extra_lbls)
+        eval_engine = eval_panel.to_rust_engine()
+        f_mat, _ = evaluate_factor_definition(
+            defn, eval_panel, engine=eval_engine, profile=resolve_profile(market)
+        )
+        f_arr = np.asfortranarray(np.asarray(f_mat, dtype=np.float64))
+
+        def _eval_slice(s_row: int, e_row: int) -> dict[str, Any]:
+            if e_row - s_row < 3:
+                return {
+                    "n_days": max(0, e_row - s_row),
+                    "rank_ic": 0.0,
+                    "icir": 0.0,
+                    "ic_win_rate": 0.0,
+                    "idio_rank_ic": None,
+                    "idio_icir": None,
+                    "quantiles_5": [],
+                    "monotonicity": 0.0,
+                    "ls_ann_return": 0.0,
+                    "turnover": 0.0,
+                }
+            fm = eval_engine.factor_metrics(
+                f_arr,
+                label_name="_probe_lbl",
+                ret_name="_probe_ret1",
+                horizon=h_int,
+                n_quantiles=5,
+                min_names=5,
+                sign=1,
+                start_row=s_row,
+                end_row=e_row,
+            )
+            ic_mean = float(fm.get("ic_mean") or 0.0)
+            ic_ir = float(fm.get("ic_ir") or 0.0)
+            ic_win = float(fm.get("ic_win_rate") or 0.0) * 100.0
+            q_info = fm.get("quantile") or {}
+            q_ann = [round(float(x), 4) for x in (q_info.get("group_annual_returns") or [])]
+            mono = float(fm.get("monotonicity") or 0.0)
+            ls_ann = float(fm.get("ls_annual_ret") or 0.0)
+            turnover = float(fm.get("rank_autocorr_turnover") or 0.0)
+            if not math.isfinite(turnover):
+                turnover = 0.0
+
+            idio_ic: float | None = None
+            idio_icir: float | None = None
+            if "_probe_idio" in eval_panel.labels:
+                im = eval_engine.rank_ic(
+                    f_arr,
+                    label_name="_probe_idio",
+                    min_names=5,
+                    rank=True,
+                    horizon=h_int,
+                    start_row=s_row,
+                    end_row=e_row,
+                )
+                idio_ic = round(float(im.get("ic_mean") or 0.0), 4)
+                idio_icir = round(float(im.get("ic_ir") or 0.0), 3)
+
+            out_s: dict[str, Any] = {
+                "n_days": int((fm.get("ic") or {}).get("valid_days") or (e_row - s_row)),
+                "rank_ic": round(ic_mean, 4),
+                "icir": round(ic_ir, 3),
+                "ic_win_rate": round(ic_win, 1),
+                "idio_rank_ic": idio_ic,
+                "idio_icir": idio_icir,
+                "quantiles_5": q_ann,
+                "monotonicity": round(mono, 3),
+                "ls_ann_return": round(ls_ann, 4),
+                "turnover": round(turnover, 4),
+            }
+            if market == "futures":
+                out_s["ts_metrics"] = self._compute_ts_slice_metrics(
+                    f_arr, ret1_mat, eval_panel.mask, s_row, e_row
+                )
+            return out_s
+
+        train_metrics = _eval_slice(int(splits["train_start"]), int(splits["train_end"]))
+        valid_metrics = _eval_slice(int(splits["valid_start"]), int(splits["valid_end"]))
+
+        # Rust Spanning 正交检定（严格仅在 Valid 段执行，绝不触碰 Lockbox）
+        v_s = int(splits["valid_start"])
+        v_e = int(splits["valid_end"])
+        lib_mats, lib_names, lib_hashes = self._get_cached_library_factors(panel, market, v_end)
+        cand_hash = str(rep.get("canon_hash") or "")
+        duplicate_of: str | None = None
+        other_mats: list[np.ndarray] = []
+        other_names: list[str] = []
+        for lm, lname, lhash in zip(lib_mats, lib_names, lib_hashes, strict=True):
+            if cand_hash and lhash == cand_hash and duplicate_of is None:
+                duplicate_of = lname
+                continue
+            other_mats.append(lm)
+            other_names.append(lname)
+
+        if not other_mats:
+            spanning: dict[str, Any] = {
+                "status": "no_baseline",
+                "n_lib_factors": 0,
+                "max_corr": 0.0,
+                "max_corr_factor": duplicate_of,
+                "duplicate_of": duplicate_of,
+                "resid_ic": valid_metrics["rank_ic"],
+                "resid_icir": valid_metrics["icir"],
+                "t_stat": 0.0,
+                "t_stat_adj": 0.0,
+            }
+        else:
+            max_corr = 0.0
+            max_corr_factor: str | None = None
+            for lm, lname in zip(other_mats, other_names, strict=True):
+                try:
+                    rho = float(
+                        eval_engine.cross_correlation(
+                            f_arr,
+                            lm,
+                            min_names=5,
+                            rank=True,
+                            start_row=v_s,
+                            end_row=v_e,
+                        )
+                    )
+                    if math.isfinite(rho) and abs(rho) > max_corr:
+                        max_corr = abs(rho)
+                        max_corr_factor = lname
+                except Exception:
+                    continue
+
+            span_target_lbl = idio_mat if idio_mat is not None else lbl_mat
+            try:
+                sp = factorlib_core.calc_spanning_test(
+                    np.asfortranarray(f_arr[v_s:v_e]),
+                    [np.asfortranarray(lm[v_s:v_e]) for lm in other_mats],
+                    np.asfortranarray(span_target_lbl[v_s:v_e]),
+                    np.asfortranarray(eval_panel.mask[v_s:v_e]),
+                    min_names=5,
+                    horizon=h_int,
+                )
+                spanning = {
+                    "status": "ok",
+                    "n_lib_factors": len(other_mats),
+                    "max_corr": round(max_corr, 4),
+                    "max_corr_factor": max_corr_factor,
+                    "duplicate_of": duplicate_of,
+                    "resid_ic": round(float(sp.get("mean_ic") or 0.0), 4),
+                    "resid_icir": round(float(sp.get("icir") or 0.0), 3),
+                    "t_stat": round(float(sp.get("t_stat") or 0.0), 2),
+                    "t_stat_adj": round(float(sp.get("t_stat_adj") or 0.0), 2),
+                }
+            except Exception as exc:
+                spanning = {
+                    "status": "error",
+                    "error": str(exc),
+                    "n_lib_factors": len(other_mats),
+                    "max_corr": round(max_corr, 4),
+                    "max_corr_factor": max_corr_factor,
+                    "duplicate_of": duplicate_of,
+                    "resid_ic": 0.0,
+                    "resid_icir": 0.0,
+                    "t_stat": 0.0,
+                    "t_stat_adj": 0.0,
+                }
+
+        # 绿/黄/红准入判定（全部基于 Valid 段，绝不看 Lockbox）
+        reasons: list[str] = []
+        v_icir = abs(float(valid_metrics.get("icir") or 0.0))
+        v_idio_icir = abs(float(valid_metrics.get("idio_icir") or 0.0))
+        v_to = float(valid_metrics.get("turnover") or 0.0)
+        s_corr = float(spanning.get("max_corr") or 0.0)
+        s_t_adj = abs(float(spanning.get("t_stat_adj") or 0.0))
+        n_lib = int(spanning.get("n_lib_factors") or 0)
+
+        if norm_style == "ts":
+            ts_v = valid_metrics.get("ts_metrics") or {}
+            win_r = float(ts_v.get("direction_win_rate") or 0.0)
+            ts_shp = float(ts_v.get("ts_sharpe") or 0.0)
+            avg_h = float(ts_v.get("avg_holding_days") or 0.0)
+            sig_ok = (win_r >= 51.5) or (ts_shp >= 0.40)
+            hold_ok = avg_h >= 3.0
+            ortho_ok = s_corr < 0.70
+            if not sig_ok:
+                reasons.append(f"Valid 胜率 {win_r:.1f}% / TS Sharpe {ts_shp:.2f} 偏弱")
+            if not hold_ok:
+                reasons.append(f"平均持有 {avg_h:.1f}d 过短（滑点敏感）")
+            if not ortho_ok:
+                reasons.append(f"与库因子相关性 |ρ|={s_corr:.2f} ≥ 0.70")
+            if sig_ok and hold_ok and ortho_ok:
+                verdict = "PASS"
+                reasons.append("TS 方向优势与持有期均达标")
+            elif sig_ok or ts_shp >= 0.20:
+                verdict = "WARN"
+            else:
+                verdict = "FAIL"
+        else:
+            sig_strong = (v_icir >= 0.30) or (v_idio_icir >= 0.25)
+            sig_border = (v_icir >= 0.15) or (v_idio_icir >= 0.15)
+            ortho_ok = (s_corr < 0.70) and (n_lib == 0 or s_t_adj >= 2.0)
+            to_ok = v_to <= 0.85
+            if not sig_strong:
+                reasons.append(f"Valid |ICIR|={v_icir:.2f} (特质 {v_idio_icir:.2f}) 未达 0.30/0.25")
+            if s_corr >= 0.70:
+                reasons.append(
+                    f"与已入库因子 {spanning.get('max_corr_factor') or ''} 共线 |ρ|={s_corr:.2f}"
+                )
+            elif n_lib > 0 and s_t_adj < 2.0:
+                reasons.append(f"Spanning 正交 |t_adj|={s_t_adj:.2f} < 2.0")
+            if not to_ok:
+                reasons.append(f"日均换手 {v_to:.2f} 偏高 (>0.85)")
+
+            if sig_strong and ortho_ok and to_ok and duplicate_of is None:
+                verdict = "PASS"
+                reasons.append("Valid 预测力与正交增量双达标，推荐入库")
+            elif sig_border and s_corr < 0.85:
+                verdict = "WARN"
+            else:
+                verdict = "FAIL"
+
+        if duplicate_of:
+            reasons.insert(0, f"库内已存在相同规范化因子: {duplicate_of}")
+
+        return {
+            "lockbox_hidden": True,
+            "lockbox_mode": splits["lockbox_mode"],
+            "train_range": splits["train_range"],
+            "valid_range": splits["valid_range"],
+            "lockbox_range": splits["lockbox_range"],
+            "horizon": h_int,
+            "label_name": lbl_name,
+            "ret1_name": ret1_name,
+            "idio_label_name": idio_name,
+            "strategy_style": norm_style,
+            "train": train_metrics,
+            "valid": valid_metrics,
+            "spanning": spanning,
+            "verdict": verdict,
+            "reasons": reasons,
+        }
+
     def probe(
         self, payload: dict[str, Any] | FactorDefinition | str, market: str | None = None
     ) -> dict[str, Any]:
-        """Stage 3 执行毫秒级静态探针校验，并在最近窗口切片上快速统计覆盖率与截面分位数分布。"""
+        """Stage 2 执行毫秒级静态探针校验，并在 Lockbox 隔离下计算 Train/Valid 极速评分卡。"""
         import time
 
         t0 = time.perf_counter()
         norm_m, panel, _ = self._get_panel_and_catalog(market)
+        include_scorecard = (
+            bool(payload.get("include_scorecard", True)) if isinstance(payload, dict) else True
+        )
+        probe_horizon = int(payload.get("horizon") or 5) if isinstance(payload, dict) else 5
+        probe_style = (
+            str(payload.get("strategy_style") or payload.get("mode") or "cs")
+            if isinstance(payload, dict)
+            else "cs"
+        )
+        probe_clock = (
+            str(payload.get("exec_clock") or "day_open_30m")
+            if isinstance(payload, dict)
+            else "day_open_30m"
+        )
         try:
             defn = self._parse_definition(payload, market=norm_m)
             rep = probe_factor(defn, panel=panel)
@@ -1061,7 +1692,7 @@ class FactorWorkbenchService:
                     req_lb = int(
                         (rep.get("execution_requirements") or {}).get("total_required_lookback", 20)
                     )
-                    # 对大截面面板仅截取尾部 (req_lb + 15) 行求值，确保探针响应 < 50ms
+                    # 对大截面面板仅截取尾部 (req_lb + 15) 行求值，确保直方图覆盖率快速响应
                     win_rows = min(T, max(45, req_lb + 15))
                     if T > win_rows and N > 200:
                         s_i = T - win_rows
@@ -1105,6 +1736,24 @@ class FactorWorkbenchService:
                     cov = 0.965
                     nan_rate = 0.035
                     hist_bins = []
+
+                if include_scorecard and panel.labels:
+                    try:
+                        rep["scorecard"] = self._compute_probe_scorecard(
+                            panel=panel,
+                            market=norm_m,
+                            defn=defn,
+                            rep=rep,
+                            horizon=probe_horizon,
+                            strategy_style=probe_style,
+                            exec_clock=probe_clock,
+                        )
+                    except Exception as sc_exc:
+                        rep["scorecard"] = {
+                            "lockbox_hidden": True,
+                            "verdict": "ERROR",
+                            "error": str(sc_exc),
+                        }
 
                 rep["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
                 rep["coverage"] = round(cov, 4)

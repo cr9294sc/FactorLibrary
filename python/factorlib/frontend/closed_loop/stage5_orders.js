@@ -190,6 +190,9 @@ export function captureConfigSnapshot() {
     const netMinRaw = document.getElementById('futNetMinInput').value;
     const netMaxRaw = document.getElementById('futNetMaxInput').value;
 
+    const rawTp = document.getElementById('turnoverPenaltyInput').value;
+    const turnoverPenalty = rawTp !== '' && !Number.isNaN(parseFloat(rawTp)) ? parseFloat(rawTp) : 0.003;
+
     return {
       ...baseSnap,
       strategy_style: futStyle,
@@ -209,7 +212,7 @@ export function captureConfigSnapshot() {
         max_daily_turnover: document.getElementById('maxDailyTo').value ? parseFloat(document.getElementById('maxDailyTo').value) : 1.0,
         risk_aversion: optModeVal === 'lp' ? 0 : (parseFloat(document.getElementById('riskAversionInput').value) || 1.0),
         alpha_scale: parseFloat(document.getElementById('futAlphaScaleInput').value) || 1.0,
-        turnover_penalty: parseFloat(document.getElementById('turnoverPenaltyInput').value) || 0.002,
+        turnover_penalty: turnoverPenalty,
         buy_penalty: asymChecked ? (parseFloat(document.getElementById('asymBuyPen').value) || 1.0) : 1.0,
         sell_penalty: asymChecked ? (parseFloat(document.getElementById('asymSellPen').value) || 1.0) : 1.0,
         horizon_enabled: horizonChecked,

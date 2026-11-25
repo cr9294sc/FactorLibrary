@@ -28,7 +28,9 @@ function createMarketState(market) {
       execClock: 'day_open_30m',
       minAdv20: '50000000',
       minListedDays: '60',
-      minDaysToExpiry: '5'
+      minDaysToExpiry: '5',
+      minExecVolRate: '0.80',
+      filterOversizedLot: true
     },
 
     // Stage 2 dynamic collections (strictly empty at start)

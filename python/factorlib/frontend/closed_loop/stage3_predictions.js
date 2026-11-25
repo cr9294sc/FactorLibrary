@@ -45,8 +45,10 @@ export function onFuturesStrategyStyleChange(style) {
   const ms = getMarketState('futures');
   ms.strategyStyle = norm;
 
+  const s2Sel = document.getElementById('probeStyleSelect');
   const s3Sel = document.getElementById('futStrategyStyleSelect');
   const s4Sel = document.getElementById('futPosStyleSelect');
+  if (s2Sel) s2Sel.value = norm;
   if (s3Sel) s3Sel.value = norm;
   if (s4Sel) s4Sel.value = norm;
 
@@ -193,6 +195,8 @@ export function buildStage1DataPayload(market) {
     const advEl = document.getElementById('futMinAdv20Input');
     const ldEl = document.getElementById('futMinListedInput');
     const expEl = document.getElementById('futMinExpInput');
+    const evEl = document.getElementById('futMinExecVolRateInput');
+    const lotEl = document.getElementById('futFilterOversizedLotCheck');
     return {
       version: (verEl && verEl.value) || ms.futuresMeta.version || 'v2',
       panel_path: (pathEl && pathEl.value.trim()) || null,
@@ -204,7 +208,9 @@ export function buildStage1DataPayload(market) {
       exec_clock: (clkEl && clkEl.value) || ms.futuresMeta.execClock || 'day_open_30m',
       min_adv20_turnover: advEl && advEl.value !== '' ? parseFloat(advEl.value) : null,
       min_listed_days: ldEl && ldEl.value !== '' ? parseInt(ldEl.value, 10) : null,
-      min_days_to_expiry: expEl && expEl.value !== '' ? parseInt(expEl.value, 10) : null
+      min_days_to_expiry: expEl && expEl.value !== '' ? parseInt(expEl.value, 10) : null,
+      min_exec_volume_20d_rate: evEl && evEl.value !== '' ? parseFloat(evEl.value) : null,
+      filter_oversized_lot: lotEl ? !!lotEl.checked : true
     };
   }
 
@@ -362,6 +368,12 @@ export async function generatePredictionSignal() {
       }
       showToast('预测信号生成完成 (RankIC=' + Number(res.rank_ic || 0).toFixed(4) + ')', 'ok');
     } catch (err) {
+      if (payload.method === 'dl') {
+        const dlStatus = document.getElementById('dlAsyncJobStatus');
+        if (dlStatus) {
+          dlStatus.innerHTML = '<span style="color:var(--accent-red);font-weight:700;">' + escapeHtml(err.message) + '</span>';
+        }
+      }
       showToast('信号生成失败: ' + err.message, 'warn');
     } finally {
       if (btn) {

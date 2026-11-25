@@ -25,6 +25,27 @@ export function switchPosTab(tab) {
     if (pn) pn.classList.toggle('hidden', t !== tab);
   });
   updateLpCapGuidance();
+  updateTurnoverGuidance();
+}
+
+export function updateTurnoverGuidance() {
+  const market = getMarket();
+  const ms = getMarketState(market);
+  const banner = document.getElementById('futTurnoverAdviceBanner');
+  if (!banner) return;
+  const toEl = document.getElementById('turnoverPenaltyInput');
+  const val = toEl ? parseFloat(toEl.value) : NaN;
+  const lowTurnoverPen = market === 'futures' && ms.posTab === 'qp' && (Number.isNaN(val) || val < 0.001);
+  banner.classList.toggle('hidden', !lowTurnoverPen);
+}
+
+export function applyFutTurnoverRecommended() {
+  const toEl = document.getElementById('turnoverPenaltyInput');
+  if (toEl) {
+    toEl.value = '0.003';
+    updateTurnoverGuidance();
+    showToast('已套用期货推荐换手惩罚 γ = 0.003', 'ok');
+  }
 }
 
 /**
@@ -120,6 +141,7 @@ export function onOptModeChange() {
     }
   }
   updateLpCapGuidance();
+  updateTurnoverGuidance();
 }
 
 export async function loadWorkspaceStrategyFile(pathVal) {

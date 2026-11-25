@@ -271,6 +271,16 @@ export function formatProbeDependencies(res) {
   };
 }
 
+export function onProbeStyleChange(val) {
+  const style = val === 'ts' ? 'ts' : 'cs';
+  const ms = getMarketState('futures');
+  ms.strategyStyle = style;
+  const s3Sel = document.getElementById('futStrategyStyleSelect');
+  const s4Sel = document.getElementById('futPosStyleSelect');
+  if (s3Sel) s3Sel.value = style;
+  if (s4Sel) s4Sel.value = style;
+}
+
 export async function runProbeCheck() {
   const market = getMarket();
   const ms = getMarketState(market);
@@ -290,7 +300,18 @@ export async function runProbeCheck() {
     return;
   }
 
-  area.innerHTML = '<span class="mono muted">正在调用 Rust 静态探针与因果沙箱审计...</span>';
+  const hSel = document.getElementById('probeHorizonSelect');
+  const horizon = (hSel && parseInt(hSel.value, 10)) || 5;
+  const stSel = document.getElementById('probeStyleSelect');
+  const strategyStyle = market === 'futures'
+    ? ((stSel && stSel.value) || ms.strategyStyle || 'cs')
+    : 'cs';
+  const clkSel = document.getElementById('futExecClockSelect') || document.getElementById('futStage1ClockSelect');
+  const execClock = market === 'futures'
+    ? ((clkSel && clkSel.value) || (ms.futuresMeta && ms.futuresMeta.execClock) || 'day_open_30m')
+    : 'vwap_open_30m';
+
+  area.innerHTML = '<span class="mono muted"><span class="spin-dot"></span>正在调用 Rust 静态探针、Lockbox 评分卡与 Spanning 正交审计...</span>';
 
   if (store.backendOnline) {
     try {
@@ -299,7 +320,11 @@ export async function runProbeCheck() {
         factor_type: isPy ? 'code' : 'expression',
         expression: isPy ? '' : code,
         code: isPy ? code : '',
-        postprocess: formatPostprocessForApi(ms.postprocess)
+        postprocess: formatPostprocessForApi(ms.postprocess),
+        horizon,
+        strategy_style: strategyStyle,
+        exec_clock: execClock,
+        include_scorecard: true
       };
       const res = await apiFetch(marketApiPath(market, 'probe'), {
         method: 'POST',
@@ -316,6 +341,98 @@ export async function runProbeCheck() {
   renderOfflineProbeResult(code, isPy);
 }
 
+function fmtSigned(v, digits) {
+  if (v == null || Number.isNaN(Number(v))) return '—';
+  const num = Number(v);
+  return (num >= 0 ? '+' : '') + num.toFixed(digits);
+}
+
+function fmtPctSigned(v, digits) {
+  if (v == null || Number.isNaN(Number(v))) return '—';
+  const pct = Number(v) * 100.0;
+  return (pct >= 0 ? '+' : '') + pct.toFixed(digits) + '%';
+}
+
+function renderScorecardHtml(sc) {
+  if (!sc || typeof sc !== 'object') return '';
+  if (sc.verdict === 'ERROR') {
+    return (
+      '<div class="scorecard-wrap mono" style="font-size:12px; color:var(--accent-red);">' +
+      '[Scorecard 暂不可用] ' + escapeHtml(sc.error || '未知错误') +
+      '</div>'
+    );
+  }
+  const verdict = String(sc.verdict || 'WARN').toUpperCase();
+  const vCls = verdict === 'PASS' ? 'pass' : (verdict === 'FAIL' ? 'fail' : 'warn');
+  const vText = verdict === 'PASS' ? '[PASS 推荐入库]' : (verdict === 'FAIL' ? '[FAIL 建议淘汰]' : '[WARN 观察优化]');
+
+  const trRange = Array.isArray(sc.train_range) && sc.train_range.length === 2 ? sc.train_range.join(' ~ ') : '—';
+  const vaRange = Array.isArray(sc.valid_range) && sc.valid_range.length === 2 ? sc.valid_range.join(' ~ ') : '—';
+  const lbRange = Array.isArray(sc.lockbox_range) && sc.lockbox_range.length === 2
+    ? sc.lockbox_range.join(' ~ ')
+    : '尾部 OOS 锁箱';
+
+  const tr = sc.train || {};
+  const va = sc.valid || {};
+  const sp = sc.spanning || {};
+  const reasons = Array.isArray(sc.reasons) ? sc.reasons : [];
+
+  const rowHtml = (label, row) =>
+    '<tr>' +
+    '<td>' + escapeHtml(label) + ' (' + (row.n_days || 0) + 'd)</td>' +
+    '<td>' + fmtSigned(row.rank_ic, 4) + '</td>' +
+    '<td>' + fmtSigned(row.idio_rank_ic, 4) + '</td>' +
+    '<td>' + fmtSigned(row.icir, 3) + '</td>' +
+    '<td>' + fmtSigned(row.idio_icir, 3) + '</td>' +
+    '<td>' + fmtSigned(row.monotonicity, 2) + '</td>' +
+    '<td>' + fmtPctSigned(row.ls_ann_return, 1) + '</td>' +
+    '<td>' + (row.turnover != null ? Number(row.turnover).toFixed(3) : '—') + '</td>' +
+    '</tr>';
+
+  let tsHtml = '';
+  if (va.ts_metrics || tr.ts_metrics) {
+    const tTr = tr.ts_metrics || {};
+    const tVa = va.ts_metrics || {};
+    tsHtml =
+      '<div class="spanning-box mono" style="margin-bottom:10px; background:#F8F5EE;">' +
+      '<strong>TS 时序诊断</strong> · ' +
+      'Train [胜率 ' + (tTr.direction_win_rate != null ? tTr.direction_win_rate + '%' : '—') +
+      ' / 自相关 ' + (tTr.signal_autocorr != null ? tTr.signal_autocorr : '—') +
+      ' / 均持 ' + (tTr.avg_holding_days != null ? tTr.avg_holding_days + 'd' : '—') +
+      ' / Sharpe ' + (tTr.ts_sharpe != null ? tTr.ts_sharpe : '—') + '] · ' +
+      'Valid [<strong>胜率 ' + (tVa.direction_win_rate != null ? tVa.direction_win_rate + '%' : '—') + '</strong>' +
+      ' / 自相关 ' + (tVa.signal_autocorr != null ? tVa.signal_autocorr : '—') +
+      ' / <strong>均持 ' + (tVa.avg_holding_days != null ? tVa.avg_holding_days + 'd' : '—') + '</strong>' +
+      ' / <strong>TS Sharpe ' + (tVa.ts_sharpe != null ? tVa.ts_sharpe : '—') + '</strong>]' +
+      '</div>';
+  }
+
+  const spCorrTxt = sp.n_lib_factors > 0
+    ? (Number(sp.max_corr || 0).toFixed(3) + ' (' + escapeHtml(sp.max_corr_factor || '—') + ')')
+    : '0.000 (库内暂无基线因子)';
+  const spSummary = sp.n_lib_factors > 0
+    ? ('残差 ICIR <strong>' + fmtSigned(sp.resid_icir, 3) + '</strong> · 修正 <strong>t_stat_adj = ' + fmtSigned(sp.t_stat_adj, 2) + '</strong>')
+    : '将直接作为首条基线因子入库';
+
+  return (
+    '<div class="scorecard-wrap">' +
+    '<div class="lockbox-banner mono">' +
+    '<div><strong>[LOCKBOX 锁箱隔离]</strong> Train: ' + escapeHtml(trRange) + ' · Valid: ' + escapeHtml(vaRange) + ' · <span style="color:var(--accent-red);">隐藏 OOS: ' + escapeHtml(lbRange) + '</span></div>' +
+    '<div><span class="muted">标签: ' + escapeHtml(sc.label_name || 'y_5') + (sc.idio_label_name ? (' / ' + escapeHtml(sc.idio_label_name)) : '') + ' · </span><span class="verdict-badge ' + vCls + '">' + vText + '</span></div>' +
+    '</div>' +
+    '<table class="scorecard-table">' +
+    '<thead><tr><th>样本段</th><th>RankIC</th><th>Idio IC</th><th>ICIR</th><th>Idio ICIR</th><th>5分位单调性</th><th>多空年化</th><th>日均换手</th></tr></thead>' +
+    '<tbody>' + rowHtml('Train', tr) + rowHtml('Valid', va) + '</tbody>' +
+    '</table>' +
+    tsHtml +
+    '<div class="spanning-box mono">' +
+    '<div><strong>Rust Spanning 正交增量检定 (Valid 段)</strong> · 对照库因子数: <strong>' + (sp.n_lib_factors || 0) + '</strong> · 最高截面相关 max|ρ|: <strong>' + spCorrTxt + '</strong> · ' + spSummary + '</div>' +
+    (reasons.length ? ('<div class="muted" style="margin-top:4px; font-size:11.5px;">判定依据: ' + escapeHtml(reasons.join('；')) + '</div>') : '') +
+    '</div>' +
+    '</div>'
+  );
+}
+
 export function renderBackendProbeResult(res) {
   const area = document.getElementById('probeResultArea');
   if (!area) return;
@@ -326,6 +443,7 @@ export function renderBackendProbeResult(res) {
   const msTxt = res.elapsed_ms != null ? res.elapsed_ms.toFixed(1) + ' ms' : '—';
 
   const histSvg = renderProbeHistogramSvg(res.quantile_hist, covPct, msTxt);
+  const scorecardHtml = isOk ? renderScorecardHtml(res.scorecard) : '';
   const statusHtml = isOk
     ? '<span class="mono" style="color:var(--ok-green);font-weight:700;">[PASS] 静态探针与反未来函数审计通过 (' + msTxt + ')</span>'
     : '<span class="mono" style="color:var(--accent-red);font-weight:700;">[FAIL] ' + escapeHtml((res.errors || []).join('; ') || '探针校验未通过') + '</span>';
@@ -339,7 +457,8 @@ export function renderBackendProbeResult(res) {
     '<div><span class="muted" style="display:block;font-size:11px;">4级预热窗口 (expr/pp/total)</span><strong>' +
     (reqs.expression_lookback || 1) + ' / ' + (reqs.postprocess_lookback || 1) + ' / ' + (reqs.total_required_lookback || 1) + ' 日</strong></div>' +
     '</div>' +
-    histSvg;
+    histSvg +
+    scorecardHtml;
 }
 
 function renderOfflineProbeResult(code, isPy) {

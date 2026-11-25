@@ -214,7 +214,7 @@ class FuturesRiskModel:
         *,
         exec_clock: str = "default",
         min_obs: int = 8,
-        ridge: float = 1e-6,
+        ridge: float = 1e-2,
     ) -> FuturesRiskModel:
         """基于完整研究面板严格因果拟合 14 因子暴露、日度因子收益与特质残差。"""
         T, N = panel.shape
@@ -288,7 +288,13 @@ class FuturesRiskModel:
             active_secs = sec_weights > 1e-12
             n_active_sec = int(np.sum(active_secs))
 
-            h_mat = x_sub.T @ (w_reg[:, None] * x_sub) + float(ridge) * np.eye(n_factors)
+            # 小截面共线性防护：自适应岭回归仅惩罚风格与板块斜率，保留市场截距自由估计
+            eff_ridge = float(ridge) * max(
+                1.0, float(n_factors) / max(1.0, float(cnt) - float(n_factors))
+            )
+            diag_pen = np.full(n_factors, eff_ridge, dtype=np.float64)
+            diag_pen[0] = 1e-8
+            h_mat = x_sub.T @ (w_reg[:, None] * x_sub) + np.diag(diag_pen)
             rhs = x_sub.T @ (w_reg * y_sub)
 
             f_t = np.zeros(n_factors, dtype=np.float64)
@@ -310,13 +316,14 @@ class FuturesRiskModel:
 
             if not solved:
                 try:
-                    h_fallback = x_sub.T @ (w_reg[:, None] * x_sub) + max(
-                        float(ridge), 1e-3
-                    ) * np.eye(n_factors)
+                    diag_fb = np.full(n_factors, max(eff_ridge, 1e-2), dtype=np.float64)
+                    diag_fb[0] = 1e-8
+                    h_fallback = x_sub.T @ (w_reg[:, None] * x_sub) + np.diag(diag_fb)
                     f_t = np.linalg.solve(h_fallback, rhs)
                 except np.linalg.LinAlgError:
                     f_t = np.zeros(n_factors, dtype=np.float64)
 
+            f_t = np.clip(np.nan_to_num(f_t, nan=0.0, posinf=0.5, neginf=-0.5), -0.50, 0.50)
             factor_returns[t, :] = f_t
             specific_returns[t, valid] = y_sub - (x_sub @ f_t)
 
@@ -421,6 +428,7 @@ class FuturesRiskModel:
         slippage: np.ndarray,
         roll_cost: np.ndarray,
         equity: np.ndarray,
+        weight_basis: str = "target_weights",
     ) -> dict[str, Any]:
         """分解策略日度收益为 14 因子贡献 + 特质 Alpha + 手续费/滑点/换月成本。"""
         T, N = weights.shape
@@ -496,6 +504,7 @@ class FuturesRiskModel:
                 "ann_slippage_drag": round(cum_slip * ann, 6),
                 "ann_roll_cost_drag": round(cum_roll * ann, 6),
                 "ann_net": round(cum_net * ann, 6),
+                "attribution_weight_basis": str(weight_basis),
             },
             "cum_styles": {k: round(v, 6) for k, v in cum_styles.items()},
             "cum_sectors": {k: round(v, 6) for k, v in cum_sectors.items()},

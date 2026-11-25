@@ -491,3 +491,154 @@ def test_futures_closed_loop_all_11_api_routes(tmp_path: Path) -> None:
     )
     assert r_good.status_code == 200
     assert "ExportedFuturesStrategy" in r_good.json()["code"]
+
+
+def test_futures_p0_realized_attribution_and_regularized_wls(tmp_path: Path) -> None:
+    """P0-1: 验证 14 因子 WLS 自适应岭正则稳定性，以及 Stage 6 使用真实离散持仓权重归因。"""
+    panel = create_synthetic_futures_panel(n_days=90, seed=77)
+    rm = FuturesRiskModel.fit(panel)
+    assert np.all(np.isfinite(rm.factor_returns))
+    assert float(np.max(np.abs(rm.factor_returns))) <= 0.50 + 1e-12
+
+    svc = FactorWorkbenchService(
+        db_path=tmp_path / "wb_fut_p0_attr.sqlite",
+        runs_dir=tmp_path / "runs",
+        force_synthetic=True,
+        market="futures",
+    )
+    client = TestClient(create_app(svc))
+    bt_body = {
+        "data": {"target_label": "y_5", "exec_clock": "default", "use_synthetic": True},
+        "method": "direct",
+        "strategy_style": "cs",
+        "factors": [
+            {
+                "id": 1,
+                "name": "carry_cs",
+                "type": "expression",
+                "code": "cs_zscore(ry_ann)",
+                "postprocess": [],
+            }
+        ],
+        "positions": {
+            "mode": "rule",
+            "strategy_style": "cs",
+            "max_single_weight": 0.15,
+            "max_gross_leverage": 1.6,
+        },
+        "orders": {
+            "exec_clock": "default",
+            "initial_capital": 20_000_000,
+            "max_margin_ratio": 0.50,
+            "fee_mode": "flat",
+            "flat_fee_rate": 0.0003,
+        },
+    }
+    r_bt = client.post("/api/futures/closed-loop/backtest", json=bt_body)
+    assert r_bt.status_code == 200
+    bt = r_bt.json()
+    assert bt["attribution"]["summary"]["attribution_weight_basis"] == "realized_positions"
+
+
+def test_futures_p0_clock_liquidity_and_one_lot_filter() -> None:
+    """P0-2: 验证执行时钟 20 日有量率门槛与单手名义价值超限过滤严格剔除不可交易品种。"""
+    base = create_synthetic_futures_panel(n_days=60, seed=19)
+    T, N = base.shape
+    exec_vol = np.full((T, N), 500.0, dtype=np.float64, order="F")
+    exec_vol[:, 0] = 0.0  # 品种 0 在 session_open_30m 全程无成交量
+
+    settle_raw = np.full((T, N), 3000.0, dtype=np.float64, order="F")
+    mult = np.full((T, N), 10.0, dtype=np.float64, order="F")
+    mult[:, 1] = 50_000.0  # 品种 1 单手名义 = 1.5e8 >> 2e7 * 0.15 * 1.25
+
+    aux = dict(base.aux_fields)
+    aux["exec_volume_session_open"] = exec_vol
+    aux["settle_raw"] = settle_raw
+    aux["multiplier"] = mult
+
+    panel = Panel(
+        dates=base.dates,
+        symbols=list(base.symbols),
+        fields=dict(base.fields),
+        mask=base.mask,
+        labels=dict(base.labels),
+        aux_fields=aux,
+        meta=dict(base.meta),
+    )
+
+    scores = np.broadcast_to(np.linspace(-1.0, 1.0, N, dtype=np.float64), (T, N)).copy(order="F")
+    opt = FuturesPortfolioOptimizer(
+        FuturesOptimizerConfig(
+            mode="rule",
+            strategy_style="cs",
+            max_single_weight=0.15,
+            max_gross_leverage=1.5,
+            min_exec_volume_20d_rate=0.80,
+            min_lot_capital=20_000_000.0,
+        )
+    )
+    weights, meta = opt.build_weights(panel, scores, exec_clock="session_open_30m")
+    assert np.allclose(weights[:, 0], 0.0)
+    assert np.allclose(weights[:, 1], 0.0)
+    assert meta["filtered_illiquid_count"] > 0
+    assert meta["filtered_oversized_lot_count"] > 0
+
+
+def test_futures_p0_transparent_ml_lgbm_and_dl_rejection(tmp_path: Path) -> None:
+    """P0-4: 验证 Stage 3 DL 无预测表时拒绝静默线性降级，LightGBM 走真实树模型合成。"""
+    svc = FactorWorkbenchService(
+        db_path=tmp_path / "wb_fut_p0_ml.sqlite",
+        runs_dir=tmp_path / "runs",
+        force_synthetic=True,
+        market="futures",
+    )
+    client = TestClient(create_app(svc))
+    factors = [
+        {
+            "id": 1,
+            "name": "mom5",
+            "type": "expression",
+            "code": "ts_delta(close, 5) / delay(close, 5)",
+            "postprocess": [],
+        },
+        {
+            "id": 2,
+            "name": "carry_cs",
+            "type": "expression",
+            "code": "cs_zscore(ry_ann)",
+            "postprocess": [],
+        },
+    ]
+
+    r_dl = client.post(
+        "/api/futures/closed-loop/predictions",
+        json={
+            "data": {"target_label": "y_5", "exec_clock": "default", "use_synthetic": True},
+            "method": "dl",
+            "strategy_style": "cs",
+            "factors": factors,
+            "dl": {"arch": "st_attention", "pred_parquet": ""},
+        },
+    )
+    assert r_dl.status_code == 400
+    assert "run_dl.py" in str(r_dl.json())
+
+    r_ml = client.post(
+        "/api/futures/closed-loop/predictions",
+        json={
+            "data": {"target_label": "y_5", "exec_clock": "default", "use_synthetic": True},
+            "method": "ml",
+            "strategy_style": "cs",
+            "factors": factors,
+            "ml": {
+                "model": "LightGBM",
+                "target_label": "y_5",
+                "purge": "5 / 5",
+                "pred_parquet": "",
+            },
+        },
+    )
+    assert r_ml.status_code == 200
+    ml_json = r_ml.json()
+    assert "LightGBM" in ml_json["source"]
+    assert np.isfinite(ml_json["rank_ic"])

@@ -127,6 +127,21 @@ class FuturesProfile:
     def style_factors(self, panel: Panel) -> dict[str, np.ndarray]:
         return compute_futures_styles(panel)
 
+    def compute_idiosyncratic_labels(
+        self,
+        panel: Panel,
+        horizons: Sequence[int] = (5,),
+        exec_clock: str = "day_open_30m",
+    ) -> dict[str, np.ndarray]:
+        """严格因果拟合期货 14 因子风险模型并返回纯特质收益标签字典。"""
+        from factorlib.markets.futures.risk_model import FuturesRiskModel
+
+        eff_clock = exec_clock
+        if panel.meta.get("synthetic") and not panel.has_any_field("exec_vwap_day_open"):
+            eff_clock = "default"
+        rm = FuturesRiskModel.fit(panel, exec_clock=eff_clock)
+        return rm.compute_idiosyncratic_labels(horizons=tuple(int(h) for h in horizons))
+
     def default_postprocess(self) -> PostprocessSpec:
         return list(RECOMMENDED_POSTPROCESS_PRESETS["standard"])
 

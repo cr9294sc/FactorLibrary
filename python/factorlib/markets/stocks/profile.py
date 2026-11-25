@@ -749,3 +749,53 @@ class StocksProfile:
             except ConfigError:
                 return StockBarraConfig()
         return StockBarraConfig()
+
+    def compute_idiosyncratic_labels(
+        self,
+        panel: Panel,
+        horizons: Sequence[int] = (5,),
+        exec_clock: str = "vwap_open_30m",
+    ) -> dict[str, np.ndarray]:
+        """对齐返回 A 股 Barra 纯特质收益标签 (`y_idio_{h}`)；缺失 barra 面板时返回空字典。"""
+        del exec_clock
+        out: dict[str, np.ndarray] = {}
+        missing_cols: list[str] = []
+        for h in horizons:
+            col = f"y_idio_{int(h)}"
+            if col in panel.labels:
+                out[col] = np.asfortranarray(panel.labels[col], dtype=np.float64)
+            else:
+                missing_cols.append(col)
+        if not missing_cols:
+            return out
+
+        barra_labels_path = self.paths().derived_dir / "barra" / "labels.parquet"
+        if not barra_labels_path.exists():
+            return out
+
+        import polars as pl
+
+        schema_cols = set(pl.read_parquet_schema(barra_labels_path).keys())
+        keep_cols = [c for c in missing_cols if c in schema_cols]
+        if not keep_cols or "trading_date" not in schema_cols or "symbol" not in schema_cols:
+            return out
+
+        df = pl.read_parquet(barra_labels_path, columns=["trading_date", "symbol", *keep_cols])
+        T, N = panel.shape
+        d_map = {_normalize_date(d): i for i, d in enumerate(panel.dates)}
+        s_map = {_symbol_key(s): j for j, s in enumerate(panel.symbols)}
+        dates_col = [_normalize_date(v) for v in df["trading_date"].to_list()]
+        syms_col = [_symbol_key(v) for v in df["symbol"].to_list()]
+        r_idx = np.array([d_map.get(d, -1) for d in dates_col], dtype=np.int64)
+        c_idx = np.array([s_map.get(s, -1) for s in syms_col], dtype=np.int64)
+        keep = (r_idx >= 0) & (c_idx >= 0)
+        if not np.any(keep):
+            return out
+        r_valid = r_idx[keep]
+        c_valid = c_idx[keep]
+        for col in keep_cols:
+            vals = df[col].to_numpy()[keep].astype(np.float64, copy=False)
+            mat = np.full((T, N), np.nan, dtype=np.float64, order="F")
+            mat[r_valid, c_valid] = vals
+            out[col] = mat
+        return out

@@ -1158,8 +1158,12 @@ def load_stock_backtest_config(path: Path, root: Path | None = None) -> StockBac
 
     exec_kwargs = dict(exec_sec)
     invest_alias = exec_kwargs.pop("invest_ratio", None)
-    if "reserve_cash" not in exec_kwargs and invest_alias is not None:
-        exec_kwargs["reserve_cash"] = float(invest_alias)
+    cash_reserve_alias = exec_kwargs.pop("cash_reserve_ratio", None)
+    if "reserve_cash" not in exec_kwargs:
+        if invest_alias is not None:
+            exec_kwargs["reserve_cash"] = float(invest_alias)
+        elif cash_reserve_alias is not None:
+            exec_kwargs["reserve_cash"] = max(0.05, min(1.0, 1.0 - float(cash_reserve_alias)))
 
     return StockBacktestConfig(
         capital=CapitalConfig(**cap_sec),

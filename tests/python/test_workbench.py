@@ -15,6 +15,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+import pytest
 from factorlib.core.synthetic import (
     create_synthetic_futures_panel,
     create_synthetic_stocks_panel,
@@ -279,13 +280,34 @@ def test_workbench_fastapi_endpoints_and_async_subprocess(tmp_path: Path):
         assert client.get("/api/stocks/factors").json() == []
 
 
-def test_workbench_frontend_packaging_and_cli_args():
-    """验证前端 ES 模块静态资源已收编至 factorlib 包内且服务端 CLI 参数解析正常。"""
+def test_workbench_frontend_packaging_and_cli_args(tmp_path: Path):
+    """验证前端双市场 ES 模块静态资源打包、HTTP 200 可访问性、语法合法性及 CLI 参数解析。"""
+    import re
+    import shutil
+    import subprocess
+
     fdir = resolve_frontend_dir()
     assert fdir.is_dir()
     assert fdir.parent.name == "factorlib"
+
+    closed_loop_modules = (
+        "closed_loop/app.js",
+        "closed_loop/state.js",
+        "closed_loop/api.js",
+        "closed_loop/market_schema.js",
+        "closed_loop/stage1_data.js",
+        "closed_loop/stage2_factors.js",
+        "closed_loop/stage3_predictions.js",
+        "closed_loop/stage4_positions.js",
+        "closed_loop/stage5_orders.js",
+        "closed_loop/stage6_returns.js",
+        "closed_loop/export_modal.js",
+        "closed_loop/charts.js",
+    )
     for asset in (
         "index.html",
+        "styles/editorial.css",
+        *closed_loop_modules,
         "styles.css",
         "main.js",
         "api.js",
@@ -299,6 +321,53 @@ def test_workbench_frontend_packaging_and_cli_args():
         "pages/registry.js",
     ):
         assert (fdir / asset).is_file(), f"缺少前端资源 {asset}"
+
+    # 校验 ES 模块相对导入均带 .js 后缀且指向真实文件
+    import_re = re.compile(r"""(?:from|import)\s+['"](\.[^'"]+)['"]""")
+    for mod in closed_loop_modules:
+        mod_path = fdir / mod
+        src = mod_path.read_text(encoding="utf-8")
+        for rel in import_re.findall(src):
+            assert rel.endswith(".js"), f"{mod} 存在无 .js 后缀相对导入: {rel}"
+            resolved = (mod_path.parent / rel).resolve()
+            assert resolved.is_file(), f"{mod} 导入目标不存在: {rel}"
+
+    # 校验 FastAPI StaticFiles 返回 HTTP 200 及正确 MIME 类型
+    svc = FactorWorkbenchService(
+        db_path=tmp_path / "fe_check.sqlite",
+        runs_dir=tmp_path / "runs",
+        force_synthetic=True,
+        market="stocks",
+    )
+    app = create_app(svc)
+    client = TestClient(app)
+    r_idx = client.get("/")
+    assert r_idx.status_code == 200
+    assert '<script type="module" src="/closed_loop/app.js"></script>' in r_idx.text
+    assert 'href="/styles/editorial.css"' in r_idx.text
+
+    r_css = client.get("/styles/editorial.css")
+    assert r_css.status_code == 200
+    assert "text/css" in r_css.headers.get("content-type", "")
+
+    for mod in closed_loop_modules:
+        r_mod = client.get(f"/{mod}")
+        assert r_mod.status_code == 200, f"GET /{mod} 返回 {r_mod.status_code}"
+        ctype = r_mod.headers.get("content-type", "").lower()
+        assert "javascript" in ctype or "ecmascript" in ctype, f"/{mod} MIME 异常: {ctype}"
+
+    # 若环境具备 node，校验全部 ES 模块零语法错误
+    node_bin = shutil.which("node")
+    if node_bin:
+        for mod in closed_loop_modules:
+            proc = subprocess.run(
+                [node_bin, "--input-type=module", "--check"],
+                input=(fdir / mod).read_text(encoding="utf-8"),
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"{mod} ES 模块语法错误:\n{proc.stderr}"
 
     args = parse_args(
         [
@@ -685,10 +754,43 @@ class PatientRebalancer(StrategyBase):
     assert "input_signal_alignment: T_exec" in exp["backtest_yaml"]
     assert "--align T_exec" in exp["cli_command"]
     assert "invest_ratio: 0.9" in exp["backtest_yaml"]
-    assert "reserve_cash: 0.9  #" in exp["backtest_yaml"]
+    assert "cash_reserve_ratio: 0.1" in exp["backtest_yaml"]
+    assert "reserve_cash:" not in exp["backtest_yaml"]
+    assert "reserve_cash: 0.9" in exp["factorsim_config_yaml"]
     assert "--invest-ratio 0.9000" in exp["cli_command"]
     assert "optimization_mode: lp" in exp["backtest_yaml"]
     assert "hysteresis_band: 0.002" in exp["backtest_yaml"]
+
+    # 验证导出的 execution 段 (invest_ratio / cash_reserve_ratio) 可被 load_stock_backtest_config 无错回读
+    import yaml as _yaml
+    from factorlib.core.config import load_stock_backtest_config
+
+    parsed_bt = _yaml.safe_load(exp["backtest_yaml"])
+    assert parsed_bt["execution"]["invest_ratio"] == pytest.approx(0.9)
+    assert parsed_bt["execution"]["cash_reserve_ratio"] == pytest.approx(0.1)
+    assert "reserve_cash" not in parsed_bt["execution"]
+
+    bt_roundtrip_path = tmp_path / "exported_backtest.yaml"
+    bt_roundtrip_path.write_text(
+        _yaml.safe_dump(
+            {
+                "dataset": parsed_bt["dataset"],
+                "signal_bridge": parsed_bt["signal_bridge"],
+                "timeline": parsed_bt["timeline"],
+                "capital": parsed_bt["capital"],
+                "portfolio": {
+                    "mode": "quantile",
+                    "top_quantile": 0.1,
+                    "max_single_weight": 0.03,
+                },
+                "execution": parsed_bt["execution"],
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    bt_roundtrip = load_stock_backtest_config(bt_roundtrip_path, root=tmp_path)
+    assert bt_roundtrip.execution.reserve_cash == pytest.approx(0.9)
 
     # 5b. Stage 2 Probe API AST dependencies schema check (variables & functions)
     r_probe = client.post(
@@ -709,27 +811,49 @@ class PatientRebalancer(StrategyBase):
         for v in (probe_json.get("postprocess_dependencies") or {}).get("variables", [])
     )
 
-    # 6. BUG-07, BUG-09, BUG-10, BUG-11 + Probe AST / LP Cap / Export Hint structural checks
-    html = (resolve_frontend_dir() / "index.html").read_text(encoding="utf-8")
+    # 6. BUG-07, BUG-09, BUG-10, BUG-11 + Probe AST / LP Cap / Export Hint + M4 双市场模块回归检查
+    fdir = resolve_frontend_dir()
+    html = (fdir / "index.html").read_text(encoding="utf-8")
+    css = (fdir / "styles" / "editorial.css").read_text(encoding="utf-8")
+    js_all = "\n".join(
+        p.read_text(encoding="utf-8") for p in sorted((fdir / "closed_loop").glob("*.js"))
+    )
+    bundle = "\n".join([html, css, js_all])
+
     assert 'id="btnDownloadCsv" href="#" download="daily_equity.csv"' in html
-    assert "top: 64px;" in html
-    assert "toast-close" in html
+    assert "top: 64px;" in css
+    assert "toast-close" in bundle
     assert 'id="btnVerifyPanels"' in html
     assert 'id="cashModeSelect"' in html
     assert 'id="postab-custom"' in html
     assert 'id="optModeSelect"' in html
     assert 'id="hysteresisBandInput"' in html
-    assert "/api/stocks/closed-loop/backtest/start" in html
+    assert "backtest/start" in js_all
     assert 'id="customStrategyConfigStatus"' in html
-    assert "validateCustomStrategyConfigJson" in html
+    assert "validateCustomStrategyConfigJson" in bundle
     assert 'id="feeCardAsymmetric"' in html
     assert 'id="feeCardFlat"' in html
-    assert "selectFeeMode" in html
-    assert "deps.variables" in html
-    assert "deps.functions" in html
+    assert "selectFeeMode" in bundle
+    assert "deps.variables" in js_all
+    assert "deps.functions" in js_all
     assert 'id="lpCapAdviceBanner"' in html
-    assert "applyLpRecommendedCap" in html
+    assert "applyLpRecommendedCap" in bundle
     assert 'id="exportCashSemanticsHint"' in html
+
+    # M4 双市场与 4 项修复专项锚点
+    assert 'id="mktBtn-stocks"' in html
+    assert 'id="mktBtn-futures"' in html
+    assert "switchMarket" in bundle
+    assert "EventSource" in js_all
+    assert "formatProbeDependencies" in js_all
+    assert "initialPid" in js_all and "PID=" in js_all
+    assert 'id="lpSolveRiskBadge"' in html
+    assert 'id="lpBacktestRiskBadge"' in html
+    assert "0.12" in js_all
+    assert 'id="futVersionSelect"' in html
+    assert 'id="futSectorsContainer"' in html
+    assert 'id="futExecClockSelect"' in html
+    assert 'id="futSymbolContribCard"' in html
 
     # 7. Export custom strategy params & --mode custom_strategy CLI parity
     custom_exp_payload = {

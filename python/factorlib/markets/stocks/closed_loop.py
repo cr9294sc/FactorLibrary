@@ -1933,7 +1933,7 @@ class StocksClosedLoopController(ClosedLoopControllerBase):
                 else "vwap_open_30m",
                 "price_basis": ord_cfg.get("price_basis", "hfq"),
                 "invest_ratio": round(eff_invest_ratio, 4),
-                "reserve_cash": round(eff_invest_ratio, 4),
+                "cash_reserve_ratio": round(max(0.0, 1.0 - eff_invest_ratio), 6),
             },
         }
 
@@ -1956,12 +1956,6 @@ class StocksClosedLoopController(ClosedLoopControllerBase):
 
         backtest_yaml_str = yaml.safe_dump(
             bt_yaml_obj, allow_unicode=True, sort_keys=False, default_flow_style=False
-        )
-        cash_res_pct = (1.0 - float(eff_invest_ratio)) * 100.0
-        inv_pct = float(eff_invest_ratio) * 100.0
-        backtest_yaml_str = backtest_yaml_str.replace(
-            f"  reserve_cash: {round(eff_invest_ratio, 4)}\n",
-            f"  reserve_cash: {round(eff_invest_ratio, 4)}  # 沿用 factorsim 契约 (= invest_ratio，代表 {inv_pct:.1f}% 目标仓位 / {cash_res_pct:.1f}% 现金预留)\n",
         )
         fees_yaml_str = yaml.safe_dump(
             fees_yaml_obj, allow_unicode=True, sort_keys=False, default_flow_style=False
@@ -2018,13 +2012,18 @@ class StocksClosedLoopController(ClosedLoopControllerBase):
             "reserve_cash": eff_invest_ratio,
             "fee_rate": float(ord_cfg.get("flat_fee_rate") or 0.003),
         }
+        cash_res_val = round(max(0.0, 1.0 - eff_invest_ratio), 6)
+        fsim_header = (
+            f"# [factorsim 兼容视图] factorsim 的 reserve_cash={round(eff_invest_ratio, 4)} "
+            f"对应本平台 invest_ratio={round(eff_invest_ratio, 4)}（实际预留现金 cash_reserve_ratio={cash_res_val}）\n"
+        )
         custom_code_str = str(custom_cfg.get("code") or "").strip()
         if pos_mode == "custom" and custom_code_str:
             strategy_py_str = custom_code_str
             try:
                 resolved_params = resolve_strategy_params(strategy_dict, bt_backtest_raw)
                 fsim_cfg = render_factorsim_config(resolved_params, bt_backtest_raw)
-                fsim_cfg_yaml = yaml.safe_dump(
+                fsim_cfg_yaml = fsim_header + yaml.safe_dump(
                     fsim_cfg, allow_unicode=True, sort_keys=False, default_flow_style=False
                 )
             except Exception:
@@ -2034,7 +2033,7 @@ class StocksClosedLoopController(ClosedLoopControllerBase):
                 resolved_params = resolve_strategy_params(strategy_dict, bt_backtest_raw)
                 strategy_py_str = render_factorsim_strategy(resolved_params)
                 fsim_cfg = render_factorsim_config(resolved_params, bt_backtest_raw)
-                fsim_cfg_yaml = yaml.safe_dump(
+                fsim_cfg_yaml = fsim_header + yaml.safe_dump(
                     fsim_cfg, allow_unicode=True, sort_keys=False, default_flow_style=False
                 )
             except Exception as exc:

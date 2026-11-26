@@ -230,6 +230,7 @@ check_scripts() {
     python scripts/run_ml.py --help > /dev/null
     python scripts/run_backtest.py --help > /dev/null
     python scripts/run_futures_backtest.py --help > /dev/null
+    python scripts/run_futures_cta_research_suite.py --help > /dev/null
     python scripts/run_stocks_backtest.py --help > /dev/null
     python scripts/register_stocks_alpha_pool.py --help > /dev/null
     python scripts/run_stocks_research_suite.py --help > /dev/null

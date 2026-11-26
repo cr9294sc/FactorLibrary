@@ -36,8 +36,8 @@ flowchart LR
 ### 阶段 Checklist
 - [x] **Phase 0**：完成 `overfitting_audit.py`（DSR、CSCV/PBO、参数高原稳健性、Markdown/HTML SVG 报告）、`audit_overfitting.py` CLI 与单测，全量门禁通过。
 - [x] **Phase 1**：完成 A 股 4 大经济逻辑族因子池（40 候选→22 低相关入选 + 3 STGP 正交增量），在严格 OOS（2022–2026.11）完成 4 组实证实验（`S-Exp1` ~ `S-Exp4`）并归档至 [stocks_zz1000_enhancement_report.md](file:///home/cr9294/repos/FactorLibrary/docs/research/stocks_zz1000_enhancement_report.md)。
-- [ ] **Phase 2**：实现期货多周期趋势 CTA 与展期/仓单/会员拥挤度门控融合策略 `cta_strategies.py`，在严格 OOS（2022–2026.08）完成 4 组实证实验（`F-Exp1` ~ `F-Exp4`）并归档研究报告。
-- [ ] **Phase 3**：将真实 OOS 实证数字回填至简历 STAR 模板与面试拷打 Q&A 手册，完成端到端可复现校验。
+- [x] **Phase 2**：实现期货多周期趋势 CTA 与展期/仓单/会员拥挤度门控融合策略 [cta_strategies.py](file:///home/cr9294/repos/FactorLibrary/python/factorlib/markets/futures/cta_strategies.py)，在严格 OOS（2022–2026.08）完成 4 组实证实验（`F-Exp1` ~ `F-Exp4`）并归档至 [futures_cta_research_report.md](file:///home/cr9294/repos/FactorLibrary/docs/research/futures_cta_research_report.md)。
+- [x] **Phase 3**：将真实 OOS 实证数字回填至简历 STAR 模板与面试拷打 Q&A 手册，完成端到端可复现校验。
 
 ---
 
@@ -101,21 +101,21 @@ flowchart LR
 
 ---
 
-## 六、可落地简历 STAR 模板（实跑后回填 `[待实跑回填]`）
+## 六、可落地简历 STAR 模板（已完成双市场真实 OOS 实跑回填）
 
-### 模板 A：A 股量化研究方向（指数增强 / 多因子 / AI Quant，已完成实跑回填，详见 [stocks_zz1000_enhancement_report.md](file:///home/cr9294/repos/FactorLibrary/docs/research/stocks_zz1000_enhancement_report.md)）
+### 模板 A：A 股量化研究方向（指数增强 / 多因子 / AI Quant，详见 [stocks_zz1000_enhancement_report.md](file:///home/cr9294/repos/FactorLibrary/docs/research/stocks_zz1000_enhancement_report.md)）
 
 **量化研究实习生｜A 股中低频多因子与 Barra 指数增强策略研究**
 - **逻辑因子体系与正交挖掘**：基于全 A 2016–2026 日频量价、估值及笔均成交微结构数据（`num_trades`、`avg_trade_size`），构建筹码微结构、量价背离、波动偏度与估值交互 4 大逻辑因子族共 `40` 个基础因子；严格样本内去重筛选（`max|ρ| < 0.60`）结合多岛 STGP（评估 `320` 棵树）与 Rust Spanning 正交检验新增 `3` 个正交增量因子（如 `ts_cov(close_hfq, turnover_rate, 10)`，OOS Spanning `t = 8.94–10.69`，DSR `100%`），沉淀 `25` 个有效特征（22 手工入选池平均 OOS 特质 RankIC `+0.0391`、ICIR `0.646`，最高 `1.075`）。
 - **特质收益标签与非线性合成消融**：针对总收益预测隐含风格暴露的问题，构造基于 Barra CNE5 的纯特质收益标签（`y_idio_5`），在 Purged Walk-Forward 框架下系统对比 Ridge、LightGBM 与 PyTorch GRU / ST-Attention（日内截面 IC + 换手差分联合 Loss）；仅切换至特质标签即令 LightGBM 的 2022–2026 Lockbox OOS 特质 RankIC 从 `+0.0501` 跃升至 `+0.0763`（`+52%`）、日换手降 `28%` 且 `SIZE` 隐性暴露归零，四模型集成（树模型与神经网络截面相关仅 `0.63–0.67`）将 OOS 总/特质 RankIC 进一步推升至 `+0.0648 / +0.0821`（ICIR `0.978`，日换手 `0.194`）。
 - **Barra 凸优化指增与极端行情风控归因**：基于 Barra 42 因子低秩协方差与 MOSEK 凸优化器构建中证 1000（及中证 500 对照）指增组合，嵌入非对称换手惩罚与实盘微结构撮合（T+1、100 股整手、开盘 30m VWAP、涨跌停/停牌阻断）；对比玩具级 Top-10% 等权（年化换手 `79.9x`、成本吞噬 `-9.01%/yr` 致费后超额 `-2.86%`、超额最大回撤 `38.47%`），Barra QP 将换手压缩 `81%` 至 `15.4x`，2022–2026 样本外费后年化超额达 `+5.02%`、信息比率 `0.83`、跟踪误差 `6.03%`、超额最大回撤收敛至 `11.42%`（2× 佣金滑点压测仍录得 `+2.37%`），并通过 **2024.01–02 微盘流动性危机** 42 因子归因证实静态 Barra 约束已将 `SIZE` 风格拖累压缩 `84%`（`-4.12% → -0.66%`），同时客观证伪启发式 `DynamicRiskGuard` 在震荡修复期造成的过度防守损耗（`+4.22%`, IR `0.64`）。
 
-### 模板 B：商品期货量化研究方向（中低频 CTA / 多策略）
+### 模板 B：商品期货量化研究方向（中低频 CTA / 多策略，详见 [futures_cta_research_report.md](file:///home/cr9294/repos/FactorLibrary/docs/research/futures_cta_research_report.md)）
 
 **量化研究实习生｜商品期货中低频时序 CTA 与另类持仓信号研究**
-- **研报复现证伪与持仓信号泛化**：基于 2010–2026 全市场 97 品种交易所席位龙虎榜数据，因果构造 18 个投机席位拥挤度与多空阵营一致性特征；通过 Lockbox OOS 与 CSCV/PBO 审计揭示传统研报“逐品种查表配置”存在严重样本外衰减（PBO 达 `[F-Exp1:pbo_report]`），将其重构为按资产大类统一、连续仓位映射的泛化信号，将过拟合概率 PBO 压降至 `[F-Exp1:pbo_gen]` 并显著降低换手。
-- **多周期趋势 CTA 与基本面/微结构过滤融合**：搭建覆盖 7 大板块的多周期趋势 CTA 基线（波动率倒数定仓 + 动态目标波动率），结合期限结构展期（Carry）、仓单库存变化与分钟线微结构（夜盘/日盘跳空、上下行半方差）设计趋势门控过滤与拥挤度反身性止盈；与席位一致性子策略做低相关风险平价组合（相关系数 `[F-Exp2:corr]`），2022–2026.08 样本外费后 Sharpe 由 `[F-Exp2:sharpe_base]` 提升至 `[F-Exp2:sharpe_final]`、Calmar 达 `[F-Exp2:calmar]`、最大回撤收敛至 `[F-Exp2:mdd]`。
-- **实盘撮合失真审计与 14 因子风险归因**：定位并修正传统 CTA 回测中静态乘数、夜盘/日盘时钟错位及换月单边市跨合约虚假 PnL 漏洞，量化换月与滑点摩擦对名义 Sharpe 的 `[F-Exp3:sharpe_gap]` 损耗并设计换月平滑缓冲；结合自研因果 14 因子期货风险模型完成收益归因，证实收益分散于多板块风险溢价与特质择时而非单一板块集中押注。
+- **研报复现证伪与持仓信号泛化**：基于 2010–2026 全市场 97 品种交易所席位龙虎榜数据，因果构造 18 个投机席位拥挤度与多空阵营一致性特征；通过 Lockbox OOS 与 CSCV/PBO 审计揭示传统研报“逐品种查表配置”（`report_composite`）仅在 2019–2021 窗口表现突出而存在严重样本外衰减（CSCV 过拟合概率 PBO 达 `20.7%`、OOS 亏损概率 `88.0%`、IS→OOS 退化斜率 `-0.717`、DSR 仅 `6.5%`），据此抛弃高频强反转查表，将其重构为跨品种统一的慢速净持仓流向连续分位泛化信号（`M4`），在 Train/Valid/OOS 三段分别取得 `+0.72 / +1.25 / +0.51` Sharpe（OOS 最大回撤 `3.35%`），将 PBO 压降至 `14.6%`、`DSR` 提升至 `98.5%`（参数高原稳健比 `0.849`）并将年化换手降低 `39%`（`27.5x → 16.7x`）。
+- **多周期趋势 CTA 与基本面/微结构过滤融合**：搭建覆盖 7 大板块的多周期无跳空链式趋势 CTA 基线（TSMOM/EMA/Donchian + 波动率倒数定仓），结合期限结构展期（Carry）与仓单库存变化在样本内将趋势 Sharpe 从 `+1.11 / +0.84` 推升至 `+1.35 / +1.08`，并叠加席位拥挤度反身性与分钟微结构过滤（与泛化持仓信号保持 `-0.119` 负相关）；按 Valid 最优 `55% / 45%` 比例融合并配板块风险预算与 Ledoit-Wolf 收缩目标波动率，将 `2022–2026.08` 震荡市样本外费后 Sharpe 由纯趋势基线 `-0.09` 提升至 `+0.281`（无换月缓冲 `+0.390`、Calmar `0.10`、年化 `+1.85%`、基准相关度仅 `+0.093`，参数网格高原稳健比 `0.833` 且 `100%` 网格正 Sharpe，低相关融合静态回撤由 `7.74%` 收敛至 `3.91%`）。
+- **实盘撮合失真审计与 14 因子风险归因**：定位并修正传统 CTA 回测中静态乘数、夜盘/日盘时钟错位及换月 `is_roll=0` 跨合约虚假跳空漏洞（对照组审计显示粗糙回测与严格日盘 30m VWAP 撮合存在 `-0.637` 的 Sharpe 失真并低估保证金逾半）；引入因果换月缓冲降低 `23%` 换手（`121.2x → 93.0x`）与 `88 bps/yr` 成本拖累（并经 2×/3× 滑点费率压测确认 `93x` 换手框架下的容量边界）；结合自研因果 14 因子期货风险模型完成加性归因（闭合误差 `1.7e-18`），证实累计毛收益（`+20.52%`）主要来源于跨板块 `MOMENTUM (+113.01%)` 与 `POSITIONING (+37.97%)` 风险溢价（国债 `+3.17%` 与金融 `+0.55%` 对冲商品震荡），且保证金峰值 `40.9%` 严守 `< 50%` 风控红线。
 
 ---
 

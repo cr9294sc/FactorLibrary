@@ -231,6 +231,8 @@ check_scripts() {
     python scripts/run_backtest.py --help > /dev/null
     python scripts/run_futures_backtest.py --help > /dev/null
     python scripts/run_stocks_backtest.py --help > /dev/null
+    python scripts/register_stocks_alpha_pool.py --help > /dev/null
+    python scripts/run_stocks_research_suite.py --help > /dev/null
     python scripts/run_pipeline.py --help > /dev/null
     python scripts/catalog.py --help > /dev/null
     python scripts/run_web.py --help > /dev/null

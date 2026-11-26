@@ -30,6 +30,7 @@ from factorlib.markets.stocks.ares_bridge import (
 )
 from factorlib.markets.stocks.barra import (
     BarraRiskModelStore,
+    attribute_barra_portfolio_returns,
     compute_constrained_wls_idiosyncratic_returns,
     estimate_dynamic_specific_variance,
 )
@@ -591,3 +592,97 @@ def test_rq_auto_attaches_barra_risk_view_and_cli_backtest(tmp_path: Path) -> No
     assert "bridge_audit" in metrics
     assert metrics["bridge_audit"]["date_overlap_count"] > 0
     assert (out_dir / "report.html").exists()
+
+
+def test_barra_portfolio_attribution_identity_causality_and_slice() -> None:
+    """验证 Barra 42 因子主动收益归因的恒等式闭合、零前视性与区间切片能力。"""
+    rng = np.random.default_rng(77)
+    T, N = 20, 12
+    dates = np.array([date(2024, 1, 2 + i) for i in range(T)], dtype="datetime64[D]")
+    symbols = [f"0000{i:02d}" for i in range(N)]
+
+    style_names = ("BETA", "SIZE", "RESVOL")
+    ind_codes = ("1", "2", "3")
+    factors = style_names + ("country",) + ind_codes
+
+    fields: dict[str, np.ndarray] = {
+        "barra_industry": np.asfortranarray(np.tile(np.array([1.0, 2.0, 3.0] * 4), (T, 1))),
+    }
+    for s in style_names:
+        fields[f"barra_{s.lower()}"] = np.asfortranarray(rng.normal(0.0, 1.0, size=(T, N)))
+
+    panel = Panel(
+        dates=dates,
+        symbols=symbols,
+        fields=fields,
+        mask=np.ones((T, N), dtype=bool, order="F"),
+        labels={},
+        aux_fields={},
+        meta={"market": "stocks"},
+    )
+
+    fr_dates = np.array([str(d) for d in dates])
+    fr_mat = rng.normal(0.0, 0.005, size=(T, len(factors)))
+    store = BarraRiskModelStore(
+        store_dir=Path("."),
+        meta={},
+        factors=factors,
+        style_factors=style_names,
+        factor_ret_dates=fr_dates,
+        factor_returns=fr_mat,
+        cov_dates=fr_dates,
+        factor_cov=np.zeros((T, len(factors), len(factors)), dtype=np.float64),
+    )
+
+    w_port = rng.dirichlet(np.ones(N), size=T)
+    w_bench = rng.dirichlet(np.ones(N), size=T)
+    r_port = rng.normal(0.0005, 0.01, size=T)
+    r_bench = rng.normal(0.0002, 0.01, size=T)
+    cost = rng.uniform(0.0, 0.0005, size=T)
+
+    attr = attribute_barra_portfolio_returns(
+        w_port, w_bench, panel, store, r_port, r_bench, cost_drag=cost
+    )
+
+    # 1. 逐日与全区间恒等式闭合误差 < 1e-12
+    reconstructed = (
+        attr.daily_country_contrib
+        + sum(attr.daily_style_contrib[s] for s in style_names)
+        + attr.daily_industry_contrib
+        + attr.daily_specific_alpha
+        - attr.daily_cost_drag
+    )
+    np.testing.assert_allclose(reconstructed, attr.daily_active_return, atol=1e-12)
+
+    sub = attr.slice_period("2024-01-05", "2024-01-12")
+    assert sub["n_days"] == 8
+    assert abs(sub["residual_identity_err"]) < 1e-12
+
+    # 2. 因果性校验: 篡改 t > 10 的未来数据不应影响 t <= 10 的任何归因
+    w_port_p = w_port.copy()
+    w_port_p[11:, :] = 0.0
+    fr_mat_p = fr_mat.copy()
+    fr_mat_p[11:, :] = 0.25
+    store_p = BarraRiskModelStore(
+        store_dir=Path("."),
+        meta={},
+        factors=factors,
+        style_factors=style_names,
+        factor_ret_dates=fr_dates,
+        factor_returns=fr_mat_p,
+        cov_dates=fr_dates,
+        factor_cov=store.factor_cov,
+    )
+    attr_p = attribute_barra_portfolio_returns(
+        w_port_p, w_bench, panel, store_p, r_port, r_bench, cost_drag=cost
+    )
+    np.testing.assert_allclose(
+        attr.daily_style_contrib["SIZE"][:11],
+        attr_p.daily_style_contrib["SIZE"][:11],
+        atol=1e-15,
+    )
+    np.testing.assert_allclose(
+        attr.daily_specific_alpha[:11],
+        attr_p.daily_specific_alpha[:11],
+        atol=1e-15,
+    )

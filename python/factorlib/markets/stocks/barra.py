@@ -656,3 +656,222 @@ def estimate_dynamic_specific_variance(
         spec_var[t, :] = spec_var[t, :] * vra_mult
 
     return spec_var
+
+
+@dataclass(frozen=True)
+class BarraAttributionResult:
+    """严格因果 Barra 42 因子主动收益与成本归因分解结果。
+
+    满足逐日及累计加性恒等式::
+
+        active_return = country + style_total + industry_total + specific_alpha - cost_drag
+    """
+
+    dates: tuple[str, ...]
+    factor_names: tuple[str, ...]
+    style_factors: tuple[str, ...]
+    daily_active_return: np.ndarray
+    daily_style_contrib: dict[str, np.ndarray]
+    daily_industry_contrib: np.ndarray
+    daily_country_contrib: np.ndarray
+    daily_cost_drag: np.ndarray
+    daily_specific_alpha: np.ndarray
+    daily_active_style_exposure: dict[str, np.ndarray]
+    mean_active_style_exposure: dict[str, float]
+    summary_cum: dict[str, float]
+
+    def slice_period(self, start_date: str, end_date: str) -> dict[str, Any]:
+        """切片指定日期区间 ``[start_date, end_date]`` 的累计 Barra 因子归因拆解。"""
+        s_iso = _to_iso_date(start_date)
+        e_iso = _to_iso_date(end_date)
+        idx = np.array(
+            [i for i, d in enumerate(self.dates) if s_iso <= d <= e_iso],
+            dtype=np.int64,
+        )
+        if idx.size == 0:
+            raise ValueError(f"归因切片 [{s_iso}, {e_iso}] 内无有效交易日")
+
+        style_sums = {
+            s: float(np.nansum(self.daily_style_contrib[s][idx])) for s in self.style_factors
+        }
+        style_total = float(sum(style_sums.values()))
+        ind_sum = float(np.nansum(self.daily_industry_contrib[idx]))
+        ctry_sum = float(np.nansum(self.daily_country_contrib[idx]))
+        cost_sum = float(np.nansum(self.daily_cost_drag[idx]))
+        spec_sum = float(np.nansum(self.daily_specific_alpha[idx]))
+        act_sum = float(np.nansum(self.daily_active_return[idx]))
+        mean_exp = {
+            s: float(np.nanmean(self.daily_active_style_exposure[s][idx]))
+            for s in self.style_factors
+        }
+        return {
+            "start_date": self.dates[int(idx[0])],
+            "end_date": self.dates[int(idx[-1])],
+            "n_days": int(idx.size),
+            "active_return_sum": act_sum,
+            "style_total": style_total,
+            "style_details": style_sums,
+            "industry_total": ind_sum,
+            "country": ctry_sum,
+            "transaction_cost": cost_sum,
+            "specific_alpha": spec_sum,
+            "mean_active_style_exposure": mean_exp,
+            "residual_identity_err": float(
+                act_sum - (ctry_sum + style_total + ind_sum + spec_sum - cost_sum)
+            ),
+        }
+
+
+def attribute_barra_portfolio_returns(
+    weights: np.ndarray,
+    benchmark_weights: np.ndarray | None,
+    barra_panel: Any,
+    risk_store: BarraRiskModelStore,
+    portfolio_returns: np.ndarray,
+    benchmark_returns: np.ndarray | None = None,
+    *,
+    cost_drag: np.ndarray | None = None,
+) -> BarraAttributionResult:
+    """对股票组合执行严格因果的 Barra 42 因子（国家+10风格+31行业+成本+特质Alpha）归因。
+
+    第 ``t`` 日因子收益贡献仅使用 ``t-1`` 日组合主动权重与 ``t-1`` 日 Barra 暴露，
+    第 ``0`` 日因无前一日持仓而将因子归因置 ``0``，保证零前视且加性恒等式严格闭合。
+    """
+    w_port = np.asarray(weights, dtype=np.float64)
+    T, N = w_port.shape
+    if benchmark_weights is None:
+        w_bench = np.zeros((T, N), dtype=np.float64)
+    else:
+        w_bench = np.asarray(benchmark_weights, dtype=np.float64)
+        if w_bench.shape != (T, N):
+            raise ValueError(f"benchmark_weights 形状 {w_bench.shape} 必须与 weights {(T, N)} 一致")
+
+    r_port = np.nan_to_num(np.asarray(portfolio_returns, dtype=np.float64).ravel(), nan=0.0)
+    if r_port.size != T:
+        raise ValueError(f"portfolio_returns 长度 {r_port.size} 与 T={T} 不一致")
+    if benchmark_returns is None:
+        r_bench = np.zeros(T, dtype=np.float64)
+    else:
+        r_bench = np.nan_to_num(np.asarray(benchmark_returns, dtype=np.float64).ravel(), nan=0.0)
+        if r_bench.size != T:
+            raise ValueError(f"benchmark_returns 长度 {r_bench.size} 与 T={T} 不一致")
+
+    if cost_drag is None:
+        c_drag = np.zeros(T, dtype=np.float64)
+    else:
+        c_drag = np.nan_to_num(np.asarray(cost_drag, dtype=np.float64).ravel(), nan=0.0)
+        if c_drag.size != T:
+            raise ValueError(f"cost_drag 长度 {c_drag.size} 与 T={T} 不一致")
+
+    dates_tuple = tuple(_to_iso_date(d) for d in barra_panel.dates)
+    fr_aligned = np.nan_to_num(risk_store.align_factor_returns(barra_panel.dates), nan=0.0)
+    factor_to_col = {name: i for i, name in enumerate(risk_store.factors)}
+
+    w_act = np.nan_to_num(w_port, nan=0.0) - np.nan_to_num(w_bench, nan=0.0)
+    active_ret = r_port - r_bench
+
+    # 1. 解析风格暴露矩阵与逐日风格贡献
+    style_names = tuple(str(s) for s in risk_store.style_factors)
+    daily_style_contrib: dict[str, np.ndarray] = {}
+    daily_style_exp: dict[str, np.ndarray] = {}
+    style_total_daily = np.zeros(T, dtype=np.float64)
+
+    for s in style_names:
+        field_key = f"barra_{s.lower()}"
+        if barra_panel.has_any_field(field_key):
+            exp_mat = np.nan_to_num(
+                np.asarray(barra_panel.get_any_field(field_key), dtype=np.float64), nan=0.0
+            )
+        elif barra_panel.has_any_field(s):
+            exp_mat = np.nan_to_num(
+                np.asarray(barra_panel.get_any_field(s), dtype=np.float64), nan=0.0
+            )
+        else:
+            exp_mat = np.zeros((T, N), dtype=np.float64)
+
+        exp_t = np.zeros(T, dtype=np.float64)
+        if T > 1:
+            exp_t[1:] = np.sum(w_act[:-1, :] * exp_mat[:-1, :], axis=1)
+
+        col_idx = factor_to_col.get(s)
+        f_s = fr_aligned[:, col_idx] if col_idx is not None else np.zeros(T, dtype=np.float64)
+        contrib_s = np.zeros(T, dtype=np.float64)
+        if T > 1:
+            contrib_s[1:] = exp_t[1:] * f_s[1:]
+
+        daily_style_exp[s] = exp_t
+        daily_style_contrib[s] = contrib_s
+        style_total_daily += contrib_s
+
+    # 2. 国家因子贡献
+    ctry_col = factor_to_col.get("country")
+    ctry_contrib = np.zeros(T, dtype=np.float64)
+    if ctry_col is not None and T > 1:
+        exp_ctry = np.sum(w_act[:-1, :], axis=1)
+        ctry_contrib[1:] = exp_ctry * fr_aligned[1:, ctry_col]
+
+    # 3. 31 行业因子合计贡献
+    ind_field = None
+    for cand in ("barra_industry", "industry_code", "sector"):
+        if barra_panel.has_any_field(cand):
+            ind_field = np.asarray(barra_panel.get_any_field(cand), dtype=np.float64)
+            break
+
+    ind_contrib = np.zeros(T, dtype=np.float64)
+    ind_cols: list[tuple[int, int]] = []
+    for col_i, f_name in enumerate(risk_store.factors):
+        if f_name == "country" or f_name in style_names:
+            continue
+        try:
+            ind_cols.append((int(f_name), col_i))
+        except ValueError:
+            continue
+
+    if ind_field is not None and ind_cols and T > 1:
+        ind_code_to_col = dict(ind_cols)
+        max_code = max(ind_code_to_col.keys())
+        ind_int = np.rint(np.where(np.isfinite(ind_field), ind_field, -1.0)).astype(np.int64)
+        for t in range(1, T):
+            codes_prev = ind_int[t - 1, :]
+            valid_c = (codes_prev >= 0) & (codes_prev <= max_code)
+            if not np.any(valid_c):
+                continue
+            exp_by_code = np.bincount(
+                codes_prev[valid_c],
+                weights=w_act[t - 1, valid_c],
+                minlength=max_code + 1,
+            )
+            c_t = 0.0
+            for code_val, f_col in ind_cols:
+                c_t += float(exp_by_code[code_val]) * float(fr_aligned[t, f_col])
+            ind_contrib[t] = c_t
+
+    # 4. 特质 Alpha 残差（严格闭合恒等式）
+    spec_alpha = active_ret - (ctry_contrib + style_total_daily + ind_contrib) + c_drag
+
+    mean_exp = {s: float(np.mean(daily_style_exp[s][1:])) if T > 1 else 0.0 for s in style_names}
+    summary_cum: dict[str, float] = {
+        "active_return": float(np.sum(active_ret)),
+        "style_total": float(np.sum(style_total_daily)),
+        "industry_total": float(np.sum(ind_contrib)),
+        "country": float(np.sum(ctry_contrib)),
+        "transaction_cost": float(np.sum(c_drag)),
+        "specific_alpha": float(np.sum(spec_alpha)),
+    }
+    for s in style_names:
+        summary_cum[f"style_{s}"] = float(np.sum(daily_style_contrib[s]))
+
+    return BarraAttributionResult(
+        dates=dates_tuple,
+        factor_names=tuple(risk_store.factors),
+        style_factors=style_names,
+        daily_active_return=active_ret,
+        daily_style_contrib=daily_style_contrib,
+        daily_industry_contrib=ind_contrib,
+        daily_country_contrib=ctry_contrib,
+        daily_cost_drag=c_drag,
+        daily_specific_alpha=spec_alpha,
+        daily_active_style_exposure=daily_style_exp,
+        mean_active_style_exposure=mean_exp,
+        summary_cum=summary_cum,
+    )

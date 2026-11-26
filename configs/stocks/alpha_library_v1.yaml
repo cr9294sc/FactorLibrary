@@ -1,0 +1,224 @@
+version: "v1"
+market: "stocks"
+dataset: "rq"
+target_label: "y_idio_5"
+default_postprocess: "baseUniMask,trdMask,dropNewStock:120,MAD:3,indNeut:sector,riskNeutMulti:SIZE+SIZENL+RESVOL+LIQUIDTY,zScore"
+
+families:
+  microstructure_chips: "机构/散户筹码与笔均成交微结构族"
+  volume_price_intraday: "量价背离与日内振幅结构族"
+  volatility_tail: "波动率偏度与尾部风险族"
+  valuation_interaction: "估值-量价交互族"
+
+factors:
+  # ============================================================================
+  # 1. 机构/散户筹码与笔均成交微结构族 (10)
+  # ============================================================================
+  - name: "ms_avg_trade_size_mom_20"
+    family: "microstructure_chips"
+    rationale: "笔均成交额短长期比值，刻画大资金/机构吸筹动量"
+    expression: "cs_zscore(div(ts_mean(avg_trade_size, 5), addc(ts_mean(avg_trade_size, 20), 1e-6)))"
+
+  - name: "ms_avg_trade_size_ret_corr_20"
+    family: "microstructure_chips"
+    rationale: "笔均成交额与收益同步相关性，识别主力资金拉升效率"
+    expression: "ts_corr(slog(avg_trade_size), c2c_ret, 20)"
+
+  - name: "ms_trades_turnover_divergence_20"
+    family: "microstructure_chips"
+    rationale: "成交笔数增速与换手率增速剪刀差，识别散户涌入 vs 大单集中"
+    expression: "sub(cs_zscore(div(ts_mean(num_trades, 5), addc(ts_mean(num_trades, 20), 1e-6))), cs_zscore(div(ts_mean(turnover_rate, 5), addc(ts_mean(turnover_rate, 20), 1e-6))))"
+
+  - name: "ms_avg_trade_size_z60"
+    family: "microstructure_chips"
+    rationale: "笔均成交额相对过去60日均值的时序标准化突破"
+    expression: "ts_zscore(slog(avg_trade_size), 60)"
+
+  - name: "ms_smart_money_intra_20"
+    family: "microstructure_chips"
+    rationale: "笔均大单强度加权的日内收益，刻画聪明钱日内定价方向"
+    expression: "ts_mean(mul(cs_zscore(slog(avg_trade_size)), daily_derived_returns_intra), 20)"
+
+  - name: "ms_low_turnover_stability_20"
+    family: "microstructure_chips"
+    rationale: "对数换手率均值反转，捕获筹码锁定度高的低拥挤标的"
+    expression: "neg(ts_mean(slog(addc(turnover_rate, 1e-4)), 20))"
+
+  - name: "ms_turnover_shock_rev_20"
+    family: "microstructure_chips"
+    rationale: "短期放量换手脉冲反转（5日/60日换手比），规避短期情绪过热"
+    expression: "neg(div(ts_mean(turnover_rate, 5), addc(ts_mean(turnover_rate, 60), 1e-6)))"
+
+  - name: "ms_turnover_vol_20"
+    family: "microstructure_chips"
+    rationale: "对数换手率波动率负向因子，刻画成交结构稳定性（STR 稳健换手）"
+    expression: "neg(ts_std(slog(addc(turnover_rate, 1e-4)), 20))"
+
+  - name: "ms_trades_per_cap_20"
+    family: "microstructure_chips"
+    rationale: "单位流通市值成交笔数，度量散户交易拥挤度惩罚"
+    expression: "neg(ts_mean(div(num_trades, addc(circ_mv, 1.0)), 20))"
+
+  - name: "ms_big_order_downside_20"
+    family: "microstructure_chips"
+    rationale: "大单成交在低波动日的分布相关性，识别机构逢低稳定承接"
+    expression: "ts_corr(slog(avg_trade_size), neg(abs(c2c_ret)), 20)"
+
+  # ============================================================================
+  # 2. 量价背离与日内振幅结构族 (12)
+  # ============================================================================
+  - name: "vp_close_amount_corr_20"
+    family: "volume_price_intraday"
+    rationale: "20日收盘价与对数成交额负相关，识别缩量上涨与放量滞涨反转"
+    expression: "neg(ts_corr(close_hfq, log_amount, 20))"
+
+  - name: "vp_ret_vol_corr_20"
+    family: "volume_price_intraday"
+    rationale: "日收益与对数成交量负相关（量价背离反转）"
+    expression: "neg(ts_corr(c2c_ret, slog(addc(volume, 1.0)), 20))"
+
+  - name: "vp_rev_5d"
+    family: "volume_price_intraday"
+    rationale: "5日短期超跌反转"
+    expression: "neg(ts_sum(c2c_ret, 5))"
+
+  - name: "vp_rev_20d"
+    family: "volume_price_intraday"
+    rationale: "20日月度价格反转"
+    expression: "neg(ts_sum(c2c_ret, 20))"
+
+  - name: "vp_overnight_vs_intraday_20"
+    family: "volume_price_intraday"
+    rationale: "隔夜跳空累计收益减日内累计收益剪刀差（A股机构隔夜vs散户日内异象）"
+    expression: "sub(ts_sum(sub(c2c_ret, daily_derived_returns_intra), 20), ts_sum(daily_derived_returns_intra, 20))"
+
+  - name: "vp_vwap_close_bias_10"
+    family: "volume_price_intraday"
+    rationale: "收盘价相对当日均价偏离反转，捕获尾盘拉升回吐"
+    expression: "neg(ts_mean(div(sub(close_hfq, vwap_adj), addc(vwap_adj, 1e-6)), 10))"
+
+  - name: "vp_upper_lower_shadow_20"
+    family: "volume_price_intraday"
+    rationale: "下影线减去上影线的日内支撑/抛压净强度"
+    expression: "ts_mean(div(sub(sub(min2(open_adj, close_hfq), low_adj), sub(high_adj, max2(open_adj, close_hfq))), addc(sub(high_adj, low_adj), 1e-4)), 20)"
+
+  - name: "vp_amihud_illiq_20"
+    family: "volume_price_intraday"
+    rationale: "Amihud 非流动性因子，度量单位成交额引致的价格冲击"
+    expression: "ts_mean(div(abs(c2c_ret), addc(amount, 1.0)), 20)"
+
+  - name: "vp_amihud_chg_20"
+    family: "volume_price_intraday"
+    rationale: "非流动性改善率（近期流动性提升信号）"
+    expression: "neg(div(ts_mean(div(abs(c2c_ret), addc(amount, 1.0)), 5), addc(ts_mean(div(abs(c2c_ret), addc(amount, 1.0)), 20), 1e-12)))"
+
+  - name: "vp_intraday_range_20"
+    family: "volume_price_intraday"
+    rationale: "日内振幅均值负向因子，过滤高分歧高振幅标"
+    expression: "neg(ts_mean(div(sub(high_adj, low_adj), addc(close_hfq, 1e-6)), 20))"
+
+  - name: "vp_close_pos_in_range_10"
+    family: "volume_price_intraday"
+    rationale: "收盘在高低振幅区间位置均值反转，捕获日内推高过热均值回归"
+    expression: "neg(ts_mean(div(sub(close_hfq, low_adj), addc(sub(high_adj, low_adj), 1e-4)), 10))"
+
+  - name: "vp_amount_weighted_rev_15"
+    family: "volume_price_intraday"
+    rationale: "成交额加权线性衰减反转，强化放量冲高后的反转效应"
+    expression: "neg(ts_decay_linear(mul(c2c_ret, div(amount, addc(ts_mean(amount, 20), 1.0))), 15))"
+
+  # ============================================================================
+  # 3. 波动率偏度与尾部风险族 (10)
+  # ============================================================================
+  - name: "vt_realized_vol_20"
+    family: "volatility_tail"
+    rationale: "20日已实现波动率低波异象"
+    expression: "neg(ts_std(c2c_ret, 20))"
+
+  - name: "vt_realized_vol_60"
+    family: "volatility_tail"
+    rationale: "60日中期低波异象"
+    expression: "neg(ts_std(c2c_ret, 60))"
+
+  - name: "vt_vol_ratio_5_60"
+    family: "volatility_tail"
+    rationale: "短长期波动率剪刀差负向因子，识别波动率突发放大风险"
+    expression: "neg(div(ts_std(c2c_ret, 5), addc(ts_std(c2c_ret, 60), 1e-6)))"
+
+  - name: "vt_return_skew_20"
+    family: "volatility_tail"
+    rationale: "20日收益率偏度反转（规避正偏度博彩偏好 Lottery Demand 溢价透支）"
+    expression: "neg(ts_skew(c2c_ret, 20))"
+
+  - name: "vt_return_kurt_20"
+    family: "volatility_tail"
+    rationale: "20日收益率峰度负向因子，规避肥尾极端跳跃标"
+    expression: "neg(ts_kurt(c2c_ret, 20))"
+
+  - name: "vt_max_ret_20"
+    family: "volatility_tail"
+    rationale: "Bali MAX 效应：惩罚过去20日最大单日涨幅（博彩需求过热）"
+    expression: "neg(ts_max(c2c_ret, 20))"
+
+  - name: "vt_min_ret_20"
+    family: "volatility_tail"
+    rationale: "下行尾部最大回撤韧性（过去20日最小单日收益越大越优）"
+    expression: "ts_min(c2c_ret, 20)"
+
+  - name: "vt_downside_upside_asym_20"
+    family: "volatility_tail"
+    rationale: "下行半方差波动减上行半方差波动，识别上行脉冲泡沫或超跌补偿"
+    expression: "sub(ts_std(relu(neg(c2c_ret)), 20), ts_std(relu(c2c_ret), 20))"
+
+  - name: "vt_price_vol_combo_20"
+    family: "volatility_tail"
+    rationale: "经典低波+量价负相关双复合基准因子 (对标 Volume_Price_2_H5_2 核心逻辑)"
+    expression: "neg(add(cs_zscore(ts_std(c2c_ret, 20)), cs_zscore(ts_corr(close_hfq, log_amount, 20))))"
+
+  - name: "vt_high_low_vol_ratio_20"
+    family: "volatility_tail"
+    rationale: "Parkinson 高低振幅波动率稳定性负向因子"
+    expression: "neg(ts_std(slog(div(high_adj, addc(low_adj, 1e-6))), 20))"
+
+  # ============================================================================
+  # 4. 估值-量价交互族 (8)
+  # ============================================================================
+  - name: "val_ep_ttm"
+    family: "valuation_interaction"
+    rationale: "截尾盈利收益率 E/P (TTM)，规避亏损/高估值泡沫"
+    expression: "where(gt_const(pe_ratio_ttm, 1.0), inv(pe_ratio_ttm), mulc(pe_ratio_ttm, 0.0))"
+
+  - name: "val_bp_lf"
+    family: "valuation_interaction"
+    rationale: "截尾账面市值比 B/P (LF)，基本面价值锚"
+    expression: "where(gt_const(pb_ratio_lf, 0.1), inv(pb_ratio_lf), mulc(pb_ratio_lf, 0.0))"
+
+  - name: "val_sp_ttm"
+    family: "valuation_interaction"
+    rationale: "截尾市销率倒数 S/P (TTM)，营收支撑价值因子"
+    expression: "where(gt_const(ps_ratio_ttm, 0.1), inv(ps_ratio_ttm), mulc(ps_ratio_ttm, 0.0))"
+
+  - name: "val_bp_low_turnover_20"
+    family: "valuation_interaction"
+    rationale: "低估值叠加低换手质量复合（价值冷门股修复）"
+    expression: "add(cs_zscore(where(gt_const(pb_ratio_lf, 0.1), inv(pb_ratio_lf), mulc(pb_ratio_lf, 0.0))), neg(cs_zscore(ts_mean(slog(addc(turnover_rate, 1e-4)), 20))))"
+
+  - name: "val_ep_rev_20"
+    family: "valuation_interaction"
+    rationale: "高E/P估值保护下的月度超跌反转（基本面护城河反转）"
+    expression: "mul(cs_pct_rank(where(gt_const(pe_ratio_ttm, 1.0), inv(pe_ratio_ttm), mulc(pe_ratio_ttm, 0.0))), neg(cs_zscore(ts_sum(c2c_ret, 20))))"
+
+  - name: "val_sp_low_vol_20"
+    family: "valuation_interaction"
+    rationale: "高营收价值叠加低波动防御复合"
+    expression: "add(cs_zscore(where(gt_const(ps_ratio_ttm, 0.1), inv(ps_ratio_ttm), mulc(ps_ratio_ttm, 0.0))), neg(cs_zscore(ts_std(c2c_ret, 20))))"
+
+  - name: "val_bp_change_60"
+    family: "valuation_interaction"
+    rationale: "60日B/P相对均值扩张度，捕获净资产稳增或价格相对基本面超调"
+    expression: "div(where(gt_const(pb_ratio_lf, 0.1), inv(pb_ratio_lf), mulc(pb_ratio_lf, 0.0)), addc(ts_mean(where(gt_const(pb_ratio_lf, 0.1), inv(pb_ratio_lf), mulc(pb_ratio_lf, 0.0)), 60), 1e-6))"
+
+  - name: "val_ep_big_order_20"
+    family: "valuation_interaction"
+    rationale: "低估值叠加笔均大单流入，捕获机构价值发现共振"
+    expression: "add(cs_zscore(where(gt_const(pe_ratio_ttm, 1.0), inv(pe_ratio_ttm), mulc(pe_ratio_ttm, 0.0))), cs_zscore(div(ts_mean(avg_trade_size, 5), addc(ts_mean(avg_trade_size, 20), 1e-6))))"

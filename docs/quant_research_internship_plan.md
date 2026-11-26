@@ -34,8 +34,8 @@ flowchart LR
 ```
 
 ### 阶段 Checklist
-- [ ] **Phase 0**：完成 `overfitting_audit.py`（DSR、CSCV/PBO、参数高原稳健性、Markdown/HTML SVG 报告）、`audit_overfitting.py` CLI 与单测，全量门禁通过。
-- [ ] **Phase 1**：构建 A 股 4 大经济逻辑族因子池（35–45 个）+ STGP 正交增量，在严格 OOS（2022–2026）完成 4 组实证实验（`S-Exp1` ~ `S-Exp4`）并归档研究报告。
+- [x] **Phase 0**：完成 `overfitting_audit.py`（DSR、CSCV/PBO、参数高原稳健性、Markdown/HTML SVG 报告）、`audit_overfitting.py` CLI 与单测，全量门禁通过。
+- [x] **Phase 1**：完成 A 股 4 大经济逻辑族因子池（40 候选→22 低相关入选 + 3 STGP 正交增量），在严格 OOS（2022–2026.11）完成 4 组实证实验（`S-Exp1` ~ `S-Exp4`）并归档至 [stocks_zz1000_enhancement_report.md](file:///home/cr9294/repos/FactorLibrary/docs/research/stocks_zz1000_enhancement_report.md)。
 - [ ] **Phase 2**：实现期货多周期趋势 CTA 与展期/仓单/会员拥挤度门控融合策略 `cta_strategies.py`，在严格 OOS（2022–2026.08）完成 4 组实证实验（`F-Exp1` ~ `F-Exp4`）并归档研究报告。
 - [ ] **Phase 3**：将真实 OOS 实证数字回填至简历 STAR 模板与面试拷打 Q&A 手册，完成端到端可复现校验。
 
@@ -103,12 +103,12 @@ flowchart LR
 
 ## 六、可落地简历 STAR 模板（实跑后回填 `[待实跑回填]`）
 
-### 模板 A：A 股量化研究方向（指数增强 / 多因子 / AI Quant）
+### 模板 A：A 股量化研究方向（指数增强 / 多因子 / AI Quant，已完成实跑回填，详见 [stocks_zz1000_enhancement_report.md](file:///home/cr9294/repos/FactorLibrary/docs/research/stocks_zz1000_enhancement_report.md)）
 
 **量化研究实习生｜A 股中低频多因子与 Barra 指数增强策略研究**
-- **逻辑因子体系与正交挖掘**：基于全 A 2016–2026 日频量价、估值及笔均成交微结构数据（`num_trades`、`avg_trade_size`），构建筹码微结构、量价背离、波动偏度与估值交互 4 大逻辑因子族共 `[S-Exp1:N_raw]` 个基础因子；结合多岛 STGP 与 Rust Spanning 正交检验做增量挖掘，经 Barra 42 因子中性化与 DSR/PBO 多重检验审计后沉淀 `[S-Exp1:N_pool]` 个低相关（`\|corr\| < 0.6`）有效因子，单因子平均特质 RankIC 达 `[S-Exp1:mean_idio_ic]`、ICIR `[S-Exp1:mean_idio_icir]`。
-- **特质收益标签与非线性合成消融**：针对总收益预测隐含风格暴露的问题，构造基于 Barra CNE5 的纯特质收益标签（`y_idio_5`），在 Purged Walk-Forward 框架下系统对比 Ridge、LightGBM 与 PyTorch 时序/截面网络（日内截面 IC + 换手差分联合 Loss）；2022–2026 Lockbox OOS 特质 RankIC 由 `[S-Exp2:ic_base]` 提升至 `[S-Exp2:ic_ens]`，集成后 ICIR 提升 `[S-Exp2:icir_gain]` 且日均换手下降 `[S-Exp2:to_drop]`。
-- **Barra 凸优化指增与极端行情风控归因**：基于 Barra 42 因子低秩协方差与 MOSEK 凸优化器构建中证 1000（及中证 500 对照）指增组合，嵌入非对称换手惩罚与实盘微结构撮合（T+1、100 股整手、开盘 30m VWAP、涨跌停/停牌阻断）；针对 **2024 年初微盘流动性危机** 做 42 因子归因定位 `SIZE/SIZENL/LIQUIDTY` 回撤源并引入动态风控守卫，将危机期超额最大回撤从 `[S-Exp4:mdd_raw]` 收敛至 `[S-Exp4:mdd_guard]`，2022–2026 样本外费后年化超额 `[S-Exp3:excess_ret]`、信息比率 `[S-Exp3:ir]`、年化换手 `[S-Exp3:turnover]` 倍。
+- **逻辑因子体系与正交挖掘**：基于全 A 2016–2026 日频量价、估值及笔均成交微结构数据（`num_trades`、`avg_trade_size`），构建筹码微结构、量价背离、波动偏度与估值交互 4 大逻辑因子族共 `40` 个基础因子；严格样本内去重筛选（`max|ρ| < 0.60`）结合多岛 STGP（评估 `320` 棵树）与 Rust Spanning 正交检验新增 `3` 个正交增量因子（如 `ts_cov(close_hfq, turnover_rate, 10)`，OOS Spanning `t = 8.94–10.69`，DSR `100%`），沉淀 `25` 个有效特征（22 手工入选池平均 OOS 特质 RankIC `+0.0391`、ICIR `0.646`，最高 `1.075`）。
+- **特质收益标签与非线性合成消融**：针对总收益预测隐含风格暴露的问题，构造基于 Barra CNE5 的纯特质收益标签（`y_idio_5`），在 Purged Walk-Forward 框架下系统对比 Ridge、LightGBM 与 PyTorch GRU / ST-Attention（日内截面 IC + 换手差分联合 Loss）；仅切换至特质标签即令 LightGBM 的 2022–2026 Lockbox OOS 特质 RankIC 从 `+0.0501` 跃升至 `+0.0763`（`+52%`）、日换手降 `28%` 且 `SIZE` 隐性暴露归零，四模型集成（树模型与神经网络截面相关仅 `0.63–0.67`）将 OOS 总/特质 RankIC 进一步推升至 `+0.0648 / +0.0821`（ICIR `0.978`，日换手 `0.194`）。
+- **Barra 凸优化指增与极端行情风控归因**：基于 Barra 42 因子低秩协方差与 MOSEK 凸优化器构建中证 1000（及中证 500 对照）指增组合，嵌入非对称换手惩罚与实盘微结构撮合（T+1、100 股整手、开盘 30m VWAP、涨跌停/停牌阻断）；对比玩具级 Top-10% 等权（年化换手 `79.9x`、成本吞噬 `-9.01%/yr` 致费后超额 `-2.86%`、超额最大回撤 `38.47%`），Barra QP 将换手压缩 `81%` 至 `15.4x`，2022–2026 样本外费后年化超额达 `+5.02%`、信息比率 `0.83`、跟踪误差 `6.03%`、超额最大回撤收敛至 `11.42%`（2× 佣金滑点压测仍录得 `+2.37%`），并通过 **2024.01–02 微盘流动性危机** 42 因子归因证实静态 Barra 约束已将 `SIZE` 风格拖累压缩 `84%`（`-4.12% → -0.66%`），同时客观证伪启发式 `DynamicRiskGuard` 在震荡修复期造成的过度防守损耗（`+4.22%`, IR `0.64`）。
 
 ### 模板 B：商品期货量化研究方向（中低频 CTA / 多策略）
 

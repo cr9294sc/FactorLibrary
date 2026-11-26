@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import numpy as np
-from scipy.stats import spearmanr
+from scipy.stats import rankdata, spearmanr
 from sklearn.linear_model import Ridge, RidgeCV
 
 
@@ -85,19 +85,48 @@ class RollingICIRModel:
                 corr, _ = spearmanr(X[:, k], y)
                 icirs[k] = float(corr) if not np.isnan(corr) else 0.0
         else:
-            unique_dates = np.unique(date_indices)
-            daily_ics = [[] for _ in range(self.n_features_)]
+            d_arr = np.asarray(date_indices)
+            if len(d_arr) > 1 and not bool(np.all(d_arr[1:] >= d_arr[:-1])):
+                order = np.argsort(d_arr, kind="mergesort")
+                d_sorted = d_arr[order]
+                X_sorted = X[order]
+                y_sorted = y[order]
+            else:
+                d_sorted = d_arr
+                X_sorted = X
+                y_sorted = y
 
-            for d in unique_dates:
-                d_mask = date_indices == d
-                if np.sum(d_mask) < self.min_names_per_day:
+            _, starts, counts = np.unique(d_sorted, return_index=True, return_counts=True)
+            daily_ics: list[list[float]] = [[] for _ in range(self.n_features_)]
+
+            for st, cnt in zip(starts.tolist(), counts.tolist(), strict=True):
+                if cnt < self.min_names_per_day:
                     continue
-                y_sub = y[d_mask]
-                for k in range(self.n_features_):
-                    x_sub = X[d_mask, k]
-                    corr, _ = spearmanr(x_sub, y_sub)
-                    if not np.isnan(corr):
-                        daily_ics[k].append(float(corr))
+                x_sub = X_sorted[st : st + cnt]
+                y_sub = y_sorted[st : st + cnt]
+                if np.all(np.isfinite(x_sub)) and np.all(np.isfinite(y_sub)):
+                    ry = rankdata(y_sub, method="average")
+                    dy = ry - float(np.mean(ry))
+                    norm_y = float(np.linalg.norm(dy))
+                    if norm_y <= 1e-12:
+                        continue
+                    rx = rankdata(x_sub, axis=0, method="average")
+                    dx = rx - np.mean(rx, axis=0, keepdims=True)
+                    norms_x = np.linalg.norm(dx, axis=0)
+                    denom = norms_x * norm_y
+                    valid_k = norms_x > 1e-12
+                    if np.any(valid_k):
+                        corrs = (dy @ dx[:, valid_k]) / denom[valid_k]
+                        for k_idx, c_val in zip(
+                            np.flatnonzero(valid_k).tolist(), corrs.tolist(), strict=True
+                        ):
+                            if np.isfinite(c_val):
+                                daily_ics[k_idx].append(float(c_val))
+                else:
+                    for k in range(self.n_features_):
+                        corr, _ = spearmanr(x_sub[:, k], y_sub, nan_policy="omit")
+                        if not np.isnan(corr):
+                            daily_ics[k].append(float(corr))
 
             icirs = np.zeros(self.n_features_, dtype=np.float64)
             for k in range(self.n_features_):
@@ -153,18 +182,42 @@ class RidgeModel:
     def _select_alpha_on_val(
         self, X: np.ndarray, y: np.ndarray, X_val: np.ndarray, y_val: np.ndarray
     ) -> tuple[Ridge, float]:
+        n_tr, n_feat = X.shape
+        X64 = np.asarray(X, dtype=np.float64)
+        y64 = np.asarray(y, dtype=np.float64)
+        Xv64 = np.asarray(X_val, dtype=np.float64)
+        yv64 = np.asarray(y_val, dtype=np.float64)
+
+        if self.fit_intercept and n_tr > 0:
+            mu_x = np.mean(X64, axis=0)
+            mu_y = float(np.mean(y64))
+            gram = (X64.T @ X64) - float(n_tr) * np.outer(mu_x, mu_x)
+            rhs = (X64.T @ y64) - float(n_tr) * mu_x * mu_y
+        else:
+            mu_x = np.zeros(n_feat, dtype=np.float64)
+            mu_y = 0.0
+            gram = X64.T @ X64
+            rhs = X64.T @ y64
+
         best_mse = float("inf")
-        best_model: Ridge | None = None
         best_alpha = float(self.alphas[0])
+        eye_k = np.eye(n_feat, dtype=np.float64)
         for alpha in self.alphas:
-            cand = Ridge(alpha=float(alpha), fit_intercept=self.fit_intercept)
-            cand.fit(X, y)
-            mse = float(np.mean((cand.predict(X_val) - y_val) ** 2))
+            a_val = float(alpha)
+            mat = gram + a_val * eye_k
+            try:
+                w = np.linalg.solve(mat, rhs)
+            except np.linalg.LinAlgError:
+                w, *_ = np.linalg.lstsq(mat, rhs, rcond=None)
+            intercept = (mu_y - float(np.dot(mu_x, w))) if self.fit_intercept else 0.0
+            pred_val = Xv64 @ w + intercept
+            mse = float(np.mean((pred_val - yv64) ** 2))
             if mse < best_mse:
                 best_mse = mse
-                best_model = cand
-                best_alpha = float(alpha)
-        assert best_model is not None
+                best_alpha = a_val
+
+        best_model = Ridge(alpha=best_alpha, fit_intercept=self.fit_intercept)
+        best_model.fit(X64, y64)
         return best_model, best_alpha
 
     def _select_alpha_date_blocked(

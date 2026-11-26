@@ -224,6 +224,7 @@ check_scripts() {
     python scripts/build_panel.py --help > /dev/null
     python scripts/build_stocks_lb_barra.py --help > /dev/null
     python scripts/audit_data.py --help > /dev/null
+    python scripts/audit_overfitting.py --help > /dev/null
     python scripts/init_seed_factors.py --help > /dev/null
     python scripts/run_gp.py --help > /dev/null
     python scripts/run_ml.py --help > /dev/null

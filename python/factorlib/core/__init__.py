@@ -22,6 +22,22 @@ from factorlib.core.extensions import (
     resolve_extension_pack,
     save_extension_pack,
 )
+from factorlib.core.overfitting_audit import (
+    CSCVResult,
+    DSRResult,
+    OverfittingAuditReport,
+    ParameterSensitivityResult,
+    analyze_parameter_sensitivity,
+    compute_cscv_pbo,
+    compute_dsr,
+    compute_dsr_from_matrix,
+    compute_psr,
+    estimate_effective_trials,
+    expected_max_sharpe,
+    render_overfitting_audit_html,
+    render_overfitting_audit_markdown,
+    run_overfitting_audit,
+)
 from factorlib.core.panel import Panel
 from factorlib.core.probe import (
     FactorDefinition,
@@ -92,4 +108,18 @@ __all__ = [
     "FactorWorkbenchService",
     "create_synthetic_futures_panel",
     "AUTHORING_TEMPLATES",
+    "DSRResult",
+    "CSCVResult",
+    "ParameterSensitivityResult",
+    "OverfittingAuditReport",
+    "compute_psr",
+    "expected_max_sharpe",
+    "estimate_effective_trials",
+    "compute_dsr",
+    "compute_dsr_from_matrix",
+    "compute_cscv_pbo",
+    "analyze_parameter_sensitivity",
+    "run_overfitting_audit",
+    "render_overfitting_audit_markdown",
+    "render_overfitting_audit_html",
 ]

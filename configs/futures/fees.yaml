@@ -1,0 +1,913 @@
+# FactorLibrary 期货全品种合约规格与基准费率表 (覆盖全部 97 个期货品种)
+# 说明:
+#   - 运行期回测优先读取研究面板逐合约、逐日动态计算的 multiplier / prev_multiplier / margin_rate 矩阵;
+#   - 本配置提供全部 97 个品种的标准手续费率 (rate 按成交额 / fixed 按手固定元)、最小变动价位 tick_size、
+#     默认滑点 tick 数 (slip_ticks) 及动态矩阵缺失时的缺省 multiplier / margin_rate 兜底。
+
+default:
+  fee_type: "rate"
+  open: 0.00005
+  close: 0.00005
+  close_today: 0.00005
+  tick_size: 1.0
+  slip_ticks: 1
+  multiplier: 10.0
+  margin_rate: 0.10
+
+products:
+  # ==========================================================================
+  # 1. 上期所 (SHFE) — 20 品种
+  # ==========================================================================
+  RB:
+    fee_type: "rate"
+    open: 0.0001
+    close: 0.0001
+    close_today: 0.0001
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.09
+  HC:
+    fee_type: "rate"
+    open: 0.0001
+    close: 0.0001
+    close_today: 0.0001
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.09
+  SS:
+    fee_type: "fixed"
+    open: 2.0
+    close: 2.0
+    close_today: 2.0
+    tick_size: 5.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.07
+  WR:
+    fee_type: "rate"
+    open: 0.00004
+    close: 0.00004
+    close_today: 0.00004
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.09
+  CU:
+    fee_type: "rate"
+    open: 0.00005
+    close: 0.00005
+    close_today: 0.0001
+    tick_size: 10.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.10
+  AL:
+    fee_type: "rate"
+    open: 0.00003
+    close: 0.00003
+    close_today: 0.00003
+    tick_size: 5.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.09
+  ZN:
+    fee_type: "rate"
+    open: 0.00003
+    close: 0.00003
+    close_today: 0.00003
+    tick_size: 5.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.09
+  PB:
+    fee_type: "rate"
+    open: 0.00004
+    close: 0.00004
+    close_today: 0.00004
+    tick_size: 5.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.09
+  NI:
+    fee_type: "fixed"
+    open: 3.0
+    close: 3.0
+    close_today: 3.0
+    tick_size: 10.0
+    slip_ticks: 1
+    multiplier: 1.0
+    margin_rate: 0.10
+  SN:
+    fee_type: "fixed"
+    open: 3.0
+    close: 3.0
+    close_today: 3.0
+    tick_size: 10.0
+    slip_ticks: 1
+    multiplier: 1.0
+    margin_rate: 0.13
+  AO:
+    fee_type: "rate"
+    open: 0.0001
+    close: 0.0001
+    close_today: 0.0001
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 20.0
+    margin_rate: 0.09
+  AD:
+    fee_type: "rate"
+    open: 0.0001
+    close: 0.0001
+    close_today: 0.0001
+    tick_size: 5.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.07
+  AU:
+    fee_type: "fixed"
+    open: 10.0
+    close: 10.0
+    close_today: 0.0
+    tick_size: 0.02
+    slip_ticks: 1
+    multiplier: 1000.0
+    margin_rate: 0.08
+  AG:
+    fee_type: "rate"
+    open: 0.00005
+    close: 0.00005
+    close_today: 0.00005
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 15.0
+    margin_rate: 0.12
+  FU:
+    fee_type: "rate"
+    open: 0.00005
+    close: 0.00005
+    close_today: 0.00005
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.16
+  BU:
+    fee_type: "rate"
+    open: 0.0001
+    close: 0.0001
+    close_today: 0.0001
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.12
+  RU:
+    fee_type: "rate"
+    open: 0.000045
+    close: 0.000045
+    close_today: 0.000045
+    tick_size: 5.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.10
+  BR:
+    fee_type: "rate"
+    open: 0.00002
+    close: 0.00002
+    close_today: 0.00002
+    tick_size: 5.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.12
+  SP:
+    fee_type: "rate"
+    open: 0.00005
+    close: 0.00005
+    close_today: 0.00005
+    tick_size: 2.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.07
+  OP:
+    fee_type: "rate"
+    open: 0.00005
+    close: 0.00005
+    close_today: 0.00005
+    tick_size: 2.0
+    slip_ticks: 1
+    multiplier: 40.0
+    margin_rate: 0.07
+
+  # ==========================================================================
+  # 2. 上期能源 (INE) — 5 品种
+  # ==========================================================================
+  SC:
+    fee_type: "fixed"
+    open: 20.0
+    close: 20.0
+    close_today: 20.0
+    tick_size: 0.1
+    slip_ticks: 1
+    multiplier: 1000.0
+    margin_rate: 0.16
+  LU:
+    fee_type: "rate"
+    open: 0.00001
+    close: 0.00001
+    close_today: 0.00001
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.16
+  NR:
+    fee_type: "fixed"
+    open: 3.0
+    close: 3.0
+    close_today: 3.0
+    tick_size: 5.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.09
+  BC:
+    fee_type: "rate"
+    open: 0.00001
+    close: 0.00001
+    close_today: 0.00001
+    tick_size: 10.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.09
+  EC:
+    fee_type: "rate"
+    open: 0.0006
+    close: 0.0006
+    close_today: 0.0012
+    tick_size: 0.1
+    slip_ticks: 1
+    multiplier: 50.0
+    margin_rate: 0.17
+
+  # ==========================================================================
+  # 3. 大商所 (DCE) — 25 品种
+  # ==========================================================================
+  I:
+    fee_type: "rate"
+    open: 0.0001
+    close: 0.0001
+    close_today: 0.0001
+    tick_size: 0.5
+    slip_ticks: 1
+    multiplier: 100.0
+    margin_rate: 0.11
+  J:
+    fee_type: "rate"
+    open: 0.00014
+    close: 0.00014
+    close_today: 0.00014
+    tick_size: 0.5
+    slip_ticks: 1
+    multiplier: 100.0
+    margin_rate: 0.12
+  JM:
+    fee_type: "rate"
+    open: 0.00014
+    close: 0.00014
+    close_today: 0.00014
+    tick_size: 0.5
+    slip_ticks: 1
+    multiplier: 60.0
+    margin_rate: 0.12
+  A:
+    fee_type: "fixed"
+    open: 2.0
+    close: 2.0
+    close_today: 2.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.07
+  B:
+    fee_type: "fixed"
+    open: 1.0
+    close: 1.0
+    close_today: 1.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.07
+  M:
+    fee_type: "fixed"
+    open: 1.5
+    close: 1.5
+    close_today: 1.5
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.08
+  Y:
+    fee_type: "fixed"
+    open: 2.5
+    close: 2.5
+    close_today: 2.5
+    tick_size: 2.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.08
+  P:
+    fee_type: "fixed"
+    open: 2.5
+    close: 2.5
+    close_today: 2.5
+    tick_size: 2.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.08
+  C:
+    fee_type: "fixed"
+    open: 1.2
+    close: 1.2
+    close_today: 1.2
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.07
+  CS:
+    fee_type: "fixed"
+    open: 1.5
+    close: 1.5
+    close_today: 1.5
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.06
+  JD:
+    fee_type: "rate"
+    open: 0.00015
+    close: 0.00015
+    close_today: 0.00015
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.11
+  LH:
+    fee_type: "rate"
+    open: 0.0001
+    close: 0.0001
+    close_today: 0.0002
+    tick_size: 5.0
+    slip_ticks: 1
+    multiplier: 16.0
+    margin_rate: 0.08
+  RR:
+    fee_type: "fixed"
+    open: 1.0
+    close: 1.0
+    close_today: 1.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.06
+  LG:
+    fee_type: "rate"
+    open: 0.0001
+    close: 0.0001
+    close_today: 0.0001
+    tick_size: 0.5
+    slip_ticks: 1
+    multiplier: 90.0
+    margin_rate: 0.06
+  L:
+    fee_type: "fixed"
+    open: 1.0
+    close: 1.0
+    close_today: 1.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.07
+  PP:
+    fee_type: "rate"
+    open: 0.00006
+    close: 0.00006
+    close_today: 0.00006
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.09
+  V:
+    fee_type: "fixed"
+    open: 1.0
+    close: 1.0
+    close_today: 1.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.07
+  L_F:
+    fee_type: "fixed"
+    open: 1.0
+    close: 1.0
+    close_today: 1.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.07
+  PP_F:
+    fee_type: "rate"
+    open: 0.00006
+    close: 0.00006
+    close_today: 0.00006
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.07
+  V_F:
+    fee_type: "fixed"
+    open: 1.0
+    close: 1.0
+    close_today: 1.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.07
+  EG:
+    fee_type: "fixed"
+    open: 3.0
+    close: 3.0
+    close_today: 3.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.07
+  EB:
+    fee_type: "fixed"
+    open: 3.0
+    close: 3.0
+    close_today: 3.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.07
+  PG:
+    fee_type: "fixed"
+    open: 6.0
+    close: 6.0
+    close_today: 6.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 20.0
+    margin_rate: 0.07
+  BZ:
+    fee_type: "rate"
+    open: 0.0001
+    close: 0.0001
+    close_today: 0.0001
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 30.0
+    margin_rate: 0.07
+  BB:
+    fee_type: "rate"
+    open: 0.0001
+    close: 0.0001
+    close_today: 0.0001
+    tick_size: 0.05
+    slip_ticks: 1
+    multiplier: 500.0
+    margin_rate: 0.08
+  FB:
+    fee_type: "rate"
+    open: 0.0001
+    close: 0.0001
+    close_today: 0.0001
+    tick_size: 0.5
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.08
+
+  # ==========================================================================
+  # 4. 郑商所 (CZCE) — 34 品种 (含 6 组历史更名旧代码)
+  # ==========================================================================
+  TA:
+    fee_type: "fixed"
+    open: 3.0
+    close: 3.0
+    close_today: 0.0
+    tick_size: 2.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.09
+  MA:
+    fee_type: "rate"
+    open: 0.0001
+    close: 0.0001
+    close_today: 0.0001
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.10
+  ME:
+    fee_type: "fixed"
+    open: 1.4
+    close: 1.4
+    close_today: 1.4
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 50.0
+    margin_rate: 0.06
+  SR:
+    fee_type: "fixed"
+    open: 3.0
+    close: 3.0
+    close_today: 0.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.08
+  CF:
+    fee_type: "fixed"
+    open: 4.3
+    close: 4.3
+    close_today: 0.0
+    tick_size: 5.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.08
+  CY:
+    fee_type: "fixed"
+    open: 4.0
+    close: 4.0
+    close_today: 0.0
+    tick_size: 5.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.05
+  OI:
+    fee_type: "fixed"
+    open: 2.0
+    close: 2.0
+    close_today: 2.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.07
+  RO:
+    fee_type: "fixed"
+    open: 2.0
+    close: 2.0
+    close_today: 2.0
+    tick_size: 2.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.05
+  RM:
+    fee_type: "fixed"
+    open: 1.5
+    close: 1.5
+    close_today: 1.5
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.07
+  RS:
+    fee_type: "fixed"
+    open: 2.0
+    close: 2.0
+    close_today: 2.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.20
+  FG:
+    fee_type: "fixed"
+    open: 6.0
+    close: 6.0
+    close_today: 6.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 20.0
+    margin_rate: 0.09
+  SA:
+    fee_type: "rate"
+    open: 0.0002
+    close: 0.0002
+    close_today: 0.0002
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 20.0
+    margin_rate: 0.08
+  SH:
+    fee_type: "rate"
+    open: 0.0001
+    close: 0.0001
+    close_today: 0.0001
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 30.0
+    margin_rate: 0.08
+  UR:
+    fee_type: "rate"
+    open: 0.0001
+    close: 0.0001
+    close_today: 0.0001
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 20.0
+    margin_rate: 0.08
+  PF:
+    fee_type: "fixed"
+    open: 3.0
+    close: 3.0
+    close_today: 3.0
+    tick_size: 2.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.07
+  PX:
+    fee_type: "rate"
+    open: 0.0001
+    close: 0.0001
+    close_today: 0.0001
+    tick_size: 2.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.07
+  PR:
+    fee_type: "rate"
+    open: 0.0001
+    close: 0.0001
+    close_today: 0.0001
+    tick_size: 2.0
+    slip_ticks: 1
+    multiplier: 15.0
+    margin_rate: 0.07
+  PL:
+    fee_type: "rate"
+    open: 0.0001
+    close: 0.0001
+    close_today: 0.0001
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 20.0
+    margin_rate: 0.07
+  SF:
+    fee_type: "fixed"
+    open: 3.0
+    close: 3.0
+    close_today: 3.0
+    tick_size: 2.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.07
+  SM:
+    fee_type: "fixed"
+    open: 3.0
+    close: 3.0
+    close_today: 3.0
+    tick_size: 2.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.07
+  AP:
+    fee_type: "fixed"
+    open: 5.0
+    close: 5.0
+    close_today: 20.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.09
+  CJ:
+    fee_type: "fixed"
+    open: 3.0
+    close: 3.0
+    close_today: 3.0
+    tick_size: 5.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.08
+  PK:
+    fee_type: "fixed"
+    open: 4.0
+    close: 4.0
+    close_today: 4.0
+    tick_size: 2.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.07
+  ZC:
+    fee_type: "fixed"
+    open: 150.0
+    close: 150.0
+    close_today: 150.0
+    tick_size: 0.2
+    slip_ticks: 1
+    multiplier: 100.0
+    margin_rate: 0.50
+  TC:
+    fee_type: "fixed"
+    open: 4.0
+    close: 4.0
+    close_today: 4.0
+    tick_size: 0.2
+    slip_ticks: 1
+    multiplier: 200.0
+    margin_rate: 0.05
+  WH:
+    fee_type: "fixed"
+    open: 30.0
+    close: 30.0
+    close_today: 30.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 20.0
+    margin_rate: 0.15
+  WS:
+    fee_type: "fixed"
+    open: 2.0
+    close: 2.0
+    close_today: 2.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.05
+  PM:
+    fee_type: "fixed"
+    open: 5.0
+    close: 5.0
+    close_today: 5.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 50.0
+    margin_rate: 0.15
+  WT:
+    fee_type: "fixed"
+    open: 2.0
+    close: 2.0
+    close_today: 2.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.05
+  RI:
+    fee_type: "fixed"
+    open: 2.5
+    close: 2.5
+    close_today: 2.5
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 20.0
+    margin_rate: 0.15
+  ER:
+    fee_type: "fixed"
+    open: 2.0
+    close: 2.0
+    close_today: 2.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 10.0
+    margin_rate: 0.05
+  JR:
+    fee_type: "fixed"
+    open: 3.0
+    close: 3.0
+    close_today: 3.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 20.0
+    margin_rate: 0.15
+  LR:
+    fee_type: "fixed"
+    open: 3.0
+    close: 3.0
+    close_today: 3.0
+    tick_size: 1.0
+    slip_ticks: 1
+    multiplier: 20.0
+    margin_rate: 0.20
+
+  # ==========================================================================
+  # 5. 中金所 (CFFEX) — 8 品种 (4 股指 + 4 国债)
+  # ==========================================================================
+  IF:
+    fee_type: "rate"
+    open: 0.000023
+    close: 0.000023
+    close_today: 0.000345 # 股指平今惩罚费率 (15倍)
+    tick_size: 0.2
+    slip_ticks: 1
+    multiplier: 300.0
+    margin_rate: 0.12
+  IH:
+    fee_type: "rate"
+    open: 0.000023
+    close: 0.000023
+    close_today: 0.000345
+    tick_size: 0.2
+    slip_ticks: 1
+    multiplier: 300.0
+    margin_rate: 0.12
+  IC:
+    fee_type: "rate"
+    open: 0.000023
+    close: 0.000023
+    close_today: 0.000345
+    tick_size: 0.2
+    slip_ticks: 1
+    multiplier: 200.0
+    margin_rate: 0.12
+  IM:
+    fee_type: "rate"
+    open: 0.000023
+    close: 0.000023
+    close_today: 0.000345
+    tick_size: 0.2
+    slip_ticks: 1
+    multiplier: 200.0
+    margin_rate: 0.15
+  T:
+    fee_type: "fixed"
+    open: 3.0
+    close: 3.0
+    close_today: 0.0
+    tick_size: 0.005
+    slip_ticks: 1
+    multiplier: 10000.0
+    margin_rate: 0.02
+  TF:
+    fee_type: "fixed"
+    open: 3.0
+    close: 3.0
+    close_today: 0.0
+    tick_size: 0.005
+    slip_ticks: 1
+    multiplier: 10000.0
+    margin_rate: 0.012
+  TL:
+    fee_type: "fixed"
+    open: 3.0
+    close: 3.0
+    close_today: 0.0
+    tick_size: 0.005
+    slip_ticks: 1
+    multiplier: 10000.0
+    margin_rate: 0.035
+  TS:
+    fee_type: "fixed"
+    open: 3.0
+    close: 3.0
+    close_today: 0.0
+    tick_size: 0.002
+    slip_ticks: 1
+    multiplier: 20000.0
+    margin_rate: 0.005
+
+  # ==========================================================================
+  # 6. 广期所 (GFEX) — 5 品种
+  # ==========================================================================
+  SI:
+    fee_type: "rate"
+    open: 0.0001
+    close: 0.0001
+    close_today: 0.0001
+    tick_size: 5.0
+    slip_ticks: 1
+    multiplier: 5.0
+    margin_rate: 0.10
+  LC:
+    fee_type: "rate"
+    open: 0.00008
+    close: 0.00008
+    close_today: 0.00008
+    tick_size: 20.0
+    slip_ticks: 1
+    multiplier: 1.0
+    margin_rate: 0.15
+  PS:
+    fee_type: "rate"
+    open: 0.0001
+    close: 0.0001
+    close_today: 0.0001
+    tick_size: 5.0
+    slip_ticks: 1
+    multiplier: 3.0
+    margin_rate: 0.13
+  PT:
+    fee_type: "rate"
+    open: 0.0001
+    close: 0.0001
+    close_today: 0.0001
+    tick_size: 0.05
+    slip_ticks: 1
+    multiplier: 1000.0
+    margin_rate: 0.16
+  PD:
+    fee_type: "rate"
+    open: 0.0001
+    close: 0.0001
+    close_today: 0.0001
+    tick_size: 0.05
+    slip_ticks: 1
+    multiplier: 1000.0
+    margin_rate: 0.16

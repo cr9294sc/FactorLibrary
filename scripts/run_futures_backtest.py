@@ -15,16 +15,15 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 
-from factorlib.core.closed_loop_base import cs_zscore_matrix, iso_str, slice_panel
 from factorlib.core.config import BacktestConfig, CapitalConfig, ExecutionConfig, PortfolioConfig
 from factorlib.core.panel import Panel
+from factorlib.core.panel_utils import cs_zscore_matrix, iso_str, slice_panel, to_json_safe
 from factorlib.core.probe import (
     FactorDefinition,
     evaluate_factor_definition,
     parse_postprocess_pipeline,
 )
 from factorlib.core.synthetic import create_synthetic_futures_panel
-from factorlib.core.workbench import _sanitize_json_value
 from factorlib.markets.futures.backtest import run_futures_backtest_pipeline
 from factorlib.markets.futures.optimizer import FuturesOptimizerConfig, FuturesPortfolioOptimizer
 from factorlib.markets.futures.profile import FuturesProfile
@@ -247,7 +246,7 @@ def main(cli_args: list[str] | None = None) -> int:
         equity=res.equity,
     )
 
-    summary_payload = _sanitize_json_value(
+    summary_payload = to_json_safe(
         {
             "status": "ok",
             "n_days": int(panel.T),

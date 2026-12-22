@@ -26,7 +26,6 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
 from factorlib.core.backtest import BacktestResult  # noqa: E402
-from factorlib.core.closed_loop_base import iso_str, slice_panel  # noqa: E402
 from factorlib.core.config import BacktestConfig, CapitalConfig, ExecutionConfig  # noqa: E402
 from factorlib.core.overfitting_audit import (  # noqa: E402
     analyze_parameter_sensitivity,
@@ -35,6 +34,7 @@ from factorlib.core.overfitting_audit import (  # noqa: E402
     run_overfitting_audit,
 )
 from factorlib.core.panel import Panel  # noqa: E402
+from factorlib.core.panel_utils import iso_str, slice_panel  # noqa: E402
 from factorlib.markets.base import CostModel  # noqa: E402
 from factorlib.markets.futures.adapter import FuturesMarketAdapter  # noqa: E402
 from factorlib.markets.futures.backtest import run_futures_backtest_pipeline  # noqa: E402

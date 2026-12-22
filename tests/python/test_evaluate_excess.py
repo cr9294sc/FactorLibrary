@@ -18,7 +18,7 @@ from factorlib.core.evaluate import (
     evaluate_factor_v4_stats,
 )
 from factorlib.core.panel import Panel
-from factorlib.core.workbench import create_synthetic_futures_panel
+from factorlib.core.synthetic import create_synthetic_futures_panel
 
 
 def test_geometric_annual_return_constant_series() -> None:

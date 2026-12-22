@@ -88,6 +88,9 @@ exports/
 data/
 runs/
 local_backtest/
+QuantENV/
+.archify/
+*:Zone.Identifier
 *.sqlite
 *.parquet
 *.ares

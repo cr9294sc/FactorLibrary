@@ -33,7 +33,7 @@ from factorlib.core.registry import (
     FactorRegistry,
     FeatureSetRecord,
 )
-from factorlib.core.workbench import create_synthetic_futures_panel
+from factorlib.core.synthetic import create_synthetic_futures_panel
 from factorlib.markets.futures.profile import FuturesProfile
 from factorlib.markets.profile import MarketProfile
 from factorlib.markets.registry import get_profile

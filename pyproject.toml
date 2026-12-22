@@ -12,8 +12,6 @@ dependencies = [
     "scipy>=1.12",
     "scikit-learn>=1.4",
     "lightgbm>=4.0",
-    "fastapi>=0.163.2",
-    "uvicorn>=0.54.0",
 ]
 
 [project.optional-dependencies]
@@ -22,7 +20,6 @@ dev = [
     "hypothesis>=6",
     "maturin>=1.7",
     "ruff>=0.5",
-    "httpx>=0.28.1",
 ]
 dl = [
     "torch>=2.4",
@@ -32,9 +29,6 @@ barra = [
     "clarabel>=0.9.0",
     "mosek>=11.0.0",
 ]
-
-[project.scripts]
-factorlib-web = "factorlib.workbench_server:main"
 
 [build-system]
 requires = ["maturin>=1.7,<2.0"]
@@ -46,7 +40,6 @@ python-source = "python"
 python-packages = ["factorlib", "factorlib_core"]
 module-name = "factorlib_core.factorlib_core"
 features = ["extension-module"]
-include = ["factorlib/frontend/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python"]

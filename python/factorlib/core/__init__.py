@@ -39,6 +39,13 @@ from factorlib.core.overfitting_audit import (
     run_overfitting_audit,
 )
 from factorlib.core.panel import Panel
+from factorlib.core.panel_utils import (
+    cs_zscore_matrix,
+    iso_str,
+    slice_panel,
+    to_iso_date_str,
+    to_json_safe,
+)
 from factorlib.core.probe import (
     FactorDefinition,
     PostprocessStep,
@@ -63,10 +70,9 @@ from factorlib.core.styles import (
     compute_futures_styles,
     compute_style_exposures,
 )
-from factorlib.core.workbench import (
-    AUTHORING_TEMPLATES,
-    FactorWorkbenchService,
+from factorlib.core.synthetic import (
     create_synthetic_futures_panel,
+    create_synthetic_stocks_panel,
 )
 
 __all__ = [
@@ -105,9 +111,13 @@ __all__ = [
     "run_factor_workflow",
     "get_seed_factors",
     "register_seed_factors",
-    "FactorWorkbenchService",
     "create_synthetic_futures_panel",
-    "AUTHORING_TEMPLATES",
+    "create_synthetic_stocks_panel",
+    "cs_zscore_matrix",
+    "iso_str",
+    "slice_panel",
+    "to_iso_date_str",
+    "to_json_safe",
     "DSRResult",
     "CSCVResult",
     "ParameterSensitivityResult",

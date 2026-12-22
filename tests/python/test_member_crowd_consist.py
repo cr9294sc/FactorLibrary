@@ -11,8 +11,6 @@ import polars as pl
 from factorlib.core.extensions import ExtensionPack
 from factorlib.core.panel import Panel
 from factorlib.core.synthetic import create_synthetic_futures_panel
-from factorlib.core.workbench import FactorWorkbenchService
-from factorlib.markets.futures.closed_loop import FuturesClosedLoopController
 from factorlib.markets.futures.member_signals import (
     ALL_MEMBER_SIGNAL_FIELDS,
     compute_member_crowd_consist_from_frames,
@@ -335,14 +333,4 @@ def test_member_extension_attach_and_strategy_base_e2e(tmp_path: Path) -> None:
     assert pack_meta.lag_days == 0
     ep = ExtensionPack.from_dir(ext_dir / "member_crowd_consist")
     assert ep.meta.pack_id == "member_crowd_consist"
-
-    svc = FactorWorkbenchService(
-        db_path=tmp_path / "wb_mem.sqlite",
-        runs_dir=tmp_path / "runs",
-        force_synthetic=True,
-        market="futures",
-    )
-    ctrl = FuturesClosedLoopController(svc)
-    status = ctrl.get_status()
-    strat_paths = [s["path"] for s in status.get("available_strategies", [])]
-    assert "configs/futures/member_crowd_consist_strategy.py" in strat_paths
+    assert strat_path.exists()

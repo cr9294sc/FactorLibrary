@@ -601,27 +601,3 @@ def test_probe_factor_adjusted_price_constant_warning():
     rep_ok = probe_factor("where(close > 0, close, open)", panel=panel)
     assert rep_ok["status"] == "ok"
     assert rep_ok["warnings"] == []
-
-
-def test_workbench_load_panel_corrupt_logs_warning(tmp_path: Path, caplog):
-    """验证 P3-02: 研究面板加载异常回退合成面板时必须输出带异常栈的 WARNING 日志。"""
-    import logging
-
-    from factorlib.core.workbench import FactorWorkbenchService
-
-    corrupt_dir = tmp_path / "corrupt_panel"
-    corrupt_dir.mkdir(parents=True, exist_ok=True)
-    (corrupt_dir / "panel_daily.parquet").write_bytes(b"NOT_A_VALID_PARQUET")
-
-    with caplog.at_level(logging.WARNING, logger="factorlib.core.workbench"):
-        wb = FactorWorkbenchService(
-            panel_dir=corrupt_dir,
-            db_path=tmp_path / "reg.sqlite",
-            runs_dir=tmp_path / "runs",
-        )
-
-    assert wb.panel_source == "synthetic"
-    assert any(
-        rec.levelno == logging.WARNING and "回退" in rec.getMessage() for rec in caplog.records
-    )
-    assert any(rec.exc_info is not None for rec in caplog.records if rec.levelno == logging.WARNING)

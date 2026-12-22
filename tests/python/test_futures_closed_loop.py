@@ -1,11 +1,10 @@
-"""期货 M3 六阶闭环测试套件 (tests/python/test_futures_closed_loop.py)。
+"""期货 M3 风险模型、组合优化、策略导出与 CLI 闭环测试套件 (tests/python/test_futures_closed_loop.py)。
 
 覆盖：
 1. FuturesRiskModel：14 因子结构、板块零和约束、PSD 协方差、特质标签、等权基准、收益归因与严格因果摄动测试；
 2. FuturesPortfolioOptimizer：Rule(CS/TS)、Horizon LP、14 因子 QP(风格/板块/保证金约束)、Custom StrategyBase 只读因果沙箱；
 3. strategy_export：3-Tab (YAML / CLI / StrategyBase .py) 解析与执行对齐；
-4. scripts/run_futures_backtest.py：--help 与 --synthetic 全流程运行；
-5. FastAPI /api/futures/closed-loop/* 全部 11 条对称路由端到端验收 (含 SSE 与目录穿越拦截)。
+4. scripts/run_futures_backtest.py：--help 与 --synthetic 全流程运行。
 """
 
 from __future__ import annotations
@@ -13,7 +12,6 @@ from __future__ import annotations
 import ast
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import numpy as np
@@ -21,7 +19,6 @@ import pytest
 import yaml
 from factorlib.core.panel import Panel
 from factorlib.core.synthetic import create_synthetic_futures_panel
-from factorlib.core.workbench import FactorWorkbenchService
 from factorlib.markets.futures.optimizer import (
     FuturesOptimizerConfig,
     FuturesPortfolioOptimizer,
@@ -38,8 +35,6 @@ from factorlib.markets.futures.strategy_export import (
     render_futures_cli_command,
     render_futures_strategy_py,
 )
-from factorlib.workbench_server import create_app
-from fastapi.testclient import TestClient
 
 
 def _make_multi_sector_futures_panel(n_days: int = 120, seed: int = 7) -> Panel:
@@ -368,176 +363,12 @@ def test_futures_export_and_cli_smoke(tmp_path: Path) -> None:
     assert (out_dir / "daily_equity.csv").exists()
 
 
-def test_futures_closed_loop_all_11_api_routes(tmp_path: Path) -> None:
-    """端到端测试 /api/futures/closed-loop/* 全部 11 条 REST/SSE/CSV 路由与目录穿越拦截。"""
-    svc = FactorWorkbenchService(
-        db_path=tmp_path / "wb_futures.sqlite",
-        runs_dir=tmp_path / "runs",
-        force_synthetic=True,
-        market="futures",
-    )
-    client = TestClient(create_app(svc))
-
-    # 1. GET /status
-    r_st = client.get("/api/futures/closed-loop/status")
-    assert r_st.status_code == 200
-    st = r_st.json()
-    assert st["market"] == "futures"
-    assert st["risk_model"]["n_factors"] == 14
-    assert len(st["sectors"]) == 7
-
-    # 2. POST /reload (synthetic)
-    r_rel = client.post(
-        "/api/futures/closed-loop/reload",
-        json={"action": "synthetic", "asset_class": "all"},
-    )
-    assert r_rel.status_code == 200
-    assert r_rel.json()["risk_model_ready"] is True
-
-    # 3. POST /predictions (CS & TS)
-    pred_body = {
-        "data": {"target_label": "y_5", "exec_clock": "default", "use_synthetic": True},
-        "method": "direct",
-        "strategy_style": "cs",
-        "factors": [
-            {
-                "id": 1,
-                "name": "fut_mom",
-                "type": "expression",
-                "code": "ts_delta(close, 5) / delay(close, 5)",
-                "postprocess": [],
-            }
-        ],
-    }
-    r_pred = client.post("/api/futures/closed-loop/predictions", json=pred_body)
-    assert r_pred.status_code == 200
-    pred_json = r_pred.json()
-    sig_id = pred_json["signal_id"]
-    assert "ts_metrics" in pred_json
-    assert len(pred_json["quantiles"]) == 5
-
-    # 4. POST /solve-day
-    qp_body = {
-        **pred_body,
-        "signal_id": sig_id,
-        "positions": {
-            "mode": "qp",
-            "strategy_style": "cs",
-            "max_single_weight": 0.15,
-            "max_gross_leverage": 1.6,
-            "risk_aversion": 1.5,
-            "style_bounds": [{"factor": "SIZE", "bound": 0.3}],
-        },
-        "orders": {
-            "exec_clock": "default",
-            "initial_capital": 20_000_000,
-            "max_margin_ratio": 0.50,
-            "fee_mode": "flat",
-            "flat_fee_rate": 0.0003,
-        },
-    }
-    r_sd = client.post("/api/futures/closed-loop/solve-day", json=qp_body)
-    assert r_sd.status_code == 200
-    sd = r_sd.json()
-    assert sd["status"] == "ok"
-    assert sd["gross_leverage"] <= 1.6 + 1e-3
-
-    # 5. POST /backtest (sync)
-    r_bt = client.post("/api/futures/closed-loop/backtest", json=qp_body)
-    assert r_bt.status_code == 200
-    bt = r_bt.json()
-    assert bt["market"] == "futures"
-    assert len(bt["attribution"]["factors"]) == 14
-    run_folder = bt["run_folder"]
-
-    # 6. GET /runs/{run_id}/daily_equity.csv
-    r_csv = client.get(f"/api/futures/closed-loop/runs/{run_folder}/daily_equity.csv")
-    assert r_csv.status_code == 200
-    assert "text/csv" in r_csv.headers["content-type"]
-
-    # 7. POST /backtest/start + GET /tasks/{task_id} + GET /tasks/{task_id}/stream
-    r_start = client.post("/api/futures/closed-loop/backtest/start", json=qp_body)
-    assert r_start.status_code == 202
-    task_id = r_start.json()["task_id"]
-
-    for _ in range(40):
-        r_tk = client.get(f"/api/futures/closed-loop/tasks/{task_id}")
-        assert r_tk.status_code == 200
-        if r_tk.json()["status"] in ("completed", "failed"):
-            break
-        time.sleep(0.1)
-    assert r_tk.json()["status"] == "completed"
-
-    with client.stream("GET", f"/api/futures/closed-loop/tasks/{task_id}/stream") as sse:
-        assert sse.status_code == 200
-        chunks = list(sse.iter_lines())
-        assert any('"completed"' in c for c in chunks)
-
-    # 8. POST /export
-    r_exp = client.post("/api/futures/closed-loop/export", json=qp_body)
-    assert r_exp.status_code == 200
-    exp = r_exp.json()
-    assert "backtest_yaml" in exp and "cli_command" in exp and "strategy_py" in exp
-    ast.parse(exp["strategy_py"])
-
-    # 9. GET /strategy-source + path traversal rejection
-    r_bad = client.get(
-        "/api/futures/closed-loop/strategy-source", params={"path": "../../etc/passwd"}
-    )
-    assert r_bad.status_code == 400
-    r_good = client.get(
-        "/api/futures/closed-loop/strategy-source",
-        params={"path": "python/factorlib/markets/futures/strategy_export.py"},
-    )
-    assert r_good.status_code == 200
-    assert "ExportedFuturesStrategy" in r_good.json()["code"]
-
-
-def test_futures_p0_realized_attribution_and_regularized_wls(tmp_path: Path) -> None:
-    """P0-1: 验证 14 因子 WLS 自适应岭正则稳定性，以及 Stage 6 使用真实离散持仓权重归因。"""
+def test_futures_p0_regularized_wls() -> None:
+    """P0-1: 验证 14 因子 WLS 自适应岭正则稳定性。"""
     panel = create_synthetic_futures_panel(n_days=90, seed=77)
     rm = FuturesRiskModel.fit(panel)
     assert np.all(np.isfinite(rm.factor_returns))
     assert float(np.max(np.abs(rm.factor_returns))) <= 0.50 + 1e-12
-
-    svc = FactorWorkbenchService(
-        db_path=tmp_path / "wb_fut_p0_attr.sqlite",
-        runs_dir=tmp_path / "runs",
-        force_synthetic=True,
-        market="futures",
-    )
-    client = TestClient(create_app(svc))
-    bt_body = {
-        "data": {"target_label": "y_5", "exec_clock": "default", "use_synthetic": True},
-        "method": "direct",
-        "strategy_style": "cs",
-        "factors": [
-            {
-                "id": 1,
-                "name": "carry_cs",
-                "type": "expression",
-                "code": "cs_zscore(ry_ann)",
-                "postprocess": [],
-            }
-        ],
-        "positions": {
-            "mode": "rule",
-            "strategy_style": "cs",
-            "max_single_weight": 0.15,
-            "max_gross_leverage": 1.6,
-        },
-        "orders": {
-            "exec_clock": "default",
-            "initial_capital": 20_000_000,
-            "max_margin_ratio": 0.50,
-            "fee_mode": "flat",
-            "flat_fee_rate": 0.0003,
-        },
-    }
-    r_bt = client.post("/api/futures/closed-loop/backtest", json=bt_body)
-    assert r_bt.status_code == 200
-    bt = r_bt.json()
-    assert bt["attribution"]["summary"]["attribution_weight_basis"] == "realized_positions"
 
 
 def test_futures_p0_clock_liquidity_and_one_lot_filter() -> None:
@@ -582,63 +413,3 @@ def test_futures_p0_clock_liquidity_and_one_lot_filter() -> None:
     assert np.allclose(weights[:, 1], 0.0)
     assert meta["filtered_illiquid_count"] > 0
     assert meta["filtered_oversized_lot_count"] > 0
-
-
-def test_futures_p0_transparent_ml_lgbm_and_dl_rejection(tmp_path: Path) -> None:
-    """P0-4: 验证 Stage 3 DL 无预测表时拒绝静默线性降级，LightGBM 走真实树模型合成。"""
-    svc = FactorWorkbenchService(
-        db_path=tmp_path / "wb_fut_p0_ml.sqlite",
-        runs_dir=tmp_path / "runs",
-        force_synthetic=True,
-        market="futures",
-    )
-    client = TestClient(create_app(svc))
-    factors = [
-        {
-            "id": 1,
-            "name": "mom5",
-            "type": "expression",
-            "code": "ts_delta(close, 5) / delay(close, 5)",
-            "postprocess": [],
-        },
-        {
-            "id": 2,
-            "name": "carry_cs",
-            "type": "expression",
-            "code": "cs_zscore(ry_ann)",
-            "postprocess": [],
-        },
-    ]
-
-    r_dl = client.post(
-        "/api/futures/closed-loop/predictions",
-        json={
-            "data": {"target_label": "y_5", "exec_clock": "default", "use_synthetic": True},
-            "method": "dl",
-            "strategy_style": "cs",
-            "factors": factors,
-            "dl": {"arch": "st_attention", "pred_parquet": ""},
-        },
-    )
-    assert r_dl.status_code == 400
-    assert "run_dl.py" in str(r_dl.json())
-
-    r_ml = client.post(
-        "/api/futures/closed-loop/predictions",
-        json={
-            "data": {"target_label": "y_5", "exec_clock": "default", "use_synthetic": True},
-            "method": "ml",
-            "strategy_style": "cs",
-            "factors": factors,
-            "ml": {
-                "model": "LightGBM",
-                "target_label": "y_5",
-                "purge": "5 / 5",
-                "pred_parquet": "",
-            },
-        },
-    )
-    assert r_ml.status_code == 200
-    ml_json = r_ml.json()
-    assert "LightGBM" in ml_json["source"]
-    assert np.isfinite(ml_json["rank_ic"])

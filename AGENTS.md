@@ -206,3 +206,58 @@ bash scripts/verify.sh --fast
   - `Engine.eval()` 与算子批求值输出的 NumPy 数组必须确保 `flags.writeable == False`，若尝试就地赋值必须抛出 `ValueError`；
 - **锁文件与依赖版本一致性**：
   - `pyproject.toml` 中的任何依赖增减必须同步刷新并检验 `uv.lock`（执行 `uv lock --check`），确保可重复构建。
+
+---
+
+## Multi-Agent 编排与云端算力约束（Codex CLI & Colab CLI）
+
+### 1. 角色分工
+- **主控代理（Antigravity）**：需求拆解、架构审查、关键接口阅读、最小任务单派发、验收测试、`git diff` 审查与交付。
+- **编码执行器（Codex CLI）**：具体功能实现、跨文件重构、单测编写、Rust/Python 性能代码改造。
+- **云端算力机（Colab CLI）**：承接超出本地 **23GB RAM / 12GB VRAM** 红线的数据处理、特征工程、模型训练与全量回测。
+
+### 2. Codex CLI 调用强制规范
+- **委派阈值**：涉及 **≥2 个源码文件**、新增/重构 **>60 行**、Rust/PyO3/向量化/凸优化/数值精度敏感代码、批量单测或审计重构时，**必须委派给 Codex**。单行配置、纯文档与简单 Git 操作由主控代理直接完成。
+- **标准命令**（严禁启动交互式 TUI，严禁 `--dangerously-bypass-approvals-and-sandbox` / `--yolo`）：
+  ```bash
+  codex exec \
+    -m gpt-6.3-astra \
+    -C /home/cr9294/repos/FactorLibrary \
+    --sandbox workspace-write \
+    --ephemeral \
+    -o /tmp/codex_last_msg.md \
+    "<结构化任务单>"
+  ```
+- **沙箱与隔离**：只读分析用 `--sandbox read-only` 或 `codex review --uncommitted`；写代码用 `--sandbox workspace-write`；高风险/并行大重构附加 `--worktree`，验收后再合并。
+- **控费与上下文隔离**：任务必须单一闭环并给文件白名单，禁止全仓漫游；仅读 `-o /tmp/codex_last_msg.md` 与 `git diff --stat`，严禁灌入完整 stdout；监控才加 `--json` 并落盘过滤；严禁开启 `fast`/`priority`/`ultrafast` 高倍率档位；单任务重试 **≤2 次**，超限由主控代理接管诊断后重派。
+- **任务单 4 要素**：① 目标与文件白名单；② 契约与边界（schema、无前视泄漏、向后兼容）；③ 禁止事项（禁跑全量重型训练/回测，仅轻量单测或冒烟）；④ 交付标准（明确验收命令，末段汇报改动文件、规范依据与测试结果）。
+- **前置规范强制调用（重构/写代码必生效）**：凡派发给 Codex 的写代码任务（含重构），**第一步必须同时调用**：
+  1. **`context7` MCP**（`resolve-library-id` → `query-docs`）：核验涉及库/框架/PyO3/API 最新签名与变更（见上文第 5 条）；
+  2. **`pragmatic` Skill**（`~/.codex/skills/pragmatic/SKILL.md` 及按栈加载 `references/profile-python.md` 或 `references/profile-go-rust.md`，**勿读无关前端 profile**）：对齐架构、类型、边界校验与简洁注释规范；
+  并在最终汇报中**简述本次调用的 `context7` 库与 `pragmatic` 栈规范依据**。
+
+### 3. 本地算力红线与 Colab CLI 云端卸载（防 OOM / 防泄漏）
+- **触发红线**（命中任一即禁在本地硬跑，先用 `free -g` 核查）：预计峰值 **RAM > 16 GB** 或本地可用 **< 6 GB**；预计峰值 **VRAM > 10 GB** 或 CUDA OOM；预估耗时 **> 15 min**；本地已触发 `MemoryError`、`SIGKILL (exit 137)` 或 CUDA OOM。
+- **硬件选型**：高内存 CPU 密集型（大表拼接/树模型/全量回测）用 `--high-mem`；常规 GPU 用 `--gpu L4`（**注：`--high-mem` 对 L4/TPU 被忽略**，需高内存 GPU 可选 `--gpu T4 --high-mem`）；重型显存仅在 L4 不足时用 `--gpu A100 --high-mem`。
+- **模式 A（一次性无状态，首选，结束即销毁 VM）**：脚本内将产物写入 Google Drive，长任务加 `--timeout 0`（默认无输出 30s 超时）：
+  ```bash
+  colab run --gpu L4 --timeout 0 scripts/<job_script>.py -- <script_args>
+  ```
+- **模式 B（需上传/下载产物，必绑 `trap` 防僵尸实例）**：严禁无兜底直接 `colab new`；优先用原生 `colab install` 装最小依赖：
+  ```bash
+  SESSION="job_$(date +%m%d_%H%M)"
+  (
+    set -e
+    trap "colab stop -s ${SESSION} || true" EXIT
+    colab new -s "${SESSION}" --gpu L4
+    colab install -s "${SESSION}" <minimal_deps>
+    colab exec -s "${SESSION}" --timeout 0 -f scripts/<job_script>.py
+    colab download -s "${SESSION}" /content/out ./runs/colab_out/
+  )
+  ```
+- **数据与收尾纪律**：**>100 MB** 数据集禁从本地重复直传（改从 Google Drive/私有存储拉取）；仅回传汇总指标（JSON/CSV）、图表与最终权重；任务结束**必跑 `colab sessions`** 确认无残留实例。
+
+### 4. 验收门禁（主控代理执行）
+- Codex 完成后核查 `git status` / `git diff`（无越界改动、无大文件/临时产物）；
+- 本地跑通对应单测或 `bash scripts/verify.sh`，云端任务拉回并核对指标后再宣告完成；
+- 未经人工明确同意，严禁 `git push --force` 或删除未跟踪数据目录。

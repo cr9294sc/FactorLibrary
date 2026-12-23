@@ -16,7 +16,10 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 import pytest
-from factorlib.core.config import (
+from factorlib.core.errors import ConfigError, DataAlignmentError
+from factorlib.core.panel import Panel
+from factorlib.markets.stocks.backtest import run_stock_backtest_pipeline
+from factorlib.markets.stocks.config import (
     StockBacktestConfig,
     StockExecutionConfig,
     StockFeesConfig,
@@ -25,9 +28,6 @@ from factorlib.core.config import (
     load_stock_barra_config,
     load_stock_fees_config,
 )
-from factorlib.core.errors import ConfigError, DataAlignmentError
-from factorlib.core.panel import Panel
-from factorlib.markets.stocks.backtest import run_stock_backtest_pipeline
 from factorlib.markets.stocks.optimizer import (
     BarraOptimizerConfig,
     BarraPortfolioOptimizer,
@@ -83,7 +83,7 @@ def profile_no_risk_store(monkeypatch: pytest.MonkeyPatch) -> StocksProfile:
     """构造不依赖磁盘风险库的 profile（保证单测hermetic）。"""
     prof = StocksProfile(root=ROOT)
     monkeypatch.setattr(prof, "load_risk_model", lambda *a, **k: None)
-    from factorlib.core.config import StockBarraConfig
+    from factorlib.markets.stocks.config import StockBarraConfig
 
     monkeypatch.setattr(prof, "barra_config", lambda: StockBarraConfig(risk_store_dir=None))
     return prof

@@ -11,27 +11,32 @@ from factorlib.core import config, errors
 from factorlib.core.config import (
     CapitalConfig,
     ConfigError,
-    DominantConfig,
-    ExecPriceConfig,
-    ExecutionConfig,
     GPConfig,
     LightGBMConfig,
     MLConfig,
-    PortfolioConfig,
-    StockPortfolioConfig,
     TreeLimitsConfig,
     VariationConfig,
     WalkForwardConfig,
-    load_backtest_config,
-    load_data_config,
     load_gp_config,
     load_ml_config,
+)
+from factorlib.markets.futures.config import (
+    DominantConfig,
+    ExecPriceConfig,
+    ExecutionConfig,
+    PortfolioConfig,
+    load_backtest_config,
+    load_data_config,
+    load_universe_config,
+)
+from factorlib.markets.registry import PROFILES, register_profile, validate_profile_configs
+from factorlib.markets.stocks import config as stock_config
+from factorlib.markets.stocks.config import (
+    StockPortfolioConfig,
     load_stock_backtest_config,
     load_stock_data_config,
     load_stock_datasets_config,
     load_stock_fees_config,
-    load_universe_config,
-    validate_profile_configs,
 )
 
 
@@ -313,6 +318,15 @@ def test_stock_portfolio_rejects_unsupported_mode(mode: str) -> None:
         StockPortfolioConfig(mode=mode)
 
 
+@pytest.mark.parametrize("market", ["futures", "stocks"])
+def test_builtin_profiles_are_read_only(market: str) -> None:
+    factory = PROFILES[market]
+    with pytest.raises(TypeError):
+        PROFILES[market] = factory
+    with pytest.raises(ValueError, match="禁止覆盖内置市场"):
+        register_profile(f" {market.upper()} ", factory)
+
+
 def test_stocks_configs_and_profile_validation(tmp_path: Path):
     """验证 M1.4 A 股整套配置文件加载及费率非负/min_commission>=0/lot_size==100 校验。"""
     res_f = validate_profile_configs("futures")
@@ -358,7 +372,7 @@ def test_stocks_configs_and_profile_validation(tmp_path: Path):
 
 def test_stocks_dual_dataset_data_yaml(tmp_path: Path):
     """验证双数据源版 configs/stocks/data.yaml 加载与数据集切换。"""
-    from factorlib.core.config import (
+    from factorlib.markets.stocks.config import (
         apply_stock_backtest_profile,
         load_stock_backtest_config,
         load_stock_fees_config,
@@ -570,14 +584,14 @@ profiles:
 """
     path.write_text(base, encoding="utf-8")
     bt = load_stock_backtest_config(path)
-    fees = config.StockFeesConfig()
-    flat, flat_fees = config.apply_stock_backtest_profile(bt, fees, "flat_fee")
+    fees = stock_config.StockFeesConfig()
+    flat, flat_fees = stock_config.apply_stock_backtest_profile(bt, fees, "flat_fee")
     assert flat == bt
     assert flat_fees.fee_mode == "flat" and flat_fees.fee_rate == 0.003
     with pytest.raises(ConfigError, match="cash_buffer_max"):
-        config.apply_stock_backtest_profile(bt, fees, "default")
+        stock_config.apply_stock_backtest_profile(bt, fees, "default")
     path.write_text(base.replace("0.97", "0.99"), encoding="utf-8")
-    merged, _ = config.apply_stock_backtest_profile(
+    merged, _ = stock_config.apply_stock_backtest_profile(
         load_stock_backtest_config(path), fees, "default"
     )
     assert merged.capital.init_cash == 345678
@@ -596,6 +610,6 @@ def test_stock_yaml_missing_benchmark_mode_requires_constituents(tmp_path: Path)
     )
     bt = load_stock_backtest_config(path)
     assert bt.portfolio.optimizer["benchmark_weight_mode"] == "constituent"
-    assert config.validate_stock_cash(0.98 - 5e-13, 0.02) > 0.02
+    assert stock_config.validate_stock_cash(0.98 - 5e-13, 0.02) > 0.02
     with pytest.raises(ConfigError, match="cash_buffer_max"):
-        config.validate_stock_cash(0.98 - 2e-12, 0.02)
+        stock_config.validate_stock_cash(0.98 - 2e-12, 0.02)

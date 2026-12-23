@@ -36,6 +36,7 @@ from factorlib.dl.dataset import (
 from factorlib.dl.loss import CompositeAlphaLoss
 from factorlib.dl.models import build_dl_model
 from factorlib.dl.trainer import DLTrainConfig, train_dl_walk_forward
+from factorlib.markets.registry import get_profile
 
 
 def test_dl_models_forward_and_large_n_routing() -> None:
@@ -476,6 +477,7 @@ def test_dl_alpha_end_to_end_with_extension_and_three_gate_audit(tmp_path: Path)
         registry,
         fid_list,
         market="futures",
+        profile=get_profile("futures"),
         horizon=5,
         min_valid_icir=0.1,
         min_residual_icir=0.05,

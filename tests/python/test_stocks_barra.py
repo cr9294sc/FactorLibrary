@@ -11,13 +11,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from factorlib.core.config import (
-    LightGBMConfig,
-    MLConfig,
-    StockDataConfig,
-    StockUniverseFilterConfig,
-    WalkForwardConfig,
-)
+from factorlib.core.config import LightGBMConfig, MLConfig, WalkForwardConfig
 from factorlib.core.panel import Panel
 from factorlib.core.probe import apply_postprocess_pipeline, probe_factor
 from factorlib.dl.dataset import prepare_dl_panel_data
@@ -35,6 +29,7 @@ from factorlib.markets.stocks.barra import (
     estimate_dynamic_specific_variance,
 )
 from factorlib.markets.stocks.bridge import RiskView, SignalBridge
+from factorlib.markets.stocks.config import StockDataConfig, StockUniverseFilterConfig
 from factorlib.markets.stocks.panel_loader import build_stock_panel
 from factorlib.markets.stocks.profile import StocksProfile
 from factorlib.ml.dataset import MLDatasetBuilder, parse_label_horizon

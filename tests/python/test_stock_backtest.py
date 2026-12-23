@@ -8,13 +8,17 @@ import factorlib_core
 import numpy as np
 import pytest
 from factorlib.core.backtest import BacktestResult, run_backtest
-from factorlib.core.config import StockBacktestConfig, StockDataConfig, StockPortfolioConfig
 from factorlib.core.errors import DataAlignmentError
 from factorlib.core.evaluate import evaluate_factor, run_factor_workflow
 from factorlib.core.report import generate_html_report, summary_dict
 from factorlib.markets.profile import MarketProfile, PanelSpec
 from factorlib.markets.registry import get_profile, list_profiles
 from factorlib.markets.stocks.backtest import run_stock_backtest_pipeline
+from factorlib.markets.stocks.config import (
+    StockBacktestConfig,
+    StockDataConfig,
+    StockPortfolioConfig,
+)
 from factorlib.markets.stocks.panel_loader import StockPanelData, build_stock_panel
 from factorlib.markets.stocks.portfolio import build_stocks_portfolio_weights
 from hypothesis import given, settings
@@ -336,10 +340,10 @@ def test_build_stock_panel_and_profile_load_derived(tmp_path: Path) -> None:
 
 def test_stock_backtest_vwap_open_30m_anti_lookahead() -> None:
     """验证 entry_window='vwap_open_30m' 必须使用 vwap_open_30m_adj，严禁静默回退全天 vwap_adj。"""
-    from factorlib.core.config import StockExecutionConfig
     from factorlib.markets.stocks.backtest import (
         _resolve_exec_and_close_prices,
     )
+    from factorlib.markets.stocks.config import StockExecutionConfig
 
     sdata = _make_synthetic_stock_panel_data(T=10, N=6, seed=11)
     panel_no_30m = sdata.to_panel(horizons=(1,))
@@ -367,7 +371,12 @@ def test_stock_backtest_vwap_open_30m_anti_lookahead() -> None:
         )
 
     with pytest.raises(ValueError, match="vwap_open_30m_adj"):
-        run_backtest(panel_no_30m, np.zeros(panel_no_30m.shape), benchmark_mode="absolute")
+        run_backtest(
+            panel_no_30m,
+            np.zeros(panel_no_30m.shape),
+            benchmark_mode="absolute",
+            profile=get_profile("stocks"),
+        )
 
     with pytest.raises(ValueError, match="vwap_open_30m_adj"):
         run_stock_backtest_pipeline(
@@ -456,6 +465,7 @@ def test_benchmark_override_window_and_reports(tmp_path: Path) -> None:
         panel,
         weights,
         config=StockBacktestConfig(),
+        profile=get_profile("stocks"),
         benchmark_returns=override,
         benchmark_dates=panel.dates,
         benchmark_id="000905.SH",

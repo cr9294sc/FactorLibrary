@@ -9,12 +9,6 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
-from factorlib.core.config import (
-    StockBacktestConfig,
-    StockDataConfig,
-    StockExecutionConfig,
-    StockUniverseFilterConfig,
-)
 from factorlib.core.probe import probe_factor
 from factorlib.markets.profile import PanelSpec
 from factorlib.markets.stocks.ares_bridge import (
@@ -25,6 +19,12 @@ from factorlib.markets.stocks.ares_bridge import (
     read_ares_table,
 )
 from factorlib.markets.stocks.backtest import run_stock_backtest_pipeline
+from factorlib.markets.stocks.config import (
+    StockBacktestConfig,
+    StockDataConfig,
+    StockExecutionConfig,
+    StockUniverseFilterConfig,
+)
 from factorlib.markets.stocks.profile import StocksProfile
 
 

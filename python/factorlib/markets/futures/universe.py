@@ -18,7 +18,7 @@ from collections.abc import Sequence
 
 import polars as pl
 
-from factorlib.core.config import UniverseConfig
+from factorlib.markets.futures.config import UniverseConfig
 
 from .etl.calendar import asof_date_idx
 

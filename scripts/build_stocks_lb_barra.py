@@ -19,8 +19,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 
-from factorlib.core.config import load_stock_data_config
 from factorlib.markets.stocks.ares_bridge import build_lb_barra_panel
+from factorlib.markets.stocks.config import load_stock_data_config
 
 
 def parse_args() -> argparse.Namespace:

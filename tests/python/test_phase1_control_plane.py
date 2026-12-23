@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from datetime import date
 from pathlib import Path
 
@@ -19,7 +20,7 @@ import numpy as np
 import polars as pl
 import pytest
 from factorlib.core.catalog import FactorCatalog
-from factorlib.core.config import MLConfig, StockDataConfig, WalkForwardConfig
+from factorlib.core.config import MLConfig, WalkForwardConfig
 from factorlib.core.extensions import (
     ExtensionPack,
     ExtensionPackMeta,
@@ -28,16 +29,20 @@ from factorlib.core.extensions import (
 from factorlib.core.panel import Panel
 from factorlib.core.probe import FactorDefinition, evaluate_factor_definition, probe_factor
 from factorlib.core.registry import (
+    SCHEMA_VERSION,
     ExperimentRunRecord,
     FactorMetricsRecord,
     FactorRecord,
     FactorRegistry,
+    FactorVersionRecord,
     FeatureSetRecord,
+    ResearchRecipeRecord,
 )
 from factorlib.core.synthetic import create_synthetic_futures_panel
 from factorlib.markets.futures.profile import FuturesProfile
 from factorlib.markets.profile import MarketProfile
 from factorlib.markets.registry import get_profile
+from factorlib.markets.stocks.config import StockDataConfig
 from factorlib.markets.stocks.panel_loader import benchmark_metadata, write_stock_panel
 from factorlib.markets.stocks.profile import StocksProfile
 from factorlib.ml.pipeline import WalkForwardPipeline
@@ -127,14 +132,15 @@ def _save_panel_as_parquet_dir(panel: Panel, out_dir: Path) -> Path:
     return out_dir
 
 
-def test_sqlite_wal_market_isolation_and_legacy_migration(tmp_path: Path) -> None:
-    """验证 WAL 模式开启、旧版单市场 DB 原子迁移与双市场隔离。"""
+@pytest.fixture
+def legacy_db(tmp_path: Path) -> Path:
     db_path = tmp_path / "legacy_factors.sqlite"
 
     # 1. 构造旧版单市场表结构（无 market、feature_set、research_recipe）
     conn = sqlite3.connect(str(db_path))
     conn.executescript(
         """
+        PRAGMA user_version = 1;
         CREATE TABLE factor (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             canon_expr TEXT NOT NULL,
@@ -185,10 +191,18 @@ def test_sqlite_wal_market_isolation_and_legacy_migration(tmp_path: Path) -> Non
             'pct_change(close, 20)', 'hash_shared_mom20', 'cs', 1, 3, 2,
             'seed', 'legacy_run', 'v1', 'accepted', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
         );
+        INSERT INTO experiment_run VALUES (
+            'legacy_run', 'gp', '{}', 'v1', 'abc', 7, '2026-01-01T00:00:00Z', NULL, 'running'
+        );
         """
     )
     conn.close()
+    return db_path
 
+
+def test_sqlite_wal_market_isolation_and_legacy_migration(legacy_db: Path, tmp_path: Path) -> None:
+    """验证 WAL 模式开启、旧版单市场 DB 原子迁移与双市场隔离。"""
+    db_path = legacy_db
     # 2. 迁移初始化并校验 WAL 与备份文件
     reg = FactorRegistry(db_path=db_path)
     assert reg.journal_mode() == "wal"
@@ -233,6 +247,51 @@ def test_sqlite_wal_market_isolation_and_legacy_migration(tmp_path: Path) -> Non
     assert loaded_run.market == "stocks"
     assert loaded_run.status == "cancelled"
     assert loaded_run.recipe_id == "rcp_test001"
+
+
+def test_migrated_registry_reopen(legacy_db: Path) -> None:
+    reg = FactorRegistry(legacy_db)
+    factor = reg.get_factor_by_hash("hash_shared_mom20")
+    assert factor is not None and factor.id is not None
+    first = reg.lock_factor_version(factor.id, probe_report={"ok": True})
+    assert isinstance(first, FactorVersionRecord) and first.version == 1
+    fs_id = reg.save_feature_set(FeatureSetRecord(name="legacy", aux_factor_ids=[factor.id]))
+    recipe = reg.create_recipe(feature_set_id=fs_id)
+    assert isinstance(recipe, ResearchRecipeRecord) and recipe.recipe_id
+    reg.update_run_heartbeat("legacy_run", progress={"step": 2}, log_tail="running")
+
+    reopened = FactorRegistry(legacy_db)
+    with closing(reopened._get_connection()) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 2
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert reopened.journal_mode() == "wal"
+    second = reopened.lock_factor_version(factor.id)
+    assert second.version == 2
+    assert reopened.list_factor_versions(factor.id) == [first, second]
+    assert reopened.get_recipe(recipe.recipe_id) == recipe
+    assert reopened.create_recipe(feature_set_id=fs_id) == recipe
+    run = reopened.get_run("legacy_run")
+    assert run is not None and run.market == "futures" and run.n_evaluated == 7
+    assert run.heartbeat_at and run.log_tail == "running"
+    assert run.progress_json and json.loads(run.progress_json) == {"step": 2}
+    reopened.finish_run("legacy_run")
+    completed = reg.get_run("legacy_run")
+    assert completed is not None and completed.status == "completed" and completed.finished_at
+
+
+def test_failed_factor_rebuild_rolls_back(legacy_db: Path) -> None:
+    with closing(sqlite3.connect(legacy_db)) as conn:
+        conn.execute("UPDATE factor SET sign = 0")
+        conn.commit()
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+            FactorRegistry(legacy_db)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("SELECT sign FROM factor").fetchall() == [(0,)]
+        assert (
+            conn.execute("SELECT name FROM sqlite_master WHERE name='factor_new'").fetchone()
+            is None
+        )
 
 
 def test_feature_set_and_immutable_research_recipe(tmp_path: Path) -> None:

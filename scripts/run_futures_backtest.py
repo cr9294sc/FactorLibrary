@@ -15,7 +15,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 
-from factorlib.core.config import BacktestConfig, CapitalConfig, ExecutionConfig, PortfolioConfig
+from factorlib.core.config import CapitalConfig
 from factorlib.core.panel import Panel
 from factorlib.core.panel_utils import cs_zscore_matrix, iso_str, slice_panel, to_json_safe
 from factorlib.core.probe import (
@@ -25,6 +25,7 @@ from factorlib.core.probe import (
 )
 from factorlib.core.synthetic import create_synthetic_futures_panel
 from factorlib.markets.futures.backtest import run_futures_backtest_pipeline
+from factorlib.markets.futures.config import BacktestConfig, ExecutionConfig, PortfolioConfig
 from factorlib.markets.futures.optimizer import FuturesOptimizerConfig, FuturesPortfolioOptimizer
 from factorlib.markets.futures.profile import FuturesProfile
 from factorlib.markets.futures.risk_model import (
@@ -33,6 +34,7 @@ from factorlib.markets.futures.risk_model import (
     compute_equal_weight_benchmark,
 )
 from factorlib.markets.profile import PanelSpec
+from factorlib.markets.registry import get_profile
 
 
 def parse_args(args: list[str] | None = None) -> argparse.Namespace:
@@ -186,7 +188,7 @@ def main(cli_args: list[str] | None = None) -> int:
             expression=expr,
             postprocess=pp_steps,
         )
-        raw_scores, _ = evaluate_factor_definition(defn, panel)
+        raw_scores, _ = evaluate_factor_definition(defn, panel, profile=get_profile("futures"))
         scores = (
             cs_zscore_matrix(raw_scores, panel.mask)
             if args.strategy_style == "cs"

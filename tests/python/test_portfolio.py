@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from factorlib.core.config import PortfolioConfig
 from factorlib.core.portfolio import (
     build_portfolio_weights,
     compute_daily_returns_from_prices,
 )
+from factorlib.markets.futures.config import PortfolioConfig
+from factorlib.markets.registry import get_profile
 
 
 def test_compute_daily_returns():
@@ -52,7 +53,7 @@ def test_build_portfolio_weights_basic():
         rebalance_buffer=0.01,
     )
 
-    weights = build_portfolio_weights(scores, returns, mask, cfg)
+    weights = build_portfolio_weights(scores, returns, mask, cfg, profile=get_profile("futures"))
 
     assert weights.shape == (T, N)
     assert weights.flags.f_contiguous
@@ -91,7 +92,7 @@ def test_build_portfolio_weights_turnover_buffer():
         rebalance_buffer=0.05,
     )
 
-    weights = build_portfolio_weights(scores, returns, mask, cfg)
+    weights = build_portfolio_weights(scores, returns, mask, cfg, profile=get_profile("futures"))
 
     # 第 15 天得分变动极小，触发缓冲带，权重应与第 14 天完全一致
     np.testing.assert_allclose(weights[15, :], weights[14, :], atol=1e-7)
@@ -106,4 +107,4 @@ def test_build_portfolio_weights_dimension_mismatch():
     cfg = PortfolioConfig()
 
     with pytest.raises(ValueError, match="维度必须完全一致"):
-        build_portfolio_weights(scores, returns, mask, cfg)
+        build_portfolio_weights(scores, returns, mask, cfg, profile=get_profile("futures"))

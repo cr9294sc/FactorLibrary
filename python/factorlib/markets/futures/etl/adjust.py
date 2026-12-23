@@ -25,7 +25,7 @@ from pathlib import Path
 
 import polars as pl
 
-from factorlib.core.config import DataConfig
+from factorlib.markets.futures.config import DataConfig
 
 from .io import scan_dataset
 

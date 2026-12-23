@@ -17,8 +17,8 @@ import factorlib_core
 import numpy as np
 import polars as pl
 
-from factorlib.core._hooks import resolve_panel_market, resolve_profile
 from factorlib.core.panel import Panel
+from factorlib.core.protocols import BacktestProfileProtocol, require_profile
 
 
 @dataclass
@@ -118,7 +118,7 @@ def run_backtest(
     weights: np.ndarray,
     config: Any | None = None,
     adapter: Any | None = None,
-    profile: Any | None = None,
+    profile: BacktestProfileProtocol | None = None,
     *,
     benchmark_returns: np.ndarray | None = None,
     benchmark_dates: Sequence[Any] | np.ndarray | None = None,
@@ -126,12 +126,7 @@ def run_backtest(
     benchmark_mode: Literal["excess", "absolute"] = "excess",
 ) -> BacktestResult:
     """按 `MarketProfile` 分发执行实盘持仓级回测。"""
-    resolved_profile = profile
-    if resolved_profile is None:
-        market = getattr(adapter, "name", None) if adapter is not None else None
-        if not isinstance(market, str) or not market:
-            market = resolve_panel_market(panel, default="futures")
-        resolved_profile = resolve_profile(market)
+    resolved_profile = require_profile(profile)
 
     kwargs: dict[str, Any] = {}
     if resolved_profile.name == "stocks":

@@ -31,7 +31,6 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 from factorlib.core.backtest import run_backtest
-from factorlib.core.config import load_backtest_config
 from factorlib.core.evaluate import evaluate_factor_v4_stats
 from factorlib.core.panel import Panel
 from factorlib.core.portfolio import build_portfolio_weights, compute_daily_returns_from_prices
@@ -43,6 +42,8 @@ from factorlib.core.probe import (
 )
 from factorlib.core.report import generate_html_report, summary_dict
 from factorlib.markets.futures.adapter import FuturesMarketAdapter
+from factorlib.markets.futures.config import load_backtest_config
+from factorlib.markets.registry import get_profile
 
 
 def parse_args(args: list[str] | None = None) -> argparse.Namespace:
@@ -186,18 +187,22 @@ def main(cli_args: list[str] | None = None) -> int:
             f"[INFO] 执行静态探针与因子求值 ({defn.factor_type}): "
             f"postprocess={[s.op for s in defn.postprocess]}"
         )
-        scores, probe_rep = evaluate_factor_definition(defn, panel)
-        v4_stats = evaluate_factor_v4_stats(scores, panel)
+        scores, probe_rep = evaluate_factor_definition(defn, panel, profile=get_profile("futures"))
+        v4_stats = evaluate_factor_v4_stats(scores, panel, profile=get_profile("futures"))
 
     # 4. 构建组合目标连续权重矩阵 W (T x N)
     print("[INFO] 开始组合构建: 波动率平价、收缩协方差、持仓截断与缓冲带调仓...")
     close_field = panel.get_field("close")
     returns = compute_daily_returns_from_prices(close_field)
-    weights = build_portfolio_weights(scores, returns, panel.mask, cfg.portfolio)
+    weights = build_portfolio_weights(
+        scores, returns, panel.mask, cfg.portfolio, profile=get_profile("futures")
+    )
 
     # 5. 执行 Rust 期货实盘状态机回测
     print("[INFO] 调用 Rust 内核执行逐日盯市 (Mark-to-Market) 状态机回测...")
-    result = run_backtest(panel, weights, config=cfg, adapter=adapter)
+    result = run_backtest(
+        panel, weights, config=cfg, adapter=adapter, profile=get_profile("futures")
+    )
 
     # 6. 生成交互式 HTML 诊断报告与 JSON 汇总
     html_file = out_dir / "report.html"

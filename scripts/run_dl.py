@@ -338,6 +338,7 @@ def run_dl_cli(args: argparse.Namespace, root_dir: Path | None = None) -> int:
                 registry,
                 [fid],
                 market=market,
+                profile=get_profile(market),
                 horizon=horizon,
                 min_names=max(3, min(5, panel.N // 2)),
             )

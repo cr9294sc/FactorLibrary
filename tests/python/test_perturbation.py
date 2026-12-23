@@ -18,14 +18,14 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 import pytest
-from factorlib.core.config import (
+from factorlib.core.panel import Panel
+from factorlib.markets.futures.config import (
     DataConfig,
     DominantConfig,
     UniverseConfig,
     load_data_config,
     load_universe_config,
 )
-from factorlib.core.panel import Panel
 from factorlib.markets.futures.etl.build import build_panel
 
 
@@ -637,7 +637,6 @@ def test_stock_perturbation_causality(tmp_path: Path):
 
 def test_lb_barra_and_bridge_perturbation_causality(tmp_path: Path):
     """Phase 2 因果摄动测试：篡改 T > T_perturb 的 Barra 暴露/特质收益/市值，历史估计必须 0 差值。"""
-    from factorlib.core.config import StockDataConfig, StockUniverseFilterConfig
     from factorlib.markets.profile import PanelSpec
     from factorlib.markets.stocks.ares_bridge import BARRA_STYLE_FACTORS, build_lb_barra_panel
     from factorlib.markets.stocks.barra import (
@@ -645,6 +644,7 @@ def test_lb_barra_and_bridge_perturbation_causality(tmp_path: Path):
         estimate_dynamic_specific_variance,
     )
     from factorlib.markets.stocks.bridge import RiskView, SignalBridge
+    from factorlib.markets.stocks.config import StockDataConfig, StockUniverseFilterConfig
     from factorlib.markets.stocks.profile import StocksProfile
 
     from tests.python.test_stocks_lb_barra_phase1 import _make_synthetic_lb_assets
@@ -815,7 +815,7 @@ def test_futures_dual_clock_perturbation(tmp_path: Path):
                 )
         pl.DataFrame(m1_rows).write_parquet(rdir / "bar_1m" / "full" / "bar_1m_2024_01.parquet")
 
-    from factorlib.core.config import ExecPriceConfig
+    from factorlib.markets.futures.config import ExecPriceConfig
 
     cfg_base = DataConfig(
         raw_dir=raw_base,
@@ -895,15 +895,15 @@ def test_futures_closed_loop_full_pipeline_perturbation(tmp_path: Path):
     """M5 期货双时钟全链路因果摄动测试：ETL -> 6风格 -> 14因子风险模型 -> 组合优化 -> Rust futures.rs v2。"""
     from datetime import timedelta
 
-    from factorlib.core.config import (
+    from factorlib.core.config import CapitalConfig
+    from factorlib.markets.futures.adapter import FuturesMarketAdapter
+    from factorlib.markets.futures.backtest import run_futures_backtest_pipeline
+    from factorlib.markets.futures.config import (
         BacktestConfig,
-        CapitalConfig,
         ExecPriceConfig,
         ExecutionConfig,
         PortfolioConfig,
     )
-    from factorlib.markets.futures.adapter import FuturesMarketAdapter
-    from factorlib.markets.futures.backtest import run_futures_backtest_pipeline
     from factorlib.markets.futures.etl.fields import AUX_BACKTEST_FIELDS
     from factorlib.markets.futures.optimizer import (
         FuturesOptimizerConfig,

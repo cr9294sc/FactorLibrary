@@ -20,12 +20,12 @@ import numpy as np
 import polars as pl
 from scipy.stats import spearmanr
 
-from factorlib.core._hooks import resolve_panel_market
 from factorlib.core.config import MLConfig
 from factorlib.core.labels import require_label_horizon
 from factorlib.core.panel import Panel
 from factorlib.core.preprocess import metric_mask
 from factorlib.core.probe import FactorDefinition, evaluate_factor_definition
+from factorlib.core.protocols import resolve_panel_market
 from factorlib.core.registry import FactorRecord, FactorRegistry, FeatureSetRecord
 from factorlib.core.runs import RunTracker
 from factorlib.ml.dataset import MLDatasetBuilder
@@ -173,6 +173,7 @@ class WalkForwardPipeline:
         registry: FactorRegistry,
         *,
         market: str | None = None,
+        profile: Any | None = None,
         feature_set: FeatureSetRecord | dict[str, Any] | None = None,
         factor_ids: Sequence[int] | None = None,
     ) -> WalkForwardPipeline:
@@ -226,7 +227,7 @@ class WalkForwardPipeline:
                     if f.materialization_path and not defn_dict.get("materialization_path"):
                         defn_dict["materialization_path"] = f.materialization_path
                     defn = FactorDefinition.from_dict(defn_dict)
-                    mat, _ = evaluate_factor_definition(defn, panel, engine=engine)
+                    mat, _ = evaluate_factor_definition(defn, panel, engine=engine, profile=profile)
                 elif f.materialization_path and f.id is not None:
                     loaded = registry.load_materialized_factor(f.id)
                     if loaded is None:

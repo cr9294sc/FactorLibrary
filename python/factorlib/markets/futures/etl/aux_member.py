@@ -22,7 +22,7 @@ from pathlib import Path
 
 import polars as pl
 
-from factorlib.core.config import DataConfig
+from factorlib.markets.futures.config import DataConfig
 
 from .calendar import apply_alt_data_lag, lag_by_idx
 from .io import scan_dataset

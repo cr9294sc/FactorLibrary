@@ -33,13 +33,6 @@ import polars as pl
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 
-from factorlib.core.config import (
-    StockBacktestConfig,
-    StockFeesConfig,
-    apply_stock_backtest_profile,
-    load_stock_backtest_config,
-    load_stock_fees_config,
-)
 from factorlib.core.errors import ConfigError
 from factorlib.core.evaluate import evaluate_factor_v4_stats
 from factorlib.core.panel import Panel
@@ -52,8 +45,16 @@ from factorlib.core.probe import (
 from factorlib.core.report import generate_html_report, summary_dict
 from factorlib.core.synthetic import create_synthetic_stocks_panel
 from factorlib.markets.profile import PanelSpec
+from factorlib.markets.registry import get_profile
 from factorlib.markets.stocks.backtest import run_stock_backtest_pipeline
 from factorlib.markets.stocks.bridge import BridgeAuditReport, SignalBridge
+from factorlib.markets.stocks.config import (
+    StockBacktestConfig,
+    StockFeesConfig,
+    apply_stock_backtest_profile,
+    load_stock_backtest_config,
+    load_stock_fees_config,
+)
 from factorlib.markets.stocks.profile import StocksProfile
 
 
@@ -360,8 +361,10 @@ def main(cli_args: list[str] | None = None, root_dir: Path | None = None) -> int
         defn = _resolve_factor_definition(args)
         rq_panel = barra_panel if args.synthetic else profile.load_panel(PanelSpec(version="rq"))
         print(f"[INFO] 在 rq 域求值因子 ({defn.name}) 并计算统计归因...")
-        scores_rq, probe_rep = evaluate_factor_definition(defn, rq_panel)
-        v4_stats = evaluate_factor_v4_stats(scores_rq, rq_panel)
+        scores_rq, probe_rep = evaluate_factor_definition(
+            defn, rq_panel, profile=get_profile("stocks")
+        )
+        v4_stats = evaluate_factor_v4_stats(scores_rq, rq_panel, profile=get_profile("stocks"))
         print(f"[INFO] 经 SignalBridge ({align}) 将 rq 信号单向投影至 barra...")
         scores_barra, bridge_report = SignalBridge.from_panel(
             rq_panel,

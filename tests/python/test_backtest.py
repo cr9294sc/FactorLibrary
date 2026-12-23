@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import numpy as np
 from factorlib.core.backtest import BacktestResult, run_backtest, run_fast_backtest
-from factorlib.core.config import BacktestConfig, CapitalConfig, ExecutionConfig, PortfolioConfig
+from factorlib.core.config import CapitalConfig
 from factorlib.core.panel import Panel
+from factorlib.markets.futures.config import BacktestConfig, ExecutionConfig, PortfolioConfig
+from factorlib.markets.registry import get_profile
 
 
 def test_run_fast_backtest_basic():
@@ -91,7 +93,7 @@ def test_run_futures_backtest_identity_and_limit_lock():
         execution=ExecutionConfig(max_margin_ratio=0.50, margin_safety_multiplier=1.0),
     )
 
-    res: BacktestResult = run_backtest(panel, weights, config=cfg)
+    res: BacktestResult = run_backtest(panel, weights, config=cfg, profile=get_profile("futures"))
 
     # 1. 验证逐日盯市守恒定律 E_d - E_{d-1} == net_pnl_d
     for d in range(1, T):
@@ -168,7 +170,7 @@ def test_run_futures_backtest_roll_nan_fallback_no_cross_contract_gap():
         execution=ExecutionConfig(max_margin_ratio=0.50, margin_safety_multiplier=1.0),
     )
 
-    res: BacktestResult = run_backtest(panel, weights, config=cfg)
+    res: BacktestResult = run_backtest(panel, weights, config=cfg, profile=get_profile("futures"))
 
     # 1. 资金守恒验证
     for d in range(1, T):
@@ -220,7 +222,7 @@ def test_run_futures_backtest_margin_scale_down():
         execution=ExecutionConfig(max_margin_ratio=0.50),
     )
 
-    res = run_backtest(panel, weights, config=cfg)
+    res = run_backtest(panel, weights, config=cfg, profile=get_profile("futures"))
     # 实际保证金占用不得超过最大上限 50%
     assert res.margin_used[1] <= 50_000.0 + 1e-4
 
@@ -265,7 +267,7 @@ def test_run_futures_backtest_bankruptcy_safe_no_nan():
         execution=ExecutionConfig(max_margin_ratio=1.0, margin_safety_multiplier=1.0),
     )
 
-    res = run_backtest(panel, weights, config=cfg)
+    res = run_backtest(panel, weights, config=cfg, profile=get_profile("futures"))
 
     # Day 1 穿仓：净值跌为负数
     assert res.equity[1] < 0.0
@@ -311,7 +313,7 @@ def test_run_futures_backtest_position_flip_and_close_today_spec():
         execution=ExecutionConfig(max_margin_ratio=0.50, margin_safety_multiplier=1.0),
     )
 
-    res = run_backtest(panel, weights, config=cfg)
+    res = run_backtest(panel, weights, config=cfg, profile=get_profile("futures"))
     lots_d1 = res.positions[1, 0]
     lots_d2 = res.positions[2, 0]
     assert lots_d1 > 0
@@ -361,7 +363,7 @@ def test_run_futures_backtest_roll_bidirectional_cost():
         execution=ExecutionConfig(max_margin_ratio=0.50, margin_safety_multiplier=1.0),
     )
 
-    res = run_backtest(panel, weights, config=cfg)
+    res = run_backtest(panel, weights, config=cfg, profile=get_profile("futures"))
 
     # 换月日 Day 2 展期成本包含平旧和开新双边成本
     lots = res.positions[1, 0]
@@ -416,8 +418,8 @@ def test_backtest_leading_warmup_zeros_excluded_from_annualized_metrics():
         capital=CapitalConfig(init_cash=1_000_000.0),
         execution=ExecutionConfig(max_margin_ratio=0.50, margin_safety_multiplier=1.0),
     )
-    res_full = run_backtest(panel_full, weights_full, config=cfg)
-    res_act = run_backtest(panel_act, weights_act, config=cfg)
+    res_full = run_backtest(panel_full, weights_full, config=cfg, profile=get_profile("futures"))
+    res_act = run_backtest(panel_act, weights_act, config=cfg, profile=get_profile("futures"))
 
     assert len(res_full.equity) == T
     assert np.allclose(res_full.equity[: warmup + 1], 1_000_000.0)

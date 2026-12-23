@@ -12,15 +12,15 @@ import factorlib_core
 import numpy as np
 
 from factorlib.core.backtest import BacktestResult
-from factorlib.core.config import (
+from factorlib.core.errors import DataAlignmentError
+from factorlib.core.panel import Panel
+from factorlib.markets.stocks.config import (
     StockBacktestConfig,
     StockExecutionConfig,
     StockFeesConfig,
     load_stock_backtest_config,
     load_stock_fees_config,
 )
-from factorlib.core.errors import DataAlignmentError
-from factorlib.core.panel import Panel
 
 
 def _resolve_exec_and_close_prices(

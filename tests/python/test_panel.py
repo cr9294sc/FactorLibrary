@@ -204,6 +204,7 @@ def test_panel_load_isolates_aux_fields_from_dsl_and_python_sandbox(tmp_path: Pa
             "listed_days": [500, 500, 501, 501],
             "close": [5000.0, 3800.0, 5050.0, 3820.0],
             "volume": [10000.0, 20000.0, 11000.0, 0.0],
+            "unknown_forward_return": [0.1, 0.2, 0.3, 0.4],
             "exec_vwap": [5005.0, 3805.0, 5055.0, 3825.0],
             "exec_vwap_old": [5005.0, 3805.0, 5050.0, 3825.0],
             "open_raw": [5000.0, 3800.0, 5040.0, 3810.0],
@@ -231,6 +232,7 @@ def test_panel_load_isolates_aux_fields_from_dsl_and_python_sandbox(tmp_path: Pa
 
     # 回测/原始/规格辅助列全部隔离在 panel.aux_fields，严禁进入 panel.fields
     expected_aux = (
+        "unknown_forward_return",
         "exec_vwap",
         "exec_vwap_old",
         "open_raw",
@@ -309,3 +311,42 @@ def test_panel_load_limit_mask_checks_volume_without_polluting_fields(tmp_path: 
     assert set(sub.fields.keys()) == {"close", "limit_mask"}
     assert np.isfinite(sub.fields["limit_mask"][0, 0])
     assert np.isnan(sub.fields["limit_mask"][0, 1])
+
+
+def test_field_classification_precedence(tmp_path: Path) -> None:
+    pl.DataFrame(
+        {
+            "trading_date": [date(2024, 1, 2)],
+            "symbol": ["AG"],
+            "in_universe": [True],
+            "custom": [1.0],
+            "other": [2.0],
+        }
+    ).write_parquet(tmp_path / "panel_daily.parquet")
+    (tmp_path / "meta.json").write_text(json.dumps({"aux_field_names": ["custom"]}))
+    panel = Panel.load(tmp_path)
+    assert "custom" in panel.aux_fields and "other" in panel.fields
+
+    specs = [{"name": "custom", "role": "dsl"}, {"name": "other", "role": "aux"}]
+    (tmp_path / "fields.json").write_text(json.dumps({"fields": specs}))
+    panel = Panel.load(tmp_path)
+    assert "custom" in panel.fields and "other" in panel.aux_fields
+
+    panel = Panel.load(tmp_path, aux_field_names={"custom"})
+    assert "custom" in panel.aux_fields and "other" in panel.fields
+
+
+def test_market_name_does_not_dispatch_backtest() -> None:
+    from factorlib.core.backtest import run_backtest
+    from factorlib.core.protocols import resolve_panel_market
+
+    panel = Panel(
+        dates=np.array([date(2024, 1, 2)]),
+        symbols=["AG"],
+        fields={"close": np.ones((1, 1))},
+        mask=np.ones((1, 1), dtype=bool),
+        meta={"market": " STOCKS "},
+    )
+    assert resolve_panel_market(panel) == "stocks"
+    with pytest.raises(ValueError, match="profile"):
+        run_backtest(panel, np.zeros(panel.shape))

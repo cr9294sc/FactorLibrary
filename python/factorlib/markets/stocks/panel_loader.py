@@ -26,11 +26,11 @@ import factorlib_core
 import numpy as np
 import polars as pl
 
-from factorlib.core.config import StockDataConfig, stock_config_hash
 from factorlib.core.errors import DataAlignmentError
 from factorlib.core.io import write_json_atomic, write_parquet_atomic
 from factorlib.core.labels import STOCK_LABEL_HORIZONS, validate_label_clocks
 from factorlib.core.panel import Panel
+from factorlib.markets.stocks.config import StockDataConfig, stock_config_hash
 
 STOCK_AUX_BACKTEST_FIELDS: frozenset[str] = frozenset(
     {

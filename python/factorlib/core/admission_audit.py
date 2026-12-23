@@ -17,10 +17,10 @@ from typing import Any
 import factorlib_core
 import numpy as np
 
-from factorlib.core._hooks import resolve_panel_market, resolve_profile
 from factorlib.core.evaluate import _evaluate_factor_matrix_core
 from factorlib.core.panel import Panel
 from factorlib.core.probe import FactorDefinition, evaluate_factor_definition
+from factorlib.core.protocols import require_profile, resolve_panel_market
 from factorlib.core.registry import FactorRecord, FactorRegistry
 from factorlib.core.styles import _spearman_corr_1d
 
@@ -227,8 +227,9 @@ def audit_candidates(
     panel: Panel,
     registry: FactorRegistry,
     factor_ids: Sequence[int],
-    market: str = "futures",
+    market: str = "",
     *,
+    profile: Any | None = None,
     horizon: int = 5,
     min_valid_icir: float = 0.25,
     max_turnover: float = 0.85,
@@ -239,7 +240,9 @@ def audit_candidates(
 ) -> list[dict[str, Any]]:
     """对候选因子列表执行三关递进式准入审计，并返回每条因子的审计报告。"""
     norm_m = str(market).strip().lower() or resolve_panel_market(panel)
-    profile = resolve_profile(norm_m)
+    profile = require_profile(profile)
+    if profile.name != norm_m:
+        raise ValueError(f"profile.name={profile.name!r} 与市场 {norm_m!r} 不匹配")
     engine = panel.to_rust_engine()
     T, _ = panel.shape
     dates = [str(d) for d in panel.dates]
@@ -508,8 +511,9 @@ def compare_factors(
     panel: Panel,
     registry: FactorRegistry,
     factor_ids: Sequence[int],
-    market: str = "futures",
+    market: str = "",
     *,
+    profile: Any | None = None,
     horizon: int = 5,
     min_names: int = 5,
     n_quantiles: int = 5,
@@ -519,7 +523,9 @@ def compare_factors(
         raise ValueError("多因子 A/B 对比需选择 2~6 个因子")
 
     norm_m = str(market).strip().lower() or resolve_panel_market(panel)
-    profile = resolve_profile(norm_m)
+    profile = require_profile(profile)
+    if profile.name != norm_m:
+        raise ValueError(f"profile.name={profile.name!r} 与市场 {norm_m!r} 不匹配")
     engine = panel.to_rust_engine()
     T, _ = panel.shape
     dates = [str(d) for d in panel.dates]

@@ -10,15 +10,7 @@ from typing import Any
 import factorlib_core
 import numpy as np
 
-from factorlib.core.config import (
-    ConfigError,
-    StockDataConfig,
-    StockFeesConfig,
-    StockPortfolioConfig,
-    load_stock_data_config,
-    load_stock_datasets_config,
-    load_stock_fees_config,
-)
+from factorlib.core.config import ConfigError
 from factorlib.core.errors import DataAlignmentError
 from factorlib.core.extensions import ExtensionPackMeta, discover_extension_packs
 from factorlib.core.labels import STOCK_LABEL_HORIZONS, parse_label_horizon
@@ -36,6 +28,14 @@ from factorlib.markets.stocks.ares_bridge import BARRA_STYLE_FACTORS, load_lb_ba
 from factorlib.markets.stocks.backtest import StocksBacktester
 from factorlib.markets.stocks.barra import BarraRiskModelStore
 from factorlib.markets.stocks.bridge import BridgeAuditReport, RiskView, SignalBridge
+from factorlib.markets.stocks.config import (
+    StockDataConfig,
+    StockFeesConfig,
+    StockPortfolioConfig,
+    load_stock_data_config,
+    load_stock_datasets_config,
+    load_stock_fees_config,
+)
 from factorlib.markets.stocks.extensions import StocksMinutePackBuilder
 from factorlib.markets.stocks.panel_loader import (
     STOCK_AUX_BACKTEST_FIELDS,
@@ -612,7 +612,7 @@ class StocksProfile:
         force_numpy: bool = False,
     ) -> Any:
         """构造 `BarraPortfolioOptimizer`（含风险库、基准权重与求解器配置）。"""
-        from factorlib.core.config import load_stock_barra_config
+        from factorlib.markets.stocks.config import load_stock_barra_config
         from factorlib.markets.stocks.optimizer import (
             BarraOptimizerConfig,
             BarraPortfolioOptimizer,
@@ -647,7 +647,7 @@ class StocksProfile:
 
     def backtest_config(self) -> Any:
         """加载 `configs/stocks/backtest.yaml`（缺失时回退默认契约）。"""
-        from factorlib.core.config import load_stock_backtest_config
+        from factorlib.markets.stocks.config import load_stock_backtest_config
 
         path = self.paths().config_dir / "backtest.yaml"
         return load_stock_backtest_config(path, root=self.root) if path.exists() else None
@@ -727,7 +727,7 @@ class StocksProfile:
 
     def barra_config(self) -> Any:
         """加载 `configs/stocks/barra.yaml`（缺失时回退默认 Barra 契约）。"""
-        from factorlib.core.config import StockBarraConfig, load_stock_barra_config
+        from factorlib.markets.stocks.config import StockBarraConfig, load_stock_barra_config
 
         path = self.paths().config_dir / "barra.yaml"
         if path.exists():

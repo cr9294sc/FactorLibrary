@@ -15,8 +15,7 @@ from typing import Any
 
 import numpy as np
 
-from factorlib.core._hooks import resolve_panel_market, resolve_profile
-from factorlib.core.config import PortfolioConfig
+from factorlib.core.protocols import require_profile
 
 
 def compute_daily_returns_from_prices(prices: np.ndarray) -> np.ndarray:
@@ -95,15 +94,11 @@ def build_portfolio_weights(
     panel: Any | None = None,
 ) -> np.ndarray:
     """按 `MarketProfile` 分发构造目标连续权重矩阵 W (T x N, order='F')。"""
-    resolved_profile = profile
-    if resolved_profile is None:
-        market = resolve_panel_market(panel, default="futures") if panel is not None else "futures"
-        resolved_profile = resolve_profile(market)
-    effective_cfg = cfg if cfg is not None else PortfolioConfig()
+    resolved_profile = require_profile(profile)
     return resolved_profile.build_weights(
         scores=scores,
         returns=returns,
         mask=mask,
-        config=effective_cfg,
+        config=cfg,
         panel=panel,
     )

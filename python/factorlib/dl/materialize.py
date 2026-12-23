@@ -14,10 +14,11 @@ from typing import Any
 
 import numpy as np
 
-from factorlib.core._hooks import resolve_panel_market, resolve_profile
 from factorlib.core.evaluate import _evaluate_factor_matrix_core
 from factorlib.core.panel import Panel
+from factorlib.core.protocols import resolve_panel_market
 from factorlib.core.registry import FactorMetricsRecord, FactorRegistry
+from factorlib.markets.registry import get_profile
 
 
 def evaluate_and_materialize_dl_alpha(
@@ -40,7 +41,7 @@ def evaluate_and_materialize_dl_alpha(
 ) -> tuple[int, Sequence[FactorMetricsRecord]]:
     """使用 Rust 内核评估纯 OOS `dl_alpha` 矩阵，并物化为 `.npz` + 注册 SQLite。"""
     norm_m = str(market or resolve_panel_market(panel)).strip().lower()
-    profile = resolve_profile(norm_m)
+    profile = get_profile(norm_m)
     engine = panel.to_rust_engine()
     data_version = str(panel.meta.get("panel_version", "v1"))
 

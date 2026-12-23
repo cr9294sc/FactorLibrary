@@ -14,8 +14,8 @@ import math
 
 import numpy as np
 
-from factorlib.core.config import StockPortfolioConfig
 from factorlib.core.portfolio import apply_turnover_buffer, clip_and_normalize_weights
+from factorlib.markets.stocks.config import StockPortfolioConfig
 
 
 def build_stocks_portfolio_weights(

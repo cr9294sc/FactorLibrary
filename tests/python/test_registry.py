@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -21,6 +23,7 @@ from factorlib.core.registry import (
     FactorRecord,
     FactorRegistry,
 )
+from factorlib.core.runs import RunTracker
 
 
 @pytest.fixture
@@ -264,3 +267,49 @@ def test_experiment_run_tracking(registry: FactorRegistry):
     runs = registry.list_runs(kind="gp", status="completed")
     assert len(runs) == 1
     assert runs[0].run_id == "gp_20261020_001"
+
+
+def test_registry_reopen_and_transaction_rollback(registry: FactorRegistry, tmp_path: Path) -> None:
+    """临时数据库重复初始化保持数据，失败事务不会留下半成品。"""
+    factor = FactorRecord(
+        canon_expr="close",
+        canon_hash="hash_reopen",
+        source="manual",
+        status="candidate",
+    )
+    factor_id = registry.register_factor(factor)
+    reopened = FactorRegistry(db_path=tmp_path / "test_factors.sqlite")
+    assert reopened.get_factor(factor_id) is not None
+    assert reopened.journal_mode() == "wal"
+
+    # 构造后模拟指标被修改，让第二条写入触发数据库 CHECK 约束。
+    invalid = FactorMetricsRecord(split="valid", horizon=5)
+    invalid.split = "invalid"
+    factor.status = "active"
+    factor.metrics = [FactorMetricsRecord(split="train", horizon=5), invalid]
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+        reopened.register_factor(factor, upsert=True)
+    stored = registry.get_factor(factor_id)
+    assert stored is not None and stored.status == "candidate"
+    assert stored.metrics == []
+
+
+def test_tracker_heartbeat_and_completion(registry: FactorRegistry, tmp_path: Path) -> None:
+    tracker = RunTracker(run_id="tracked", runs_root=tmp_path, registry=registry)
+    progress = {"generation": 3}
+    tracker.update_heartbeat(progress=progress, log_tail="第三代")
+    run = registry.get_run(tracker.run_id)
+    assert run is not None and run.status == "running"
+    assert run.run_dir == str(tmp_path / "tracked")
+    heartbeat = json.loads((tracker.run_dir / "heartbeat.json").read_text(encoding="utf-8"))
+    assert run.heartbeat_at and heartbeat["heartbeat_at"]
+    assert run.progress_json and json.loads(run.progress_json) == heartbeat["progress"] == progress
+    assert run.log_tail == heartbeat["log_tail"] == "第三代"
+
+    tracker.finish(n_evaluated=42)
+    finished = registry.get_run(tracker.run_id)
+    meta = json.loads((tracker.run_dir / "run_meta.json").read_text(encoding="utf-8"))
+    assert finished is not None and finished.finished_at and meta["finished_at"]
+    assert finished.status == meta["status"] == "completed"
+    assert finished.n_evaluated == meta["n_evaluated"] == 42
+    assert finished.progress_json == run.progress_json

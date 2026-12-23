@@ -37,11 +37,7 @@ from factorlib.core.config import (  # noqa: E402
     GPConfig,
     LightGBMConfig,
     MLConfig,
-    StockFeesConfig,
-    StockPortfolioConfig,
     WalkForwardConfig,
-    load_stock_backtest_config,
-    load_stock_barra_config,
 )
 from factorlib.core.errors import ConfigError, DataAlignmentError  # noqa: E402
 from factorlib.core.evaluate import calc_active_performance_metrics  # noqa: E402
@@ -60,6 +56,12 @@ from factorlib.markets.stocks.barra import (  # noqa: E402
     attribute_barra_portfolio_returns,
 )
 from factorlib.markets.stocks.bridge import SignalBridge  # noqa: E402
+from factorlib.markets.stocks.config import (  # noqa: E402
+    StockFeesConfig,
+    StockPortfolioConfig,
+    load_stock_backtest_config,
+    load_stock_barra_config,
+)
 from factorlib.markets.stocks.optimizer import (  # noqa: E402
     BarraOptimizerConfig,
     BarraPortfolioOptimizer,

@@ -21,9 +21,9 @@ from typing import Any
 import factorlib_core
 import numpy as np
 
-from factorlib.core._hooks import resolve_profile
 from factorlib.core.ops_ref import ts_mean as ts_mean_ref
 from factorlib.core.panel import Panel
+from factorlib.core.protocols import require_profile
 
 STYLE_NAMES: tuple[str, ...] = (
     "SIZE",
@@ -190,14 +190,14 @@ def _causal_pct_change_allow_short(close: np.ndarray, window: int) -> np.ndarray
     return out
 
 
-def compute_futures_styles(panel: Panel) -> dict[str, np.ndarray]:
+def compute_futures_styles(panel: Panel, *, profile: Any | None = None) -> dict[str, np.ndarray]:
     """[已弃用] 请使用 `profile.style_factors(panel)` 或 `factorlib.markets.futures.styles.compute_futures_styles`。"""
     warnings.warn(
         "core.styles.compute_futures_styles 已迁至 markets/futures/styles.py，将在下个版本移除。",
         DeprecationWarning,
         stacklevel=2,
     )
-    return resolve_profile("futures").style_factors(panel)
+    return require_profile(profile).style_factors(panel)
 
 
 def compute_style_exposures(

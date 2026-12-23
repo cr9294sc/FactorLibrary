@@ -9,9 +9,9 @@ import factorlib_core
 import numpy as np
 
 from factorlib.core.backtest import BacktestResult
-from factorlib.core.config import BacktestConfig
 from factorlib.core.panel import Panel
 from factorlib.markets.futures.adapter import FuturesMarketAdapter
+from factorlib.markets.futures.config import BacktestConfig
 
 
 def _resolve_futures_exec_prices(

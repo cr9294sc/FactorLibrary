@@ -37,12 +37,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 
 from factorlib.core.backtest import BacktestResult, run_backtest
-from factorlib.core.config import (
-    BacktestConfig,
-    load_backtest_config,
-    load_gp_config,
-    load_ml_config,
-)
+from factorlib.core.config import load_gp_config, load_ml_config
 from factorlib.core.evaluate import evaluate_factor, get_seed_factors
 from factorlib.core.panel import Panel
 from factorlib.core.portfolio import build_portfolio_weights, compute_daily_returns_from_prices
@@ -51,6 +46,8 @@ from factorlib.core.report import generate_html_report, summary_dict
 from factorlib.core.runs import RunTracker
 from factorlib.gp.engine import GPEngine
 from factorlib.markets.futures.adapter import FuturesMarketAdapter
+from factorlib.markets.futures.config import BacktestConfig, load_backtest_config
+from factorlib.markets.registry import get_profile
 from factorlib.ml.pipeline import WalkForwardPipeline
 
 
@@ -229,7 +226,7 @@ def run_pipeline(
                 else:
                     s_name = str(s_item)
                     s_expr = str(s_item)
-                eval_res = evaluate_factor(panel, s_expr)
+                eval_res = evaluate_factor(panel, s_expr, profile=get_profile("futures"))
                 rec = eval_res.to_factor_record(
                     source="seed",
                     source_run="pipeline_seed_init",
@@ -348,7 +345,9 @@ def run_pipeline(
     bt_cfg: BacktestConfig = load_backtest_config(backtest_config_path)
     close_field = panel.get_field("close")
     returns = compute_daily_returns_from_prices(close_field)
-    weights = build_portfolio_weights(scores, returns, panel.mask, bt_cfg.portfolio)
+    weights = build_portfolio_weights(
+        scores, returns, panel.mask, bt_cfg.portfolio, profile=get_profile("futures")
+    )
 
     valid_weight_days = np.sum(np.any(~np.isnan(weights) & (weights != 0.0), axis=1))
     logging.info(
@@ -358,7 +357,9 @@ def run_pipeline(
     # 7. Stage 6: 执行 Rust 实盘口径向量化回测
     logging.info("[Stage 6/6] 调用 Rust 极速计算内核执行期货实盘语义回测...")
     adapter = FuturesMarketAdapter(fees_config_path=fees_config_path)
-    bt_result: BacktestResult = run_backtest(panel, weights, config=bt_cfg, adapter=adapter)
+    bt_result: BacktestResult = run_backtest(
+        panel, weights, config=bt_cfg, adapter=adapter, profile=get_profile("futures")
+    )
 
     # 8. 产出报告与诊断汇总
     html_file = out_dir / "report.html"

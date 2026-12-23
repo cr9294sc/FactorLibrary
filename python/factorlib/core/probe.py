@@ -22,9 +22,9 @@ from typing import Any
 import factorlib_core
 import numpy as np
 
-from factorlib.core._hooks import resolve_panel_market, resolve_profile
 from factorlib.core.catalog import POSTPROCESS_SPECS, RECOMMENDED_POSTPROCESS_PRESETS
 from factorlib.core.panel import Panel, compute_limit_mask
+from factorlib.core.protocols import require_profile
 from factorlib.core.styles import STYLE_DEFINITIONS, STYLE_NAMES
 from factorlib.core.variable_aliases import (
     UNMAPPED_MCP_VARIABLES,
@@ -778,10 +778,7 @@ def _resolve_implicit_field(
         or (styles_cache is not None and field_name in styles_cache)
     ):
         if styles_cache is None:
-            resolved_profile = (
-                profile if profile is not None else resolve_profile(resolve_panel_market(panel))
-            )
-            styles_cache = resolved_profile.style_factors(panel)
+            styles_cache = require_profile(profile).style_factors(panel)
         if field_name in styles_cache:
             return np.asfortranarray(styles_cache[field_name], dtype=np.float64), styles_cache
 

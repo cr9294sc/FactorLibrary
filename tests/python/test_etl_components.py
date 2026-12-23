@@ -7,7 +7,7 @@ from datetime import date
 
 import numpy as np
 import polars as pl
-from factorlib.core.config import MinuteFeaturesConfig, UniverseConfig
+from factorlib.markets.futures.config import MinuteFeaturesConfig, UniverseConfig
 from factorlib.markets.futures.etl.calendar import dense_grid, lag_by_idx
 from factorlib.markets.futures.etl.exec_price import aggregate_exec
 from factorlib.markets.futures.etl.labels import build_labels
@@ -419,7 +419,7 @@ def test_minute_features_physical_30m_window_and_open_denominator():
 
 def test_alt_data_lag_days_and_deterministic_dedup(tmp_path):
     """验证 P1-06: 盘后另类数据按日期排序后 keep='last' 确定性去重及 alt_data_lag_days=1 滞后开关。"""
-    from factorlib.core.config import DataConfig
+    from factorlib.markets.futures.config import DataConfig
     from factorlib.markets.futures.etl.aux_warehouse import build_warehouse_features
 
     cal = pl.DataFrame(
@@ -456,7 +456,7 @@ def test_alt_data_lag_days_and_deterministic_dedup(tmp_path):
     # 设 chg_lag=1 便于短样本测试
     from dataclasses import replace
 
-    from factorlib.core.config import WarehouseConfig
+    from factorlib.markets.futures.config import WarehouseConfig
 
     wcfg = WarehouseConfig(chg_lag=1, z_window=2, z_min_samples=2, eps=0.0)
     cfg0 = replace(cfg_lag0, warehouse=wcfg)
@@ -642,7 +642,7 @@ def test_dual_clock_labels_and_sector_universe():
 
 def test_adjust_in_universe_split_verification(tmp_path):
     """验证 M1: verify_against_official 对在池与非在池品种分别审计。"""
-    from factorlib.core.config import DataConfig, DominantConfig
+    from factorlib.markets.futures.config import DataConfig, DominantConfig
     from factorlib.markets.futures.etl.adjust import verify_against_official
 
     raw_dir = tmp_path / "raw"

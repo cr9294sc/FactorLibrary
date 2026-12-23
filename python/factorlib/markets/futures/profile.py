@@ -11,11 +11,11 @@ import numpy as np
 import yaml
 
 from factorlib.core.catalog import RECOMMENDED_POSTPROCESS_PRESETS
-from factorlib.core.config import PortfolioConfig
 from factorlib.core.extensions import ExtensionPackMeta, discover_extension_packs
 from factorlib.core.panel import Panel
 from factorlib.core.probe import PostprocessSpec
 from factorlib.markets.futures.backtest import FuturesBacktester
+from factorlib.markets.futures.config import PortfolioConfig
 from factorlib.markets.futures.etl.fields import AUX_BACKTEST_FIELDS
 from factorlib.markets.futures.extensions import FuturesMinutePackBuilder
 from factorlib.markets.futures.portfolio import build_futures_portfolio_weights

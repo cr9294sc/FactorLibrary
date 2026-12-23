@@ -19,12 +19,13 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 import pytest
-from factorlib.core.config import StockDataConfig
 from factorlib.core.errors import DataAlignmentError
 from factorlib.core.panel import Panel
 from factorlib.markets.profile import PanelSpec
+from factorlib.markets.registry import get_profile
 from factorlib.markets.stocks.ares_bridge import _load_benchmark_series
 from factorlib.markets.stocks.bridge import RiskView, SignalBridge
+from factorlib.markets.stocks.config import StockDataConfig
 from factorlib.markets.stocks.panel_loader import (
     StockPanelData,
     StockPanelLoader,
@@ -557,9 +558,13 @@ def test_large_workflow_preserves_requested_horizons(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(portfolio, "build_portfolio_weights", lambda **kwargs: kwargs["scores"])
     monkeypatch.setattr(backtest, "run_backtest", lambda **kwargs: None)
     requested = (1, 2, 5, 10, 20)
-    result = evaluate.run_factor_workflow(panel, "c2c_ret", horizons=requested, force_sign=1)
+    result = evaluate.run_factor_workflow(
+        panel, "c2c_ret", horizons=requested, force_sign=1, profile=get_profile("stocks")
+    )
     assert tuple(result.evaluation.metrics_by_split["full"]) == requested
-    default = evaluate.run_factor_workflow(panel, "c2c_ret", force_sign=1)
+    default = evaluate.run_factor_workflow(
+        panel, "c2c_ret", force_sign=1, profile=get_profile("stocks")
+    )
     assert tuple(default.evaluation.metrics_by_split["full"]) == (1, 5)
     with pytest.raises(KeyError, match="y_3"):
         evaluate.evaluate_factor(panel, "c2c_ret", horizons=(3,))

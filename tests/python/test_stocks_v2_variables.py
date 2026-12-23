@@ -19,7 +19,6 @@ import numpy as np
 import polars as pl
 import pytest
 from factorlib.core.catalog import FactorCatalog
-from factorlib.core.config import load_stock_datasets_config
 from factorlib.core.panel import Panel
 from factorlib.core.probe import FactorDefinition, evaluate_factor_definition, probe_factor
 from factorlib.core.variable_aliases import (
@@ -28,6 +27,7 @@ from factorlib.core.variable_aliases import (
     alias_catalog_entries,
     resolve_expression_aliases,
 )
+from factorlib.markets.stocks.config import load_stock_datasets_config
 from factorlib.markets.stocks.panel_loader import StockPanelLoader
 
 ROOT = Path(__file__).resolve().parents[2]

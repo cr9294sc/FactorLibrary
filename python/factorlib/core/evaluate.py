@@ -22,7 +22,6 @@ from typing import TYPE_CHECKING, Any
 import factorlib_core
 import numpy as np
 
-from factorlib.core._hooks import resolve_panel_market, resolve_profile
 from factorlib.core.errors import DataAlignmentError
 from factorlib.core.labels import STOCK_LABEL_HORIZONS, parse_label_horizon
 from factorlib.core.ops_ref import ref_one_way_weight_turnover
@@ -34,6 +33,7 @@ from factorlib.core.probe import (
     evaluate_factor_definition,
     parse_postprocess_pipeline,
 )
+from factorlib.core.protocols import require_profile, resolve_panel_market
 from factorlib.core.registry import FactorMetricsRecord, FactorRecord, FactorRegistry
 from factorlib.core.styles import (
     _pearson_corr_1d,
@@ -640,7 +640,7 @@ def evaluate_factor_v4_stats(
     eval_start_date: str | None = None,
     eval_end_date: str | None = None,
 ) -> dict[str, Any]:
-    """执行 FactorLab Schema v4 标准统计分布评价 (Layer 1 Statistical Evaluation)。"""
+    """执行 FactorLab Schema v4 标准统计分布评价。未传 profile 时仅计算通用统计，风格暴露为空。"""
     raw_T, N = factor_matrix.shape
     raw_dates = [str(d) for d in panel.dates]
 
@@ -654,10 +654,7 @@ def evaluate_factor_v4_stats(
         eval_start_date = "20160101"
 
     # 先在全长 panel 上取好风格字典（利用面板级缓存），再按评估窗口切片
-    resolved_profile = (
-        profile if profile is not None else resolve_profile(resolve_panel_market(panel))
-    )
-    full_styles_dict = resolved_profile.style_factors(panel)
+    full_styles_dict = profile.style_factors(panel) if profile is not None else {}
 
     if eval_start_date is not None or eval_end_date is not None:
         s_norm = eval_start_date.replace("-", "") if eval_start_date else "00000000"
@@ -1056,9 +1053,7 @@ def run_factor_workflow(
         compute_daily_returns_from_prices,
     )
 
-    resolved_profile = (
-        profile if profile is not None else resolve_profile(resolve_panel_market(panel))
-    )
+    resolved_profile = require_profile(profile)
 
     if isinstance(definition, FactorDefinition):
         defn = definition

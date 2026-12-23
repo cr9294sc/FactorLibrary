@@ -16,14 +16,10 @@ from pathlib import Path
 import factorlib_core
 import numpy as np
 import pytest
-from factorlib.core.config import (
-    BacktestConfig,
-    CapitalConfig,
-    ExecutionConfig,
-    PortfolioConfig,
-)
+from factorlib.core.config import CapitalConfig
 from factorlib.core.panel import Panel
 from factorlib.markets.futures.backtest import run_futures_backtest_pipeline
+from factorlib.markets.futures.config import BacktestConfig, ExecutionConfig, PortfolioConfig
 from factorlib.markets.futures.profile import AUX_BACKTEST_FIELDS
 
 from tests.python.oracles.futures_ledger_ref import simulate_futures_ledger_ref

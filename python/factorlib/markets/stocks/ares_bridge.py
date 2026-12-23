@@ -24,10 +24,10 @@ import numpy as np
 import polars as pl
 import pyarrow.parquet as pq
 
-from factorlib.core.config import StockDataConfig
 from factorlib.core.errors import DataAlignmentError
 from factorlib.core.io import write_json_atomic, write_parquet_atomic
 from factorlib.core.labels import STOCK_LABEL_HORIZONS
+from factorlib.markets.stocks.config import StockDataConfig
 from factorlib.markets.stocks.panel_loader import (
     benchmark_metadata,
     benchmark_returns,

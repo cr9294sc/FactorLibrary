@@ -22,11 +22,11 @@ from typing import Any, NoReturn
 
 import numpy as np
 
-from factorlib.core._hooks import resolve_panel_market
 from factorlib.core.config import GPConfig
 from factorlib.core.errors import ConfigError
 from factorlib.core.labels import assert_label_maturity, parse_label_horizon, validate_trading_dates
 from factorlib.core.panel import Panel
+from factorlib.core.protocols import resolve_panel_market
 from factorlib.core.registry import FactorRegistry, FeatureSetRecord
 from factorlib.core.runs import RunTracker
 from factorlib.gp.admission import AdmissionPipeline, AdmissionSummary, AdmittedFactor

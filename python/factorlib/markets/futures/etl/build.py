@@ -25,7 +25,7 @@ from typing import Any
 
 import polars as pl
 
-from factorlib.core.config import DataConfig, UniverseConfig, load_universe_config
+from factorlib.markets.futures.config import DataConfig, UniverseConfig, load_universe_config
 from factorlib.markets.futures.universe import build_universe
 
 from .adjust import apply_adjustment, verify_against_official

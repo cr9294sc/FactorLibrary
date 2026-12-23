@@ -43,6 +43,7 @@ from factorlib.core.probe import (
     probe_factor,
 )
 from factorlib.core.registry import FactorRegistry
+from factorlib.markets.registry import get_profile
 
 
 def _to_f64_mat(nested: list[list[float | None]]) -> np.ndarray:
@@ -328,8 +329,8 @@ def test_dual_mode_and_postprocess_perturbation_zero_lookahead():
         expression="pct_change(close, 5) - ts_mean(rv, 5)",
         postprocess="baseUniMask,trdMask,MAD:3.0,indNeut,riskNeutMulti:SIZE+VOLATILITY,zScore,emadecay:3",
     )
-    mat_orig_e, _ = evaluate_factor_definition(expr_def, panel_orig)
-    mat_pert_e, _ = evaluate_factor_definition(expr_def, panel_pert)
+    mat_orig_e, _ = evaluate_factor_definition(expr_def, panel_orig, profile=get_profile("futures"))
+    mat_pert_e, _ = evaluate_factor_definition(expr_def, panel_pert, profile=get_profile("futures"))
     _assert_mat_close(
         mat_orig_e[: t_perturb + 1],
         mat_pert_e[: t_perturb + 1],
@@ -351,8 +352,8 @@ def compute(context):
 """,
         postprocess="baseUniMask,trdMask,winsor:0.05,indNeut,riskNeut:CARRY,rank,decay:3",
     )
-    mat_orig_p, _ = evaluate_factor_definition(py_def, panel_orig)
-    mat_pert_p, _ = evaluate_factor_definition(py_def, panel_pert)
+    mat_orig_p, _ = evaluate_factor_definition(py_def, panel_orig, profile=get_profile("futures"))
+    mat_pert_p, _ = evaluate_factor_definition(py_def, panel_pert, profile=get_profile("futures"))
     _assert_mat_close(
         mat_orig_p[: t_perturb + 1],
         mat_pert_p[: t_perturb + 1],
@@ -377,6 +378,7 @@ def test_end_to_end_run_factor_workflow_and_versioning(tmp_path: Path):
     wf_res = run_factor_workflow(
         panel=panel,
         definition=defn,
+        profile=get_profile("futures"),
         registry=reg,
         materialize=True,
         lock_version=True,

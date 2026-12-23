@@ -12,12 +12,12 @@ import warnings
 import numpy as np
 from sklearn.covariance import LedoitWolf
 
-from factorlib.core.config import PortfolioConfig
 from factorlib.core.portfolio import (
     apply_turnover_buffer,
     clip_and_normalize_weights,
     demean_cross_section,
 )
+from factorlib.markets.futures.config import PortfolioConfig
 
 
 def _estimate_shrinkage_covariance(

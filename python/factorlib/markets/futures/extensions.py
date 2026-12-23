@@ -14,8 +14,8 @@ from typing import Any
 
 import polars as pl
 
-from factorlib.core.config import DataConfig, load_data_config
 from factorlib.core.extensions import ExtensionPackMeta, save_extension_pack
+from factorlib.markets.futures.config import DataConfig, load_data_config
 from factorlib.markets.futures.etl.minute_features import FEATURE_COLUMNS, compute_minute_daily
 
 

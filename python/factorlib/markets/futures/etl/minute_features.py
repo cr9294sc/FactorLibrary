@@ -34,7 +34,7 @@ from pathlib import Path
 
 import polars as pl
 
-from factorlib.core.config import DataConfig, MinuteFeaturesConfig
+from factorlib.markets.futures.config import DataConfig, MinuteFeaturesConfig
 
 from .exec_price import aggregate_exec
 from .io import iter_minute_months

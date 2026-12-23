@@ -19,11 +19,11 @@ from typing import Any
 import numpy as np
 import polars as pl
 
-from factorlib.core._hooks import resolve_panel_market, resolve_profile
 from factorlib.core.extensions import (
     ExtensionPack,
     resolve_extension_pack,
 )
+from factorlib.core.protocols import require_profile
 
 # 允许留在 panel.fields 中供分组与掩码算子使用的结构化辅助字段
 STRUCTURAL_PANEL_AUX_FIELDS: frozenset[str] = frozenset(
@@ -77,30 +77,48 @@ DEFAULT_AUX_BACKTEST_FIELDS: frozenset[str] = frozenset(
 )
 
 
+# 无字段清单的旧面板仅开放基础行情和结构列，未知列默认隔离。
+_BASE_DSL_FIELDS = frozenset(
+    {"open", "high", "low", "close", "volume", "turnover", "open_interest"}
+)
+
+
 def _resolve_aux_field_names(
     dir_path: Path,
     aux_field_names: Collection[str] | None,
+    columns: Collection[str],
+    meta: dict[str, Any],
 ) -> frozenset[str]:
-    """确定应隔离进 aux_fields 的列名集合（优先显式参数 -> fields.json -> 默认集合）。"""
+    """显式辅助列清单优先，其次按字段规格、面板元数据和安全默认值分类。"""
     if aux_field_names is not None:
         return frozenset(aux_field_names)
     fields_json = dir_path / "fields.json"
     if fields_json.exists():
         try:
-            with fields_json.open("r", encoding="utf-8") as fh:
-                doc = json.load(fh)
-            parsed = {
-                str(spec["name"])
-                for spec in doc.get("fields", [])
-                if isinstance(spec, dict)
-                and spec.get("role") == "aux"
-                and str(spec.get("name")) not in STRUCTURAL_PANEL_AUX_FIELDS
+            doc = json.loads(fields_json.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            doc = {}
+        specs = doc.get("fields") if isinstance(doc, dict) else None
+        if isinstance(specs, list):
+            roles = {
+                spec["name"]: spec.get("role")
+                for spec in specs
+                if isinstance(spec, dict) and isinstance(spec.get("name"), str)
             }
-            if parsed:
-                return frozenset(parsed)
-        except Exception:
-            pass
-    return DEFAULT_AUX_BACKTEST_FIELDS
+            if roles:
+                return frozenset(
+                    name
+                    for name in columns
+                    if name not in STRUCTURAL_PANEL_AUX_FIELDS
+                    and roles.get(name) != "dsl"
+                    and (name in roles or name not in _BASE_DSL_FIELDS)
+                )
+    aux = meta.get("aux_field_names", meta.get("aux_fields"))
+    if isinstance(aux, list) and aux and all(isinstance(name, str) for name in aux):
+        return DEFAULT_AUX_BACKTEST_FIELDS | (frozenset(aux) - STRUCTURAL_PANEL_AUX_FIELDS)
+    return DEFAULT_AUX_BACKTEST_FIELDS | (
+        frozenset(columns) - _BASE_DSL_FIELDS - STRUCTURAL_PANEL_AUX_FIELDS
+    )
 
 
 def _lookup_panel_field(
@@ -326,7 +344,7 @@ class Panel:
             "in_universe",
         }
 
-        aux_names_set = _resolve_aux_field_names(dir_path, aux_field_names)
+        aux_names_set = _resolve_aux_field_names(dir_path, aux_field_names, all_cols, meta)
 
         want_limit_mask = fields_subset is None or "limit_mask" in fields_subset
         unrequested_volume = False
@@ -571,6 +589,7 @@ class Panel:
         fields_subset: Sequence[str] | None = None,
         overwrite: bool = False,
         extensions_dir: Path | None = None,
+        profile: Any | None = None,
     ) -> list[str]:
         """按需挂载日频扩展特征包（例如 1m 微观结构扩展包）到 `Panel.fields`。
 
@@ -585,8 +604,7 @@ class Panel:
         else:
             resolved_dir = extensions_dir
             if resolved_dir is None and not Path(pack).is_dir():
-                market = resolve_panel_market(self)
-                prof = resolve_profile(market)
+                prof = require_profile(profile)
                 resolved_dir = getattr(prof.paths(), "extensions_dir", None)
             ext_pack = resolve_extension_pack(pack, extensions_dir=resolved_dir)
 

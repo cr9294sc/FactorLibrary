@@ -22,13 +22,10 @@ from pathlib import Path
 # 将 python/ 目录加入 sys.path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 
-from factorlib.core.config import (
-    load_data_config,
-    load_stock_data_config,
-    load_universe_config,
-)
+from factorlib.markets.futures.config import load_data_config, load_universe_config
 from factorlib.markets.futures.etl.build import build_panel
 from factorlib.markets.stocks.ares_bridge import build_lb_barra_panel
+from factorlib.markets.stocks.config import load_stock_data_config
 from factorlib.markets.stocks.panel_loader import build_stock_panel
 
 

@@ -41,12 +41,6 @@ from typing import Any
 
 import numpy as np
 
-from factorlib.core.config import (
-    STOCK_GUARD_NAMES,
-    STOCK_OPTIMIZER_SECTIONS,
-    STOCK_STYLE_FACTORS,
-    validate_stock_cash,
-)
 from factorlib.core.errors import ConfigError, DataAlignmentError
 from factorlib.core.optimizer_base import (
     BaseSignalShaper,
@@ -60,6 +54,12 @@ from factorlib.core.optimizer_base import (
     drift_positions,
     mosek_license_env,
     soft_industry_neutralize,
+)
+from factorlib.markets.stocks.config import (
+    STOCK_GUARD_NAMES,
+    STOCK_OPTIMIZER_SECTIONS,
+    STOCK_STYLE_FACTORS,
+    validate_stock_cash,
 )
 
 try:  # pragma: no cover - 依赖探测分支

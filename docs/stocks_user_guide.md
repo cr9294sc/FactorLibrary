@@ -204,7 +204,7 @@ def compute(context):
 .venv/bin/python - << 'EOF'
 from pathlib import Path
 import numpy as np
-from factorlib.core.config import load_stock_backtest_config
+from factorlib.markets.stocks.config import load_stock_backtest_config
 from factorlib.markets.profile import PanelSpec
 from factorlib.markets.stocks.profile import StocksProfile
 
@@ -285,7 +285,7 @@ EOF
 ```python
 from pathlib import Path
 import numpy as np
-from factorlib.core.config import load_stock_backtest_config, load_stock_fees_config
+from factorlib.markets.stocks.config import load_stock_backtest_config, load_stock_fees_config
 from factorlib.core.evaluate import evaluate_factor_v4_stats
 from factorlib.core.probe import FactorDefinition, evaluate_factor_definition
 from factorlib.core.report import generate_html_report

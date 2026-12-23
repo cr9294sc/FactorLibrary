@@ -26,19 +26,12 @@ def _builtin_profiles() -> dict[str, Callable[[], MarketProfile]]:
     return {"futures": _make_futures, "stocks": _make_stocks}
 
 
-_profiles = _builtin_profiles()
-_BUILTIN_NAMES = frozenset(_profiles)
-PROFILES = MappingProxyType(_profiles)
+PROFILES = MappingProxyType(_builtin_profiles())
 
 
 def register_profile(name: str, factory: Callable[[], MarketProfile]) -> None:
-    """注册市场 Profile 工厂函数。"""
-    key = str(name).strip().lower()
-    if not key:
-        raise ValueError("market profile name 不能为空")
-    if key in _BUILTIN_NAMES:
-        raise ValueError(f"禁止覆盖内置市场 Profile: {key!r}")
-    _profiles[key] = factory
+    """保留旧入口，统一拒绝运行期修改。"""
+    raise ValueError("市场 Profile 注册表已冻结，禁止运行期注册或覆盖")
 
 
 def get_profile(name: str = "futures") -> MarketProfile:
@@ -56,11 +49,11 @@ def list_profiles() -> list[str]:
 
 def validate_profile_configs(market: str, config_dir: Path | None = None) -> dict[str, Any]:
     """按市场 profile 校验整套配置文件（data / universe / fees / backtest / gp / ml）。"""
-    from factorlib.markets.futures import config as futures_config
-
     m = str(market).strip().lower()
     cfg_root = Path(config_dir) if config_dir is not None else Path("configs") / m
     if m == "futures":
+        from factorlib.markets.futures import config as futures_config
+
         return {
             "data": futures_config.load_data_config(cfg_root / "data.yaml"),
             "universe": futures_config.load_universe_config(cfg_root / "universe.yaml"),
@@ -74,13 +67,14 @@ def validate_profile_configs(market: str, config_dir: Path | None = None) -> dic
             load_stock_data_config,
             load_stock_datasets_config,
             load_stock_fees_config,
+            load_stock_universe_config,
         )
 
         _, datasets_map = load_stock_datasets_config(cfg_root / "data.yaml")
         return {
             "data": load_stock_data_config(cfg_root / "data.yaml"),
             "datasets": datasets_map,
-            "universe": futures_config.load_universe_config(cfg_root / "universe.yaml"),
+            "universe": load_stock_universe_config(cfg_root / "universe.yaml"),
             "fees": load_stock_fees_config(cfg_root / "fees.yaml"),
             "backtest": load_stock_backtest_config(cfg_root / "backtest.yaml"),
             "gp": load_gp_config(cfg_root / "gp_default.yaml"),

@@ -30,53 +30,6 @@ STRUCTURAL_PANEL_AUX_FIELDS: frozenset[str] = frozenset(
     {"sector", "listed_days", "in_universe_mask", "limit_mask"}
 )
 
-# 未显式传入 aux_field_names 且无 fields.json 时的通用回测辅助字段默认集合
-DEFAULT_AUX_BACKTEST_FIELDS: frozenset[str] = frozenset(
-    {
-        "exec_vwap",
-        "exec_vwap_old",
-        "exec_volume",
-        "exec_vwap_day_open",
-        "exec_vwap_old_day_open",
-        "exec_volume_day_open",
-        "exec_vwap_session_open",
-        "exec_vwap_old_session_open",
-        "exec_volume_session_open",
-        "open_raw",
-        "open_raw_old",
-        "close_raw",
-        "high_raw",
-        "low_raw",
-        "settle_raw",
-        "prev_settle_raw",
-        "settle_raw_old",
-        "limit_up",
-        "limit_down",
-        "is_unilateral",
-        "limit_up_old",
-        "limit_down_old",
-        "is_unilateral_old",
-        "adj_factor",
-        "ex_cum_factor",
-        "is_roll",
-        "traded",
-        "adv20_turnover",
-        "multiplier",
-        "prev_multiplier",
-        "margin_rate",
-        "days_to_expiry",
-        "is_suspended",
-        "is_st",
-        "can_buy_mask",
-        "can_sell_mask",
-        "bench_fwd_open_1",
-        "bench_fwd_close_1",
-        "bench_ret",
-        "bench_c2c",
-    }
-)
-
-
 # 无字段清单的旧面板仅开放基础行情和结构列，未知列默认隔离。
 _BASE_DSL_FIELDS = frozenset(
     {"open", "high", "low", "close", "volume", "turnover", "open_interest"}
@@ -105,20 +58,17 @@ def _resolve_aux_field_names(
                 for spec in specs
                 if isinstance(spec, dict) and isinstance(spec.get("name"), str)
             }
-            if roles:
-                return frozenset(
-                    name
-                    for name in columns
-                    if name not in STRUCTURAL_PANEL_AUX_FIELDS
-                    and roles.get(name) != "dsl"
-                    and (name in roles or name not in _BASE_DSL_FIELDS)
-                )
+            return frozenset(
+                name
+                for name in columns
+                if name not in STRUCTURAL_PANEL_AUX_FIELDS
+                and roles.get(name) != "dsl"
+                and (name in roles or name not in _BASE_DSL_FIELDS)
+            )
     aux = meta.get("aux_field_names", meta.get("aux_fields"))
-    if isinstance(aux, list) and aux and all(isinstance(name, str) for name in aux):
-        return DEFAULT_AUX_BACKTEST_FIELDS | (frozenset(aux) - STRUCTURAL_PANEL_AUX_FIELDS)
-    return DEFAULT_AUX_BACKTEST_FIELDS | (
-        frozenset(columns) - _BASE_DSL_FIELDS - STRUCTURAL_PANEL_AUX_FIELDS
-    )
+    if isinstance(aux, list) and all(isinstance(name, str) for name in aux):
+        return frozenset(aux) - STRUCTURAL_PANEL_AUX_FIELDS
+    return frozenset(columns) - _BASE_DSL_FIELDS - STRUCTURAL_PANEL_AUX_FIELDS
 
 
 def _lookup_panel_field(

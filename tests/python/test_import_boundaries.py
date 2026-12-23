@@ -50,7 +50,7 @@ def test_core_never_imports_markets() -> None:
     for path in py_files:
         for mod in _collect_imports(path):
             absolute = mod == "factorlib.markets" or mod.startswith("factorlib.markets.")
-            relative = mod.startswith(".") and mod.lstrip(".").split(".")[0] == "markets"
+            relative = mod.startswith(".") and "markets" in mod.lstrip(".").split(".")
             if absolute or relative:
                 violations.append(f"{path.relative_to(CORE_DIR.parent.parent)}: imports {mod!r}")
 
@@ -74,13 +74,24 @@ def test_core_config_excludes_market_symbols() -> None:
                 assert not hasattr(config, name), name
 
 
-@pytest.mark.parametrize("market", ["futures", "stocks"])
-def test_builtin_profiles_cannot_be_overwritten(market: str) -> None:
-    from factorlib.markets.registry import PROFILES, register_profile
+@pytest.mark.parametrize(("market", "other"), [("stocks", "futures"), ("futures", "stocks")])
+def test_markets_do_not_import_each_other(market: str, other: str) -> None:
+    files = sorted((CORE_DIR.parent / "markets" / market).rglob("*.py"))
+    assert files
+    for path in files:
+        for mod in _collect_imports(path):
+            absolute = mod.split(".")[:3] == ["factorlib", "markets", other]
+            relative = mod.startswith(".") and other in mod.lstrip(".").split(".")
+            assert not (absolute or relative), f"{path}: imports {mod!r}"
 
-    factory = PROFILES[market]
+
+@pytest.mark.parametrize("market", ["futures", "stocks", "crypto"])
+def test_profile_registry_is_frozen(market: str) -> None:
+    from factorlib.markets.registry import PROFILES, list_profiles, register_profile
+
+    factory = PROFILES["stocks"]
     with pytest.raises(TypeError):
         PROFILES[market] = factory
-    with pytest.raises(ValueError):
-        register_profile(f" {market.upper()} ", factory)
-    assert PROFILES[market] is factory
+    with pytest.raises(ValueError, match="市场 Profile 注册表已冻结，禁止运行期注册或覆盖"):
+        register_profile(market, factory)
+    assert list_profiles() == ["futures", "stocks"]

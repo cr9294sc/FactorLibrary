@@ -323,8 +323,62 @@ def test_builtin_profiles_are_read_only(market: str) -> None:
     factory = PROFILES[market]
     with pytest.raises(TypeError):
         PROFILES[market] = factory
-    with pytest.raises(ValueError, match="禁止覆盖内置市场"):
+    with pytest.raises(ValueError, match="注册表已冻结"):
         register_profile(f" {market.upper()} ", factory)
+
+
+def test_custom_profile_is_rejected() -> None:
+    with pytest.raises(ValueError, match="注册表已冻结"):
+        register_profile("custom", PROFILES["stocks"])
+
+
+_STOCK_UNIVERSE = """
+liquidity:
+  min_adv20_turnover: 0
+  min_listed_days: 0
+  min_names_per_day: 9
+filters:
+  exclude_suspended: false
+  exclude_st: true
+evaluation:
+  min_names_per_day: 1
+"""
+
+
+def test_stock_universe_config(tmp_path: Path) -> None:
+    path = tmp_path / "universe.yaml"
+    path.write_text(_STOCK_UNIVERSE)
+    cfg = stock_config.load_stock_universe_config(path)
+    assert cfg == stock_config.StockUniverseConfig(
+        min_adv20_turnover=0,
+        min_listed_days=0,
+        exclude_suspended=False,
+        exclude_st=True,
+        min_names_per_day=1,
+    )
+    path.write_text(_STOCK_UNIVERSE.split("evaluation:")[0])
+    assert stock_config.load_stock_universe_config(path).min_names_per_day == 9
+
+
+@pytest.mark.parametrize(
+    ("original", "invalid"),
+    [
+        ("min_adv20_turnover: 0", "min_adv20_turnover: -1"),
+        ("min_adv20_turnover: 0", "min_adv20_turnover: .nan"),
+        ("min_listed_days: 0", "min_listed_days: -1"),
+        ("min_listed_days: 0", "min_listed_days: true"),
+        ("exclude_suspended: false", 'exclude_suspended: "false"'),
+        ("exclude_st: true", "exclude_st: 1"),
+        ("min_names_per_day: 1", "min_names_per_day: 0"),
+        ("min_names_per_day: 9", "min_names_per_day: -1"),
+        ("exclude_st: true", "exclude_st: true\n  exclude_st: false"),
+    ],
+)
+def test_invalid_stock_universe(tmp_path: Path, original: str, invalid: str) -> None:
+    path = tmp_path / "universe.yaml"
+    path.write_text(_STOCK_UNIVERSE.replace(original, invalid))
+    with pytest.raises(ConfigError, match=original.split(":")[0]):
+        stock_config.load_stock_universe_config(path)
 
 
 def test_stocks_configs_and_profile_validation(tmp_path: Path):
@@ -332,6 +386,8 @@ def test_stocks_configs_and_profile_validation(tmp_path: Path):
     res_f = validate_profile_configs("futures")
     res_s = validate_profile_configs("stocks")
     assert res_f["data"].panel_version == "v1"
+    assert isinstance(res_s["universe"], stock_config.StockUniverseConfig)
+    assert res_s["universe"].min_names_per_day == 20
     assert res_s["data"].price_basis == "hfq"
     assert res_s["fees"].lot_size == 100
     assert res_s["fees"].min_commission >= 0.0

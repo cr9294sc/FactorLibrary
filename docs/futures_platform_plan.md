@@ -157,6 +157,8 @@ flowchart TB
 
 ### 3.1 核心包目录树定义
 
+Phase 2 将 Rust 内核错误定义集中到 `src/error.rs`，按职责拆分 `src/py/` 下的 PyO3 绑定。Maturin 同时打包 `factorlib` 和 `factorlib_core`，两者均包含 `py.typed`，扩展包另附 `__init__.pyi`。
+
 ```text
 FactorLibrary/
 ├── Cargo.toml                             # 根目录 Cargo Workspace 配置 (members = ["rust/factorlib_core"])
@@ -178,6 +180,7 @@ FactorLibrary/
 │       │   └── eval_bench.rs              # 表达式批求值基准性能压测
 │       └── src/
 │           ├── lib.rs                     # PyO3 模块注册入口
+│           ├── error.rs                   # 内核错误类型
 │           ├── panel.rs                   # 核心面板数据结构、内存布局、对齐掩码
 │           ├── nan.rs                     # NaN 安全浮点比较与计算实用函数
 │           ├── ops/
@@ -206,18 +209,21 @@ FactorLibrary/
 │           │   ├── mod.rs
 │           │   ├── fast.rs                # 快速无摩擦连续权重回测（用于前置粗筛）
 │           │   └── futures.rs             # 期货实盘离散手数与保证金盯市完整状态机
-│           └── py.rs                      # Python PyO3 导出类 Engine 封装
+│           └── py/{mod,error,array,engine,metrics,backtest}.rs  # PyO3 绑定与错误转换
 ├── python/
+│   ├── factorlib_core/{__init__.pyi,py.typed}  # 扩展类型存根与类型标记
 │   └── factorlib/
+│       ├── py.typed
 │       ├── __init__.py
 │       ├── core/
-│       │   ├── config.py                  # 配置加载与强类型校验
+│       │   ├── config.py                  # 通用配置加载与校验
+│       │   ├── protocols.py               # 核心层协议与显式依赖注入
 │       │   ├── panel.py                   # Python 侧面板容器，与 Rust 零拷贝交互
 │       │   ├── dsl.py                     # DSL 辅助解析与 AST 转换工具
 │       │   ├── ops_ref.py                 # 算子的纯 NumPy 参考实现（用于对账）
 │       │   ├── evaluate.py                # 单因子与多因子多维评估管线
 │       │   ├── portfolio.py               # 信号到权重映射（波动率平价/收缩协方差）
-│       │   ├── registry.py                # SQLite 因子库操作封装（增删查改与指标沉淀）
+│       │   ├── registry/                  # SQLite 因子库操作封装（增删查改与指标沉淀）
 │       │   ├── runs.py                    # 实验追踪与运行上下文记录
 │       │   └── report.py                  # 交互式 HTML 诊断分析报告生成器
 │       ├── gp/
@@ -240,7 +246,9 @@ FactorLibrary/
 │       │       └── lgbm.py                # LightGBM 截面排序学习模型封装
 │       └── markets/
 │           ├── base.py                    # MarketAdapter 抽象基类定义
+│           ├── registry.py                # 冻结的内置市场注册表
 │           ├── futures/
+│           │   ├── config.py              # 期货配置加载与校验
 │           │   ├── adapter.py             # 期货市场适配器具体实现
 │           │   ├── universe.py            # 期货可交易池构建规则
 │           │   ├── contracts.py           # 期货合约生命周期管理与换月逻辑
@@ -261,7 +269,8 @@ FactorLibrary/
 │           │       ├── labels.py          # 链式未来多期标签构建
 │           │       └── build.py           # 最终面板组装与元数据打标
 │           └── stocks/
-│               └── adapter.py             # A 股适配器占位实现（引发 NotImplementedError）
+│               ├── config.py              # A 股配置加载与校验
+│               └── adapter.py             # A 股市场适配器
 ├── scripts/
 │   ├── audit_data.py                      # 原始数据一键自检与生成报告脚本
 │   ├── build_panel.py                     # 全量 ETL 面板构建与验证脚本
@@ -1147,7 +1156,7 @@ class GPEngine:
         ...
 ```
 
-### 14.3 因子库管理器（`factorlib/core/registry.py`）
+### 14.3 因子库管理器（`factorlib/core/registry/`）
 
 ```python
 class FactorRegistry:
@@ -1238,7 +1247,7 @@ rq 存放研究特征，Barra 存放风险与执行数据。交易日与证券�
 3. **Stage 3 — 静态探针与 AST 安全检查 (`probe_factor` & `rust/factorlib_core/src/expr/{parser,typecheck}.rs`)**：
    - 递归下降解析器强制 `MAX_PARSE_DEPTH = 128` 防止跨 FFI 栈溢出；静态类型检查新增 `collect_type_warnings`，当表达式对前向复权价格字段（`open`/`high`/`low`/`close`/`settle`/`vwap`）执行非零常数比较时产出非阻断性 `warnings`（保留正值检查如 `close > 0`），并透传至 `validate_expr`、`check_expr` 与 `probe_factor`；
    - 毫秒级静态解析 AST 节点、拦截未来函数与非法导入，推导 4 级回看预热窗口（`expression_lookback`、`postprocess_lookback`、`total_required_lookback`、`warmup_bars`），并精确计算后处理时序平滑算子对前置隐式依赖（如 `in_universe_mask`、`sector`、`SIZE`）的窗口放大效应。
-4. **Stage 4 & Stage 5 — 因子物化、版本锁定与双层回测 (`core/styles.py`, `core/registry.py`, `core/evaluate.py`, `rust/factorlib_core/src/{backtest,metrics}/`)**：
+4. **Stage 4 & Stage 5 — 因子物化、版本锁定与双层回测 (`core/styles.py`, `core/registry/`, `core/evaluate.py`, `rust/factorlib_core/src/{backtest,metrics}/`)**：
    - 内置 6 大期货标准风格因子（`SIZE`、`VOLATILITY`、`MOMENTUM`、`CARRY`、`INVENTORY`、`POSITIONING`），风格暴露相关性采用并列平均秩 Spearman 相关计算；
    - `run_factor_workflow()` 同时产出 **Layer 1（FactorLab Schema v4 统计分布评估：`ic`/`rank_ic`/`perc_ic`/`ic_5d`、分组复利净值、相对等权商品池基准的多头超额收益与加法最大回撤、风格暴露归因）** 与 **Layer 2（连续组合优化 + Rust 期货实盘逐日盯市回测）**；Layer 1 与 Layer 2 回测均保持完整长度 `T` 曲线并在统计指标（年化收益、波动率、Sharpe/Sortino、胜率、盈亏比、回撤与换手）中从首个有效活跃日 `first_active_day` 起算，消除前导预热零值稀释；
    - Rust `eval_gp_batch` 相关性去重通过行连续 `PreparedFactor` + `PreparedCandidate` + 线程复用 `CorrScratch` 在保持位等价的前提下消除外层 Rayon 嵌套并行与逐日堆分配，並在 SQLite `factor_version` 表中锁定不可变版本快照。
@@ -1253,9 +1262,10 @@ rq 存放研究特征，Barra 存放风险与执行数据。交易日与证券�
 
 1. **`MarketProfile` 协议与注册中心 (`markets/profile.py`, `markets/registry.py`)**：
    - 定义不可变 `ExecutionRules`（`t_plus_one`, `allow_short`, `lot_size`, `price_limit_aware`, `entry_window`, `price_basis`）、`ResearchPaths`、`PanelSpec`、`CostModelSpec` 与 `Backtester` 协议；
-   - `PROFILES` 注册中心通过 `get_profile("futures" | "stocks")` 统一提供各市场实现（`FuturesProfile` 与 `StocksProfile`）。
+   - `PROFILES` 仅包含期货与 A 股，禁止运行期注册或覆盖。通过 `get_profile("futures" | "stocks")` 统一提供各市场实现（`FuturesProfile` 与 `StocksProfile`）。
 2. **`core/` 零市场依赖边界 (`tests/python/test_import_boundaries.py`)**：
-   - 当前优先读取显式辅助字段集合或 fields.json。默认期货字段的迁出列入 v3.1 的 3A 节点。
+   - Phase 3A 已移除 `core/_hooks.py`，通过 `core/protocols.py` 显式传入市场实现。股期配置分别由 `markets/{futures,stocks}/config.py` 校验。
+   - 面板依次采用显式辅助列、`fields.json` 角色、`meta.json` 辅助列清单。缺少分类依据时，仅开放基础行情与结构列。
    - `core/backtest.py`：`BacktestResult` 扩展 `extras: dict[str, Any]`（承载股票 `tax`、`blocked_orders`、基准收益序列等市场扩展输出），`run_backtest(panel, weights, config, profile)` 仅作分发，期货实现迁至 `markets/futures/backtest.py`；
    - `core/styles.py` / `core/portfolio.py`：仅保留通用风格暴露归因与通用截断/缓冲带原语；期货 `compute_futures_styles` 与 `LedoitWolf` 协方差定标分别迁入 `markets/futures/{styles,portfolio}.py`，股票新增 `markets/stocks/{styles,portfolio}.py`（分位等权多头、可选申万行业中性、个股上限与换手缓冲带，**不使用全协方差矩阵**）。
 3. **统一 Rust T+1 标签内核 (`rust/factorlib_core/src/labels.rs`)**：
@@ -1276,7 +1286,7 @@ rq 存放研究特征，Barra 存放风险与执行数据。交易日与证券�
    - 买入收取券商佣金（含 `min_commission` 最低消费）与过户费；卖出加征单向印花税（`tax`）；滑点支持按 `tick_size * slip_ticks` 与成交额比例 `slip_bps` 计提；
    - 严格满足逐日盯市恒等式 $E_d - E_{d-1} = \text{net\_pnl}_d$，并通过纯 Python 逐日账本 `tests/python/oracles/stock_ledger_ref.py` 与 `proptest_backtest.rs` 完成 `|Δequity| < 1e-9` 对账认证。
 3. **配置校验与多市场构建入口**：
-   - 新增 `configs/stocks/{data,universe,fees,backtest,gp_default,ml_default}.yaml` 与 `core/config.py` 强校验（费率非负、`min_commission >= 0`、`lot_size == 100`）；
+   - 新增 `configs/stocks/{data,universe,fees,backtest,gp_default,ml_default}.yaml` 与 `markets/stocks/config.py` 强校验（费率非负、`min_commission >= 0`、`lot_size == 100`）；
    - `scripts/build_panel.py --market stocks` 支持独立构建 `data/derived/stocks/<version>/` 派生研究面板。
 
 ---
@@ -1285,7 +1295,7 @@ rq 存放研究特征，Barra 存放风险与执行数据。交易日与证券�
 
 共享运行记录、不可变配方与扩展特征包继续供本地脚本和 Python 包使用。
 
-### 20.1 SQLite WAL 控制面与契约扩展 (`core/registry.py`)
+### 20.1 SQLite WAL 控制面与契约扩展 (`core/registry/`)
 
 1. **并发与持久性**　FactorRegistry 使用 SQLite WAL。RunTracker 继续维护心跳、进度、日志及运行状态。
 2. **双市场隔离与幂等迁移**：
@@ -1294,7 +1304,7 @@ rq 存放研究特征，Barra 存放风险与执行数据。交易日与证券�
 3. **命名特征池 (`feature_set`) 与不可变配方 (`research_recipe`)**：
    - `feature_set` 表记录各市场的 `1d` 基础字段、挂载 `1m` 扩展包 ID、GP 算子/窗口/常数白名单、辅助因子 ID 与默认后处理 Preset；
    - `research_recipe` 表对关联 `feature_set`、目标标签 `target_label`、样本切分 `splits`、超参 `params`、`extensions`、`data_version` 与随机种子执行**深拷贝冻结**，按规范化 JSON 内容哈希生成确定性 `recipe_id`（`rcp_<hash>`），并通过 SQLite `BEFORE UPDATE` 触发器禁止篡改历史配方。
-4. **`dl_alpha` 因子契约 (`core/registry.py`, `core/probe.py`, `ml/pipeline.py`)**：
+4. **`dl_alpha` 因子契约 (`core/registry/`, `core/probe.py`, `ml/pipeline.py`)**：
    - `factor_type` 与 `source` 扩展支持 `dl_alpha`（`experiment_run.kind` 扩展 `dl`，`status` 扩展 `queued`/`cancelled`）；
    - `register_dl_alpha()` 统一将样本外 `(T, N)` 矩阵落盘至 `materialized/<market>/`、登记 `candidate` 因子并锁定初始不可变版本；`FactorDefinition` / `probe_factor` / `evaluate_factor_definition` / `WalkForwardPipeline.from_registry` 全面打通 `dl_alpha` 同构后处理与多因子合成。
 

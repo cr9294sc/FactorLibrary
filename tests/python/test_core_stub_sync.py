@@ -2,18 +2,30 @@
 
 import ast
 import inspect
+import tomllib
 from pathlib import Path
 
 import factorlib_core as core
 import numpy as np
 
-_STUB = Path(__file__).parents[2] / "python/factorlib_core/__init__.pyi"
+_ROOT = Path(__file__).parents[2]
+_STUB = _ROOT / "python/factorlib_core/__init__.pyi"
 _TREE = ast.parse(_STUB.read_text(encoding="utf-8"))
 _CLASSES = {node.name: node for node in _TREE.body if isinstance(node, ast.ClassDef)}
 _FUNCTIONS = {node.name: node for node in _TREE.body if isinstance(node, ast.FunctionDef)}
 _MEMBERS = {
     node.name: node for node in _CLASSES["Engine"].body if isinstance(node, ast.FunctionDef)
 }
+
+
+def test_type_metadata_is_packaged() -> None:
+    assert _STUB.is_file()
+    packages = {"factorlib", "factorlib_core"}
+    for package in packages:
+        assert (_ROOT / "python" / package / "py.typed").is_file()
+    with (_ROOT / "pyproject.toml").open("rb") as stream:
+        maturin = tomllib.load(stream)["tool"]["maturin"]
+    assert packages <= set(maturin["python-packages"])
 
 
 def _assert_signature(node: ast.FunctionDef, runtime: object) -> None:

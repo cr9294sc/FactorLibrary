@@ -16,6 +16,28 @@ from factorlib.core.labels import STOCK_LABEL_HORIZONS
 
 
 @dataclass(frozen=True)
+class StockUniverseConfig:
+    min_adv20_turnover: float
+    min_listed_days: int
+    exclude_suspended: bool
+    exclude_st: bool
+    min_names_per_day: int
+
+    def __post_init__(self) -> None:
+        turnover = self.min_adv20_turnover
+        if type(turnover) not in (int, float) or turnover < 0 or not math.isfinite(turnover):
+            raise ConfigError("liquidity.min_adv20_turnover 必须为非负有限数")
+        if type(self.min_listed_days) is not int or self.min_listed_days < 0:
+            raise ConfigError("liquidity.min_listed_days 必须为非负整数")
+        if not isinstance(self.exclude_suspended, bool):
+            raise ConfigError("filters.exclude_suspended 必须为布尔值")
+        if not isinstance(self.exclude_st, bool):
+            raise ConfigError("filters.exclude_st 必须为布尔值")
+        if type(self.min_names_per_day) is not int or self.min_names_per_day < 1:
+            raise ConfigError("evaluation.min_names_per_day 必须为正整数")
+
+
+@dataclass(frozen=True)
 class StockUniverseFilterConfig:
     exclude_suspended: bool = True
     exclude_st: bool = True
@@ -537,6 +559,30 @@ def _check_stock_keys(raw: Any, keys: set[str], section: str) -> None:
     for key in raw:
         if key not in keys:
             raise ConfigError(f"未知配置项 {section}.{key}")
+
+
+def load_stock_universe_config(path: Path) -> StockUniverseConfig:
+    raw = _load_yaml(path)
+    _check_stock_keys(raw, {"liquidity", "filters", "evaluation"}, "universe")
+    liquidity = _section(raw, "liquidity")
+    filters = _section(raw, "filters")
+    evaluation = _section(raw, "evaluation")
+    _check_stock_keys(
+        liquidity, {"min_adv20_turnover", "min_listed_days", "min_names_per_day"}, "liquidity"
+    )
+    _check_stock_keys(filters, {"exclude_suspended", "exclude_st"}, "filters")
+    _check_stock_keys(evaluation, {"min_names_per_day"}, "evaluation")
+
+    legacy_min = liquidity.get("min_names_per_day")
+    if "min_names_per_day" in liquidity and (type(legacy_min) is not int or legacy_min < 1):
+        raise ConfigError("liquidity.min_names_per_day 必须为正整数")
+    return StockUniverseConfig(
+        min_adv20_turnover=liquidity.get("min_adv20_turnover"),
+        min_listed_days=liquidity.get("min_listed_days"),
+        exclude_suspended=filters.get("exclude_suspended"),
+        exclude_st=filters.get("exclude_st"),
+        min_names_per_day=evaluation.get("min_names_per_day", legacy_min),
+    )
 
 
 def _validate_stock_optimizer(raw: dict[str, Any]) -> None:

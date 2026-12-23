@@ -314,26 +314,48 @@ def test_panel_load_limit_mask_checks_volume_without_polluting_fields(tmp_path: 
 
 
 def test_field_classification_precedence(tmp_path: Path) -> None:
+    from factorlib.core import panel as panel_module
+
+    assert not hasattr(panel_module, "DEFAULT_AUX_BACKTEST_FIELDS")
     pl.DataFrame(
         {
             "trading_date": [date(2024, 1, 2)],
             "symbol": ["AG"],
             "in_universe": [True],
+            "close": [10.0],
+            "listed_days": [120],
             "custom": [1.0],
-            "other": [2.0],
+            "future_return": [2.0],
+            "exec_vwap": [3.0],
+            "is_st": [False],
         }
     ).write_parquet(tmp_path / "panel_daily.parquet")
-    (tmp_path / "meta.json").write_text(json.dumps({"aux_field_names": ["custom"]}))
     panel = Panel.load(tmp_path)
-    assert "custom" in panel.aux_fields and "other" in panel.fields
+    assert set(panel.aux_fields) == {"custom", "future_return", "exec_vwap", "is_st"}
+    assert {"close", "listed_days"} <= panel.fields.keys()
 
-    specs = [{"name": "custom", "role": "dsl"}, {"name": "other", "role": "aux"}]
+    meta = tmp_path / "meta.json"
+    meta.write_text(json.dumps({"aux_fields": ["custom", "listed_days"]}))
+    panel = Panel.load(tmp_path)
+    assert set(panel.aux_fields) == {"custom"}
+    assert {"listed_days", "exec_vwap", "is_st"} <= panel.fields.keys()
+
+    meta.write_text(json.dumps({"aux_field_names": [], "aux_fields": ["custom"]}))
+    assert not Panel.load(tmp_path).aux_fields
+
+    specs = [
+        {"name": "custom", "role": "dsl"},
+        {"name": "close", "role": "aux"},
+        {"name": "listed_days", "role": "aux"},
+    ]
     (tmp_path / "fields.json").write_text(json.dumps({"fields": specs}))
     panel = Panel.load(tmp_path)
-    assert "custom" in panel.fields and "other" in panel.aux_fields
+    assert set(panel.aux_fields) == {"close", "future_return", "exec_vwap", "is_st"}
+    assert {"custom", "listed_days"} <= panel.fields.keys()
 
     panel = Panel.load(tmp_path, aux_field_names={"custom"})
-    assert "custom" in panel.aux_fields and "other" in panel.fields
+    assert set(panel.aux_fields) == {"custom"}
+    assert {"close", "exec_vwap", "is_st"} <= panel.fields.keys()
 
 
 def test_market_name_does_not_dispatch_backtest() -> None:

@@ -416,8 +416,8 @@ python scripts/run_stocks_backtest.py --factor "-ts_sum(c2c_ret, 5)" --postproce
 # 3. ML / DL 预测长表回测
 python scripts/run_stocks_backtest.py --pred runs/ml_xxx/predictions.parquet --profile default
 
-# 4. 外部信号宽表与 factorsim 对账预设 (shifted_signal.parquet + 0.003 flat 费率 + 0.9 仓位)
-python scripts/run_stocks_backtest.py --profile factorsim_match
+# 4. 外部信号宽表与统一单边费率预设 (flat_fee 仅切换 0.003 单边费率，不隐式改写资金/日期/信号源)
+python scripts/run_stocks_backtest.py --signal data/raw/stocks/barra/combo/signal/signal_data/shifted_signal.parquet --align T_exec --profile flat_fee
 
 # 5. 经典因子 Volume_Price_2_H5_2 与 FactorLab MCP 对账脚本
 python scripts/backtest_volume_price_factor.py --execution-simulation
@@ -683,7 +683,7 @@ FactorLibrary/
 
 1. **A 股 Profile 与 Rust 持仓回测 (`StocksProfile`, `rust/factorlib_core/src/backtest/stocks.rs`)**：1 手 = 100 股，乘数 1.0，无杠杆，支持真实非对称税费（买入佣金含 5 元最低消费 + 过户费、卖出印花税）与 `flat` 单边费率双模式，严格执行 `T+1` 锁仓与涨跌停/停牌阻断；
 2. **双源协同底座 (`stocks/rq` & `stocks/barra`)**：`data/derived/stocks/rq/` 覆盖 `2015-11-01 ~ 2026-11-06`（5,478 只 A 股，量价/估值/指数权重字段），加载时自动通过 `RiskView` 只读挂载 `barra` 的 `vwap_open_30m` 标签（`y_h` / `y_idio_h`）与 10 维 CNE5 风格暴露；`data/derived/stocks/barra/` 覆盖 `2016-01-06 ~ 2026-11-10`（5,642 只 A 股，含 `VwapBegin30` 与 42 因子日频协方差 `risk_store/`），所有回测统一经 `SignalBridge` 落盘至 `barra` 以 `vwap_open_30m_adj` 撮合；
-3. **本地 MOSEK 求解器与策略预设 (`configs/stocks/backtest.yaml`)**：`BarraPortfolioOptimizer` 优先读取 `configs/stocks/mosek.lic` 调用 `MOSEK`（支持 `CLARABEL`/`OSQP` 容错降级），`scripts/run_stocks_backtest.py` 内置 `default`（Barra QP + 非对称税费）、`quantile`（分位等权基线）与 `factorsim_match`（`shifted_signal.parquet` + `0.003` 单边费率 + `0.9` 仓位）三大预设；
+3. **本地 MOSEK 求解器与策略预设 (`configs/stocks/backtest.yaml`)**：`BarraPortfolioOptimizer` 优先读取 `configs/stocks/mosek.lic` 调用 `MOSEK`（支持 `CLARABEL` 容错降级），`scripts/run_stocks_backtest.py` 内置 `default`（Barra QP + 非对称税费）、`quantile`（分位等权基线）与 `flat_fee`（Barra QP + `0.003` 单边费率，仅改变费率）三大预设；
 4. **黄金因子对账**（`Volume_Price_2_H5_2`）。保留表达式与后处理顺序供复现。跨时钟的历史绩效表不作为新研究基准。
    - 因子表达式：`neg(add(cs_zscore(ts_corr(close_hfq, log_amount, 20)), cs_zscore(ts_std(c2c_ret, 20))))`
    - 8 步后处理链：`baseUniMask -> trdMask -> dropNewStock:120 -> MAD:3 -> zScore -> indNeut:sector -> decay:5 -> rank`

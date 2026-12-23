@@ -5,8 +5,8 @@
 `barra` (`vwap_open_30m` 时钟) 经 `SignalBridge` 自动桥接」的单轨执行架构。
 
 用法示例:
-    # 1. 运行内置预设作业 (如 factorsim_match，直接读取 shifted_signal + 0.003 flat 费率 + 0.9 仓位)
-    python scripts/run_stocks_backtest.py --profile factorsim_match
+    # 1. 使用统一单边费率，保留配置中的资金、日期及信号来源
+    python scripts/run_stocks_backtest.py --profile flat_fee
 
     # 2. 单因子 DSL 自动在 rq 求值并经 SignalBridge 桥接至 barra 执行 Barra QP 回测
     python scripts/run_stocks_backtest.py --factor "-ts_sum(c2c_ret, 5)" --postprocess standard
@@ -14,8 +14,8 @@
     # 3. ML / DL 样本外预测长表回测
     python scripts/run_stocks_backtest.py --pred runs/ml_xxx/predictions.parquet --profile default
 
-    # 4. 外部宽表信号文件回测 (默认 T_exec 对齐，可用 --align 覆盖)
-    python scripts/run_stocks_backtest.py --signal data/raw/stocks/barra/combo/signal/signal_data/shifted_signal.parquet
+    # 4. 外部宽表信号已按执行日移位，显式指定 T_exec
+    python scripts/run_stocks_backtest.py --signal shifted_signal.parquet --align T_exec
 """
 
 from __future__ import annotations
@@ -40,6 +40,7 @@ from factorlib.core.config import (
     load_stock_backtest_config,
     load_stock_fees_config,
 )
+from factorlib.core.errors import ConfigError
 from factorlib.core.evaluate import evaluate_factor_v4_stats
 from factorlib.core.panel import Panel
 from factorlib.core.probe import (
@@ -53,7 +54,6 @@ from factorlib.core.synthetic import create_synthetic_stocks_panel
 from factorlib.markets.profile import PanelSpec
 from factorlib.markets.stocks.backtest import run_stock_backtest_pipeline
 from factorlib.markets.stocks.bridge import BridgeAuditReport, SignalBridge
-from factorlib.markets.stocks.custom_strategy import run_custom_strategy_weights
 from factorlib.markets.stocks.profile import StocksProfile
 
 
@@ -64,9 +64,9 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--profile",
-        type=str,
+        choices=("default", "quantile", "flat_fee"),
         default="default",
-        help="backtest.yaml 中预设作业名 (default | quantile | factorsim_match)",
+        help="backtest.yaml 中的预设作业名，flat_fee 仅切换费率",
     )
     parser.add_argument(
         "--factor",
@@ -106,27 +106,9 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--mode",
         type=str,
-        choices=["barra_qp", "quantile", "custom_strategy"],
+        choices=["barra_qp", "quantile"],
         default=None,
-        help="覆盖组合构建模式 (barra_qp | quantile | custom_strategy)",
-    )
-    parser.add_argument(
-        "--strategy-file",
-        type=Path,
-        default=None,
-        help="custom_strategy 模式下的 StrategyBase Python 源码路径 (如 strategy.py)",
-    )
-    parser.add_argument(
-        "--strategy-class",
-        type=str,
-        default=None,
-        help="custom_strategy 模式下的目标策略类名 (留空自动探测)",
-    )
-    parser.add_argument(
-        "--strategy-config",
-        type=str,
-        default=None,
-        help="custom_strategy 模式下的策略 JSON 配置字符串或 .json/.yaml 文件路径",
+        help="覆盖组合构建模式",
     )
     parser.add_argument(
         "--align",
@@ -146,17 +128,18 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--fee-rate", type=float, default=None, help="覆盖 flat 单边费率")
     parser.add_argument("--init-cash", type=float, default=None, help="覆盖初始资金")
-    parser.add_argument(
+    investment = parser.add_mutually_exclusive_group()
+    investment.add_argument(
         "--invest-ratio",
         type=float,
         default=None,
-        help="覆盖目标仓位比例 (0, 1]，例如 0.9 表示 90%% 目标仓位 / 10%% 现金预留",
+        help="目标投资比例 (0, 1]，预留现金不得超过 cash_buffer_max",
     )
-    parser.add_argument(
+    investment.add_argument(
         "--reserve-cash",
         type=float,
         default=None,
-        help="factorsim 兼容仓位系数别名 (同 --invest-ratio，0.9 表示 90%% 仓位)",
+        help="目标投资比例，含义同 --invest-ratio",
     )
     parser.add_argument(
         "--config",
@@ -179,7 +162,7 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--synthetic",
         action="store_true",
-        help="使用合成演示面板运行冒烟验证 (不读取磁盘 2GB Parquet)",
+        help="使用合成演示面板，配合 --profile quantile 可免读风险库和成分权重",
     )
     return parser.parse_args(args)
 
@@ -198,30 +181,6 @@ def _resolve_factor_definition(args: argparse.Namespace) -> FactorDefinition:
         expression=expr,
         postprocess=parse_postprocess_pipeline(args.postprocess),
     )
-
-
-def _parse_strategy_config_arg(raw_cfg: str | None, root: Path) -> dict[str, Any]:
-    if not raw_cfg or not raw_cfg.strip():
-        return {}
-    s = raw_cfg.strip()
-    if s.startswith("{"):
-        obj = json.loads(s)
-        if not isinstance(obj, dict):
-            raise ValueError("--strategy-config 必须解析为 JSON 对象字典")
-        return obj
-    cand = Path(s)
-    cfg_file = cand if cand.is_absolute() else (root / cand)
-    if not cfg_file.is_file():
-        raise ValueError(f"--strategy-config 文件不存在或非合法 JSON: {s}")
-    if cfg_file.suffix.lower() in (".yaml", ".yml"):
-        import yaml
-
-        loaded = yaml.safe_load(cfg_file.read_text(encoding="utf-8")) or {}
-    else:
-        loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
-    if not isinstance(loaded, dict):
-        raise ValueError("--strategy-config 文件内容必须为对象字典")
-    return loaded
 
 
 def _slice_panel_and_scores(
@@ -283,44 +242,33 @@ def _apply_cli_overrides(
     args: argparse.Namespace,
     root: Path,
 ) -> tuple[StockBacktestConfig, StockFeesConfig]:
+    overrides: dict[str, Any] = {}
     if args.init_cash is not None:
-        bt_cfg = replace(bt_cfg, capital=replace(bt_cfg.capital, init_cash=float(args.init_cash)))
+        overrides["capital"] = replace(bt_cfg.capital, init_cash=args.init_cash)
     if args.mode is not None:
-        bt_cfg = replace(bt_cfg, portfolio=replace(bt_cfg.portfolio, mode=str(args.mode)))
-    if args.invest_ratio is not None:
-        bt_cfg = replace(
-            bt_cfg,
-            execution=replace(bt_cfg.execution, reserve_cash=float(args.invest_ratio)),
-        )
-    elif args.reserve_cash is not None:
-        bt_cfg = replace(
-            bt_cfg,
-            execution=replace(bt_cfg.execution, reserve_cash=float(args.reserve_cash)),
-        )
-    if args.start_date is not None:
-        bt_cfg = replace(bt_cfg, start_date=date.fromisoformat(args.start_date))
-    if args.end_date is not None:
-        bt_cfg = replace(bt_cfg, end_date=date.fromisoformat(args.end_date))
+        overrides["portfolio"] = replace(bt_cfg.portfolio, mode=args.mode)
+    ratio = args.invest_ratio if args.invest_ratio is not None else args.reserve_cash
+    if ratio is not None:
+        overrides["execution"] = replace(bt_cfg.execution, reserve_cash=ratio)
+    for field in ("start_date", "end_date"):
+        value = getattr(args, field)
+        if value is not None:
+            try:
+                overrides[field] = date.fromisoformat(value)
+            except ValueError as exc:
+                raise ConfigError(f"{field} 必须是 ISO 日期，实际为 {value!r}") from exc
+    bridge_updates: dict[str, Any] = {}
     if args.align is not None:
-        bt_cfg = replace(
-            bt_cfg,
-            signal_bridge=replace(bt_cfg.signal_bridge, input_signal_alignment=str(args.align)),
-        )
-    elif args.signal is not None:
-        bt_cfg = replace(
-            bt_cfg,
-            signal_bridge=replace(bt_cfg.signal_bridge, input_signal_alignment="T_exec"),
-        )
+        bridge_updates["input_signal_alignment"] = args.align
     if args.signal is not None:
-        sig_p = args.signal if args.signal.is_absolute() else (root / args.signal)
-        bt_cfg = replace(
-            bt_cfg,
-            signal_bridge=replace(
-                bt_cfg.signal_bridge,
-                source_dataset="external_parquet",
-                external_signal_path=sig_p,
-            ),
+        bridge_updates.update(
+            source_dataset="external_parquet", external_signal_path=root / args.signal
         )
+    elif args.factor is not None or args.factor_file is not None or args.pred is not None:
+        bridge_updates.update(source_dataset="rq", external_signal_path=None)
+    if bridge_updates:
+        overrides["signal_bridge"] = replace(bt_cfg.signal_bridge, **bridge_updates)
+    bt_cfg = replace(bt_cfg, **overrides)
 
     fee_updates: dict[str, Any] = {}
     if args.fee_mode is not None:
@@ -330,6 +278,16 @@ def _apply_cli_overrides(
     if fee_updates:
         fees_cfg = replace(fees_cfg, **fee_updates)
     return bt_cfg, fees_cfg
+
+
+def resolve_backtest_config(
+    args: argparse.Namespace, root: Path
+) -> tuple[StockBacktestConfig, StockFeesConfig]:
+    """先合并 YAML 和所选预设，再一次性验证显式 CLI 覆盖。"""
+    bt_cfg = load_stock_backtest_config(root / args.config, root=root)
+    fees_cfg = load_stock_fees_config(root / args.fees)
+    bt_cfg, fees_cfg = apply_stock_backtest_profile(bt_cfg, fees_cfg, args.profile, root=root)
+    return _apply_cli_overrides(bt_cfg, fees_cfg, args, root)
 
 
 def main(cli_args: list[str] | None = None, root_dir: Path | None = None) -> int:
@@ -348,16 +306,12 @@ def main(cli_args: list[str] | None = None, root_dir: Path | None = None) -> int
         print(json.dumps(rep, indent=2, ensure_ascii=False))
         return 0 if rep.get("status") == "ok" else 1
 
-    cfg_path = args.config if args.config.is_absolute() else (root / args.config)
-    fees_path = args.fees if args.fees.is_absolute() else (root / args.fees)
-    bt_cfg = (
-        load_stock_backtest_config(cfg_path, root=root)
-        if cfg_path.exists()
-        else StockBacktestConfig()
-    )
-    fees_cfg = load_stock_fees_config(fees_path) if fees_path.exists() else StockFeesConfig()
-    bt_cfg, fees_cfg = apply_stock_backtest_profile(bt_cfg, fees_cfg, args.profile, root=root)
-    bt_cfg, fees_cfg = _apply_cli_overrides(bt_cfg, fees_cfg, args, root)
+    bt_cfg, fees_cfg = resolve_backtest_config(args, root)
+    opt = bt_cfg.portfolio.optimizer
+    if bt_cfg.portfolio.mode == "barra_qp" and opt.get("benchmark_weight_mode") == "constituent":
+        path = opt.get("benchmark_weights_path")
+        if not path or not (root / path).is_file():
+            raise ConfigError(f"constituent 模式要求有效的 benchmark_weights_path，实际为 {path!r}")
 
     # 所有 A 股执行统一使用 barra 与 vwap_open_30m 时钟（合成冒烟除外）
     if not args.synthetic and bt_cfg.execution.entry_window != "vwap_open_30m":
@@ -365,8 +319,6 @@ def main(cli_args: list[str] | None = None, root_dir: Path | None = None) -> int
 
     if args.synthetic:
         barra_panel = create_synthetic_stocks_panel(n_days=120, n_symbols=12, seed=42)
-        if bt_cfg.portfolio.mode == "barra_qp":
-            bt_cfg = replace(bt_cfg, portfolio=replace(bt_cfg.portfolio, mode="quantile"))
         bt_cfg = replace(bt_cfg, execution=replace(bt_cfg.execution, entry_window="open"))
     else:
         print("[INFO] 正在加载 A 股统一执行面板 `barra` (vwap_open_30m)...")
@@ -427,46 +379,14 @@ def main(cli_args: list[str] | None = None, root_dir: Path | None = None) -> int
         f"[INFO] 构建目标权重: mode={bt_cfg.portfolio.mode}, "
         f"T={exec_panel.T} 日 ({exec_panel.dates[0]} ~ {exec_panel.dates[-1]}), N={exec_panel.N}"
     )
-    if bt_cfg.portfolio.mode == "custom_strategy":
-        if args.strategy_file is None:
-            raise ValueError("--mode custom_strategy 必须配合 --strategy-file 指定策略源码路径")
-        strat_path = (
-            args.strategy_file if args.strategy_file.is_absolute() else (root / args.strategy_file)
-        )
-        if not strat_path.is_file():
-            raise FileNotFoundError(f"未找到自定义策略文件: {strat_path}")
-        strat_code = strat_path.read_text(encoding="utf-8")
-        strat_params = _parse_strategy_config_arg(args.strategy_config, root)
-        risk_store_dir = root / "data" / "derived" / "stocks" / "barra" / "risk_store"
-        risk_store = None
-        if not args.synthetic and (risk_store_dir / "store.json").exists():
-            try:
-                risk_store = profile.load_risk_model("barra", risk_store_dir=risk_store_dir)
-            except Exception:
-                risk_store = None
-        mosek_lic = root / "configs" / "stocks" / "mosek.lic"
-        weights, detected_cls = run_custom_strategy_weights(
-            strat_code,
-            exec_panel,
-            exec_scores,
-            strategy_class=args.strategy_class,
-            strategy_config=strat_params,
-            risk_store=risk_store,
-            mosek_license_file=mosek_lic if mosek_lic.exists() else None,
-            invest_ratio=float(bt_cfg.execution.reserve_cash),
-            price_basis=bt_cfg.execution.price_basis,
-            entry_window=bt_cfg.execution.entry_window,
-        )
-        print(f"[INFO] 自定义策略执行完毕: class={detected_cls}")
-    else:
-        weights = profile.build_weights(
-            exec_scores,
-            np.zeros_like(exec_scores),
-            exec_panel.mask,
-            config=bt_cfg.portfolio,
-            panel=exec_panel,
-            reserve_cash=bt_cfg.execution.reserve_cash,
-        )
+    weights = profile.build_weights(
+        exec_scores,
+        np.zeros_like(exec_scores),
+        exec_panel.mask,
+        config=bt_cfg.portfolio,
+        panel=exec_panel,
+        reserve_cash=bt_cfg.execution.reserve_cash,
+    )
 
     print(
         f"[INFO] 调用 Rust 状态机撮合: entry_window={bt_cfg.execution.entry_window}, "

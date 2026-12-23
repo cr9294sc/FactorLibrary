@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -71,106 +72,20 @@ def _normalize_date(value: Any) -> str:
     return s[:10]
 
 
-# 设计文档 §4.4 的嵌套优化器 YAML 段 -> `BarraOptimizerConfig` 平铺字段映射
-_OBJECTIVE_FIELDS: tuple[str, ...] = (
-    "alpha_scale",
-    "risk_aversion",
-    "turnover_penalty",
-    "include_specific_risk",
-)
-_CONSTRAINT_FIELDS: tuple[str, ...] = (
-    "cash_buffer_max",
-    "max_single_weight",
-    "max_active_weight",
-    "max_daily_turnover",
-    "style_deviation_default",
-    "style_deviation_overrides",
-    "industry_deviation",
-    "respect_t_close_suspend",
-)
-_SOLVER_FIELD_MAP: dict[str, str] = {
-    "priority": "solver_priority",
-    "mosek_license_file": "mosek_license_file",
-    "mosek_num_threads": "mosek_num_threads",
-    "slack_penalty": "slack_penalty",
-    "allow_slack_fallback": "allow_slack_fallback",
-    "max_iterations": "max_iterations",
-}
-_SHAPER_FIELD_MAP: dict[str, str] = {
-    "center_rank": "center_rank",
-    "ind_neutral_weight": "ind_neutral_weight",
-    "vol_weight": "vol_weight",
-    "power": "power",
-    "memory": "memory",
-}
-_GUARD_FIELD_MAP: dict[str, str] = {
-    "adaptive_stress_guard": "enabled",
-    "stress_lookback": "lookback_days",
-    "stress_z_threshold": "stress_z_threshold",
-    "stress_cumret_threshold": "cumret_threshold",
-    "vol_multiplier": "vol_multiplier",
-    "power_scale": "power_scale",
-    "size_tilt": "size_tilt",
-    "stress_z_window": "zscore_window",
-}
-
-
 def normalize_optimizer_config(
     raw: dict[str, Any] | None,
     backtest_cfg: Any | None = None,
 ) -> dict[str, Any]:
-    """把设计文档 §4.4 的嵌套 YAML（objective / constraints / solver）拍平为优化器字段。
+    """将嵌套股票配置转换为单期优化器参数。"""
+    from factorlib.markets.stocks.optimizer import BarraOptimizerConfig
 
-    同时把 `backtest.yaml` 顶层 `strategy` 段的信号塑形与风控守卫参数注入
-    `shaper` / `risk_guard` 子配置，实现「同一份 YAML 同时驱动原生优化器与策略导出」。
-    """
-    flat: dict[str, Any] = dict(raw or {})
-    objective = flat.pop("objective", None) or {}
-    constraints = flat.pop("constraints", None) or {}
-    solver = flat.pop("solver", None) or {}
-    if isinstance(objective, dict):
-        for key in _OBJECTIVE_FIELDS:
-            if key in objective:
-                flat[key] = objective[key]
-    if isinstance(constraints, dict):
-        for key in _CONSTRAINT_FIELDS:
-            if key in constraints:
-                flat[key] = constraints[key]
-    if isinstance(solver, dict):
-        for src, dst in _SOLVER_FIELD_MAP.items():
-            if src in solver:
-                flat[dst] = solver[src]
-
-    if isinstance(flat.get("proxy_rank_range"), list):
-        flat["proxy_rank_range"] = tuple(int(v) for v in flat["proxy_rank_range"])
-
-    strategy = getattr(backtest_cfg, "strategy", None) or {}
-    if strategy:
-        shaper = dict(flat.get("shaper") or {})
-        guard = dict(flat.get("risk_guard") or {})
-        for src, dst in _SHAPER_FIELD_MAP.items():
-            if src in strategy:
-                shaper.setdefault(dst, strategy[src])
-        for src, dst in _GUARD_FIELD_MAP.items():
-            if src in strategy:
-                guard.setdefault(dst, strategy[src])
-        for key in ("buy_hurdle", "hurdle_penalty", "persistence", "discount", "mode"):
-            if key not in strategy:
-                continue
-            if key == "mode":
-                flat.setdefault("horizon_mode", str(strategy[key]) == "horizon")
-            else:
-                flat.setdefault(key, strategy[key])
-        asym = strategy.get("asymmetric_trade_penalty")
-        if isinstance(asym, dict):
-            flat.setdefault(
-                "asymmetric_trade_penalty",
-                (float(asym.get("buy", 1.0)), float(asym.get("sell", 0.45))),
-            )
-        if shaper:
-            flat["shaper"] = shaper
-        if guard:
-            flat["risk_guard"] = guard
+    if hasattr(backtest_cfg, "strategy"):
+        raise ConfigError("股票配置不再支持 strategy")
+    cfg = BarraOptimizerConfig.from_dict(raw)
+    flat = asdict(cfg)
+    for key in ("horizon_mode", "discount", "turnover_penalty"):
+        del flat[key]
+    flat["solver_priority"] = list(cfg.solver_priority)
     return flat
 
 
@@ -474,8 +389,6 @@ class StocksProfile:
             source = "barra" if "barra" in s.version else "ricequant"
 
         if source in ("barra", "local_backtest"):
-            from dataclasses import replace
-
             lb_cfg = dcfg or StockDataConfig(
                 raw_dir=raw_dir,
                 derived_dir=p_info.derived_dir,
@@ -699,26 +612,32 @@ class StocksProfile:
         force_numpy: bool = False,
     ) -> Any:
         """构造 `BarraPortfolioOptimizer`（含风险库、基准权重与求解器配置）。"""
+        from factorlib.core.config import load_stock_barra_config
         from factorlib.markets.stocks.optimizer import (
             BarraOptimizerConfig,
             BarraPortfolioOptimizer,
         )
 
-        barra_cfg = self.barra_config()
-        risk_store = None
-        try:
-            risk_dir = barra_cfg.risk_store_dir or (self.paths("barra").panel_dir / "risk_store")
-            if Path(risk_dir).exists() and any(Path(risk_dir).glob("store.json")):
-                risk_store = self.load_risk_model("barra", risk_store_dir=Path(risk_dir))
-        except Exception:
-            risk_store = None
-
-        opt_cfg = BarraOptimizerConfig.from_dict(
-            normalize_optimizer_config(dict(cfg.optimizer), self.backtest_config())
-        )
+        opt_cfg = BarraOptimizerConfig.from_dict(cfg.optimizer)
+        paths = {
+            name: str(self.root / path)
+            for name in ("barra_config", "benchmark_weights_path", "mosek_license_file")
+            if (path := getattr(opt_cfg, name)) is not None
+        }
+        opt_cfg = replace(opt_cfg, **paths)
         benchmark_weights = None
-        if risk_store is not None and opt_cfg.benchmark_weight_mode == "constituent":
+        if opt_cfg.benchmark_weight_mode == "constituent":
             benchmark_weights = self._load_benchmark_weights(opt_cfg, panel)
+
+        barra_cfg = (
+            load_stock_barra_config(Path(opt_cfg.barra_config), root=self.root)
+            if opt_cfg.barra_config
+            else self.barra_config()
+        )
+        risk_dir = barra_cfg.risk_store_dir or (self.paths("barra").panel_dir / "risk_store")
+        risk_store = None
+        if (risk_dir / "store.json").is_file():
+            risk_store = self.load_risk_model("barra", risk_store_dir=risk_dir)
         return BarraPortfolioOptimizer(
             opt_cfg,
             risk_store=risk_store,
@@ -731,45 +650,41 @@ class StocksProfile:
         from factorlib.core.config import load_stock_backtest_config
 
         path = self.paths().config_dir / "backtest.yaml"
-        if path.exists():
-            try:
-                return load_stock_backtest_config(path)
-            except ConfigError:
-                return None
-        return None
+        return load_stock_backtest_config(path, root=self.root) if path.exists() else None
 
     @staticmethod
-    def _load_benchmark_weights(opt_cfg: Any, panel: Panel | None) -> Any:
-        """加载逐日成分权重（`constituent` 模式）；缺失时返回 `None` 触发代理降级。"""
-        path_str = getattr(opt_cfg, "benchmark_weights_path", None)
-        if not path_str or panel is None:
-            return None
-        p = Path(str(path_str))
-        if not p.exists():
-            return None
+    def _load_benchmark_weights(opt_cfg: Any, panel: Panel | None) -> np.ndarray:
+        """按面板轴加载稀疏成分权重，每个交易日都必须有有效记录。"""
         import polars as pl
 
-        df = pl.read_parquet(p)
-        needed = {"trading_date", "symbol", "weight"}
-        if not needed.issubset(set(df.columns)):
-            return None
-        T, N = panel.shape
-        dates = [_normalize_date(d) for d in panel.dates]
-        d_map = {d: i for i, d in enumerate(dates)}
-        # 跨源代码归一：米筐 `000001.XSHE` 与 lb_barra 6 位代码 `000001` 统一为 6 位逻辑键
-        s_map = {_symbol_key(s): j for j, s in enumerate(panel.symbols)}
-        out = np.zeros((T, N), dtype=np.float64, order="F")
-        hit = 0
-        for d_val, s_val, w_val in df.select(["trading_date", "symbol", "weight"]).iter_rows():
-            ti = d_map.get(_normalize_date(d_val))
-            nj = s_map.get(_symbol_key(s_val))
-            if ti is None or nj is None:
+        path = opt_cfg.benchmark_weights_path
+        if not path or not Path(path).is_file():
+            raise ConfigError(f"constituent 需要有效的 benchmark_weights_path，实际 {path!r}")
+        if panel is None:
+            raise DataAlignmentError("constituent 需要 panel 对齐日期与证券")
+        try:
+            df = pl.read_parquet(path, columns=["trading_date", "symbol", "weight"])
+        except (OSError, pl.exceptions.PolarsError) as exc:
+            raise ConfigError(f"无法读取成分权重文件 {path}: {exc}") from exc
+
+        dates = {_normalize_date(d): i for i, d in enumerate(panel.dates)}
+        symbols = {_symbol_key(s): j for j, s in enumerate(panel.symbols)}
+        if (len(dates), len(symbols)) != panel.shape:
+            raise DataAlignmentError("面板日期或证券代码归一化后重复")
+        out = np.full(panel.shape, np.nan, dtype=np.float64, order="F")
+        for date, symbol, weight in df.select("trading_date", "symbol", "weight").iter_rows():
+            i = dates.get(_normalize_date(date))
+            if i is None:  # 文件可覆盖比回测区间更长的历史
                 continue
-            out[ti, nj] = float(w_val)
-            hit += 1
-        # 零命中或全零权重视为不可用，交由 `mkt_cap_proxy` 降级
-        if hit == 0 or not np.any(out > 0.0):
-            return None
+            j = symbols.get(_symbol_key(symbol))
+            if j is None or not np.isnan(out[i, j]):
+                raise DataAlignmentError(f"成分权重证券未匹配或记录重复: {date} {symbol}")
+            if not isinstance(weight, (int, float)) or not np.isfinite(weight) or weight < 0:
+                raise DataAlignmentError(f"成分权重非法: {date} {symbol} {weight}")
+            out[i, j] = weight
+        out[np.isnan(out)] = 0.0
+        if np.any(out.sum(axis=1) <= 1e-12):
+            raise DataAlignmentError("成分权重未覆盖每个交易日或当日权重全为零")
         return out
 
     def _build_barra_qp_weights(

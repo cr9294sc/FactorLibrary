@@ -50,7 +50,7 @@ data/
 configs/stocks/
 ├── data.yaml                # 声明 rq 与 barra 两个数据集（逻辑名 == 目录名）
 ├── barra.yaml               # Barra CNE5 风险模型与动态特质方差参数
-├── backtest.yaml            # 组合优化、SignalBridge、执行与作业预设 (default | quantile | factorsim_match)
+├── backtest.yaml            # 组合优化、SignalBridge、执行与作业预设 (default | quantile | flat_fee)
 ├── fees.yaml                # 双费率模式 (asymmetric | flat)
 └── mosek.lic                # 本地 MOSEK 许可证（已由 .gitignore 忽略）
 ```
@@ -189,11 +189,11 @@ def compute(context):
 ### 4.1 确认本地 MOSEK 许可证就绪
 
 1. 许可证文件位于 [`configs/stocks/mosek.lic`](../configs/stocks/backtest.yaml#L53)（已在 `.gitignore` 中忽略）。
-2. [`configs/stocks/backtest.yaml`](../configs/stocks/backtest.yaml#L51-L57) 默认求解器优先级：
+2. [`configs/stocks/backtest.yaml`](../configs/stocks/backtest.yaml#L62-L67) 默认求解器优先级：
    ```yaml
    solver:
-     priority: ["MOSEK", "CLARABEL", "OSQP"]
-     mosek_license_file: "./configs/stocks/mosek.lic"
+     priority: [MOSEK, CLARABEL]
+     mosek_license_file: ./configs/stocks/mosek.lic
      mosek_num_threads: 1
      allow_slack_fallback: true
      slack_penalty: 1000.0
@@ -226,17 +226,12 @@ EOF
 
 ### 4.2 优化核心参数说明（`configs/stocks/backtest.yaml`）
 
-- **`portfolio.optimizer`（硬约束与风险模型）**：
-  - `objective.risk_aversion` 与 `include_specific_risk` 控制风险项。当前 `turnover_penalty` 仅影响双期分支，不能用于单期调参。
-  - `constraints.max_single_weight` / `max_active_weight` / `max_daily_turnover`：单票、偏离度与换手硬约束；
-  - `constraints.style_deviation_default` / `style_deviation_overrides`（如 `SIZE: 0.15`, `BETA: 0.20`）与 `industry_deviation: 0.02`：Barra 10 风格与 31 行业偏离控制；
-  - `benchmark_weight_mode`：`mkt_cap_proxy`（如 `[301, 800]` 模拟中证 500）、`constituent` 或 `absolute_neutral`。
-- **`strategy`（信号塑形与风控守卫）**：
-  - `power`（头部幂次放大）、`ind_neutral_weight`（软行业中性）、`vol_weight`（低波 `RESVOL` 惩罚）、`memory`（EMA 记忆）；
-  - `adaptive_stress_guard`（监测 `FactorRet['SIZE']` 10 日异动并在微盘回撤体制下收紧敞口）；
-  - 常规路径不传第二期预测，实际采用单期求解。`persistence` 参与防追高参考信号，买卖惩罚由 `asymmetric_trade_penalty` 指定。
-
-当前 `constituent` 模式可能丢失权重路径并回退到代理。正式研究必须另核实真实指数、权重和成交额来源，数据不全时暂停对应实验。
+- **`portfolio.optimizer`（唯一声明式优化配置，拒绝顶层 `strategy`、未知键与重复键）**：
+  - `shaper`：`power`（头部幂次放大）、`ind_neutral_weight`（软行业中性）、`vol_weight`（低波 `RESVOL` 惩罚）、`memory`（信号塑形慢速 EMA 记忆）；
+  - `guard`：`adaptive_stress_guard`（监测 `FactorRet['SIZE']` 10 日异动并在微盘回撤体制下收紧敞口）；
+  - `objective`：`alpha_scale`、`risk_aversion`、`include_specific_risk` 控制收益风险项；单期买卖惩罚由 `trade_penalty_scale * (buy * sum(buy) + sell * sum(sell))` 控制，`persistence` 与 `buy_hurdle`/`hurdle_penalty` 独立控制防追高项；
+  - `constraints`：`cash_buffer_max`（且强制 `1 - execution.reserve_cash <= cash_buffer_max`）、`max_single_weight` / `max_active_weight` / `max_daily_turnover`、`style_deviation_default` / `style_deviation_overrides`（`SIZE: 0.15`, `BETA: 0.20`）与 `industry_deviation: 0.02`；
+  - `benchmark_weight_mode` & `benchmark_weights_path`：默认 `constituent` 模式要求运行期传入匹配的真实成分权重矩阵或文件路径，缺失立即报错拒绝运行，严禁静默回退代理或等权。
 
 ---
 
@@ -265,9 +260,11 @@ EOF
   --pred runs/ml_20261121_120000/predictions.parquet \
   --profile default
 
-# 场景 4：作业 3 / factorsim 对账预设 (自动加载 shifted_signal.parquet + 0.003 flat 费率 + 0.9 仓位 + T_exec)
+# 场景 4：外部宽表信号 + flat_fee 单边费率预设 (仅切换 0.003 flat 费率，需显式传入信号、对齐与日期/资金覆盖)
 .venv/bin/python scripts/run_stocks_backtest.py \
-  --profile factorsim_match
+  --signal data/raw/stocks/barra/combo/signal/signal_data/shifted_signal.parquet \
+  --align T_exec \
+  --profile flat_fee
   # 如需先跑小窗口冒烟，可追加: --start-date 2024-01-02 --end-date 2024-03-31
 ```
 

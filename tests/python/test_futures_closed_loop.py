@@ -1,22 +1,19 @@
-"""期货 M3 风险模型、组合优化、策略导出与 CLI 闭环测试套件 (tests/python/test_futures_closed_loop.py)。
+"""期货 M3 风险模型、组合优化与 CLI 闭环测试套件 (tests/python/test_futures_closed_loop.py)。
 
 覆盖：
 1. FuturesRiskModel：14 因子结构、板块零和约束、PSD 协方差、特质标签、等权基准、收益归因与严格因果摄动测试；
 2. FuturesPortfolioOptimizer：Rule(CS/TS)、Horizon LP、14 因子 QP(风格/板块/保证金约束)、Custom StrategyBase 只读因果沙箱；
-3. strategy_export：3-Tab (YAML / CLI / StrategyBase .py) 解析与执行对齐；
-4. scripts/run_futures_backtest.py：--help 与 --synthetic 全流程运行。
+3. scripts/run_futures_backtest.py：--help 与 --synthetic 全流程运行。
 """
 
 from __future__ import annotations
 
-import ast
 import subprocess
 import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
-import yaml
 from factorlib.core.panel import Panel
 from factorlib.core.synthetic import create_synthetic_futures_panel
 from factorlib.markets.futures.optimizer import (
@@ -29,11 +26,6 @@ from factorlib.markets.futures.risk_model import (
     FUTURES_STYLE_FACTORS,
     FuturesRiskModel,
     compute_equal_weight_benchmark,
-)
-from factorlib.markets.futures.strategy_export import (
-    render_futures_backtest_yaml,
-    render_futures_cli_command,
-    render_futures_strategy_py,
 )
 
 
@@ -278,63 +270,12 @@ class SignedCtaSandboxStrategy(StrategyBase):
     res_cust = opt_custom.solve_one_day(alpha_row, panel=panel, t_idx=85)
     assert res_cust.solver_used == "StrategyBase:SignedCtaSandboxStrategy"
     assert np.any(res_cust.weights > 0.0) and np.any(res_cust.weights < 0.0)
-
-
-def test_futures_export_and_cli_smoke(tmp_path: Path) -> None:
-    """验证期货 3-Tab 导出产物合法可运行与 CLI scripts/run_futures_backtest.py 全链路。"""
-    sample_body = {
-        "data": {
-            "version": "v2",
-            "start_date": "2022-01-01",
-            "end_date": "2024-12-31",
-            "asset_class": "commodity",
-        },
-        "factors": {
-            "pool": [
-                {
-                    "id": 1,
-                    "name": "carry",
-                    "type": "expression",
-                    "code": "ry_ann",
-                    "postprocess": [],
-                }
-            ],
-            "current_postprocess": [],
-        },
-        "predictions": {"method": "direct", "strategy_style": "cs"},
-        "positions": {
-            "mode": "qp",
-            "strategy_style": "cs",
-            "max_single_weight": 0.12,
-            "max_gross_leverage": 1.8,
-        },
-        "orders": {
-            "exec_clock": "day_open_30m",
-            "fee_mode": "realistic",
-            "max_margin_ratio": 0.45,
-            "initial_capital": 20_000_000,
-        },
-    }
-    yaml_txt = render_futures_backtest_yaml(sample_body)
-    parsed_yaml = yaml.safe_load(yaml_txt)
-    assert parsed_yaml["market"] == "futures"
-    assert parsed_yaml["execution"]["exec_clock"] == "day_open_30m"
-
-    cli_txt = render_futures_cli_command(sample_body)
-    assert "scripts/run_futures_backtest.py" in cli_txt
-    assert "--pos-mode qp" in cli_txt
-
-    strat_py = render_futures_strategy_py(sample_body)
-    ast.parse(strat_py)
-
-    panel = _make_multi_sector_futures_panel(n_days=70, seed=31)
-    opt_cust = FuturesPortfolioOptimizer(
-        FuturesOptimizerConfig(mode="custom", custom_code=strat_py)
-    )
-    w_cust, _ = opt_cust.build_weights(panel, np.ones(panel.shape, dtype=np.float64))
+    w_cust, _ = opt_custom.build_weights(panel, np.ones(panel.shape, dtype=np.float64))
     assert w_cust.shape == panel.shape
 
-    # CLI --help 与 --synthetic 执行测试
+
+def test_futures_cli_smoke(tmp_path: Path) -> None:
+    """验证期货回测 CLI 的帮助信息和合成数据回测产物。"""
     help_res = subprocess.run(
         [sys.executable, "scripts/run_futures_backtest.py", "--help"],
         capture_output=True,

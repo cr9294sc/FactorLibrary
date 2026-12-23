@@ -16,6 +16,8 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from factorlib.core.errors import ConfigError, DataAlignmentError
+from factorlib.core.optimizer_base import CvxpySolverRunner
 from factorlib.core.panel import Panel
 from factorlib.markets.stocks import optimizer as opt
 
@@ -599,31 +601,25 @@ def test_build_weights_handles_missing_optional_fields() -> None:
 
 
 def test_configs_from_dict_and_validation() -> None:
-    """嵌套 YAML 字典解析（未知键忽略、类型转换）与非法取值校验。"""
+    """嵌套 YAML 字典解析与平铺参数与非法取值校验。"""
     raw = {
         "shaper": {
             "ind_neutral_weight": 0.5,
             "vol_weight": 0.2,
             "power": 2.0,
             "memory": 0.6,
-            "unknown": 1,
         },
         "risk_guard": {
             "lookback_days": 5,
             "vol_multiplier": 2.0,
             "cumret_threshold": -0.05,
-            "unknown": 2,
         },
-        "optimizer": {
-            "risk_aversion": 3.0,
-            "solver_priority": ["CLARABEL"],
-            "style_deviation_overrides": {"size": 0.1},
-            "proxy_rank_range": [1, 100],
-            "asymmetric_trade_penalty": [1.0, 0.5],
-            "unknown": 3,
-        },
+        "risk_aversion": 3.0,
+        "solver_priority": ["CLARABEL"],
+        "style_deviation_overrides": {"size": 0.1},
+        "proxy_rank_range": [1, 100],
+        "asymmetric_trade_penalty": [1.0, 0.5],
         "seq_shape": False,
-        "unknown_key": "ignored",
     }
     cfg = opt.BarraOptimizerConfig.from_dict(raw)
     assert isinstance(cfg, opt.ConvexOptimizerConfig)
@@ -693,3 +689,121 @@ def test_convex_optimizer_level2_slack_fallback() -> None:
     assert result.fallback_level == 2
     assert result.diagnostics.get("slack_used", 0.0) > 0.0
     assert result.weights.sum() == pytest.approx(0.99, abs=1e-6)
+
+
+def test_single_period_penalties_clarabel() -> None:
+    """T09 在单票、主动权重、现金和换手约束均有余量时验证惩罚量纲。"""
+    alpha = np.array([1.8, 1.5, -1.0, -1.4])
+    ema = np.array([1.6, 1.1, -0.8, -1.4])
+    prev = np.full(4, 0.25)
+    cfg = opt.ConvexOptimizerConfig(
+        benchmark_weight_mode="constituent",
+        risk_aversion=20.0,
+        max_single_weight=0.5,
+        max_active_weight=0.2,
+        max_daily_turnover=0.3,
+        cash_buffer_max=0.2,
+        solver_priority=("CLARABEL",),
+        allow_slack_fallback=False,
+    )
+
+    def solve(config: opt.ConvexOptimizerConfig) -> opt.OptimizerResult:
+        res = opt.ConvexOptimizer(config).solve(
+            alpha, w_prev=prev, wb=prev, alpha_ema=ema, spec_var=np.ones(4)
+        )
+        assert res.solver_used == "CLARABEL"
+        assert res.fallback_level == 1
+        assert res.status == "optimal"
+        assert 0 < res.diagnostics["turnover"] < config.max_daily_turnover
+        assert 0 < res.diagnostics["cash_buffer"] < config.cash_buffer_max
+        assert np.all((0 < res.weights) & (res.weights < config.max_single_weight))
+        diff = res.weights - prev
+        assert np.abs(diff).max() < config.max_active_weight
+        buy, sell = np.maximum(diff, 0), np.maximum(-diff, 0)
+        b, s = config.asymmetric_trade_penalty
+        expected = (
+            alpha @ res.weights
+            - config.trade_penalty_scale * (b * buy.sum() + s * sell.sum())
+            - config.hurdle_penalty * (np.maximum(alpha - ema, 0) @ buy)
+            - 0.5 * config.risk_aversion * (diff @ diff)
+        )
+        assert res.diagnostics["objective_recomputed"] == pytest.approx(expected, abs=1e-10)
+        assert res.objective == pytest.approx(expected, abs=1e-8)
+        return res
+
+    baseline = solve(cfg)
+    np.testing.assert_allclose(solve(cfg).weights, baseline.weights, rtol=0, atol=1e-10)
+    for changed in (
+        replace(cfg, trade_penalty_scale=1.2),
+        replace(cfg, asymmetric_trade_penalty=(1.1, 0.55)),
+    ):
+        result = solve(changed)
+        assert np.max(np.abs(result.weights - baseline.weights)) > 1e-3
+        assert result.diagnostics["turnover"] < baseline.diagnostics["turnover"] - 1e-3
+
+
+@pytest.mark.parametrize("threads", [0, -1, 1.5, True])
+def test_invalid_mosek_num_threads(threads: int | float) -> None:
+    with pytest.raises(ValueError, match="mosek_num_threads"):
+        CvxpySolverRunner(mosek_num_threads=threads)
+    with pytest.raises(ConfigError, match="mosek_num_threads"):
+        opt.BarraOptimizerConfig.from_dict({"solver": {"mosek_num_threads": threads}})
+
+
+def test_constituent_solver_requires_real_weights() -> None:
+    config = opt.BarraOptimizerConfig(benchmark_weight_mode="constituent")
+    panel = _make_panel(n_days=2, n_symbols=6)
+    optimizer = opt.BarraPortfolioOptimizer(config)
+    with pytest.raises(ConfigError, match="constituent"):
+        optimizer.solve_one_day(np.ones(6))
+    with pytest.raises(ConfigError, match="benchmark_weights_path"):
+        optimizer.build_weights(panel, np.ones(panel.shape))
+    with pytest.raises(ConfigError, match="cash_buffer_max"):
+        optimizer.build_weights(panel, np.ones(panel.shape), reserve_cash=0.95)
+    for invalid in (np.zeros(6), np.full(6, np.nan), np.ones(5), np.arange(6) - 1):
+        with pytest.raises(DataAlignmentError):
+            optimizer.solve_one_day(np.ones(6), wb=invalid)
+    for matrix in (np.ones((1, 6)), np.ones(6), np.vstack([np.ones(6), np.zeros(6)])):
+        with pytest.raises(DataAlignmentError):
+            opt.BarraPortfolioOptimizer(config, benchmark_weights=matrix).build_weights(
+                panel, np.ones(panel.shape)
+            )
+
+
+def test_shaping_memory_and_hurdle_reference_are_independent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    panel = _make_panel(n_days=3, n_symbols=6)
+    scores = np.array([np.arange(6), np.arange(6)[::-1], np.arange(6)], dtype=float)
+    config = opt.BarraOptimizerConfig.from_dict(
+        {
+            "benchmark_weight_mode": "constituent",
+            "shaper": {"memory": 0.75, "vol_weight": 0.0, "ind_neutral_weight": 0.0, "power": 1.0},
+            "objective": {"persistence": 0.35},
+            "constraints": {
+                "max_single_weight": 0.5,
+                "max_active_weight": 0.35,
+                "max_daily_turnover": 1.0,
+            },
+            "solver": {"priority": ["CLARABEL"]},
+        }
+    )
+    portfolio = opt.BarraPortfolioOptimizer(config, benchmark_weights=np.full(panel.shape, 1 / 6))
+    seen = []
+    solve = portfolio.solve_one_day
+
+    def capture(alpha: np.ndarray, **kwargs: object) -> opt.OptimizerResult:
+        seen.append((alpha.copy(), kwargs["alpha_ema"]))
+        result = solve(alpha, **kwargs)
+        assert result.solver_used == "CLARABEL" and result.fallback_level == 1
+        return result
+
+    monkeypatch.setattr(portfolio, "solve_one_day", capture)
+    first = portfolio.build_weights(panel, scores)
+    np.testing.assert_allclose(portfolio.build_weights(panel, scores), first, atol=1e-9)
+    initial = seen[0][0]
+    assert np.any(initial)
+    np.testing.assert_allclose(seen[1][0], (0.75 - 0.25) * initial)
+    np.testing.assert_allclose(seen[0][1], np.zeros(6))
+    np.testing.assert_allclose(seen[1][1], 0.65 * initial)
+    np.testing.assert_allclose(seen[2][1], 0.35 * seen[1][1] + 0.65 * seen[1][0])

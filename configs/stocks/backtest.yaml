@@ -28,61 +28,43 @@ portfolio:
 
   # --- barra_qp 模式专属参数（直连 barra 与 RiskStore）---
   optimizer:
-    barra_config: "./configs/stocks/barra.yaml"
-    benchmark_weight_mode: "mkt_cap_proxy"   # "constituent" | "mkt_cap_proxy" | "absolute_neutral"
-    benchmark_weights_path: null             # 补充指数成分权重后可切换 constituent 模式
-    proxy_rank_range: [301, 800]             # 市值段模拟中证 500 (null 表示全市场市值加权)
-
+    barra_config: ./configs/stocks/barra.yaml
+    benchmark_weight_mode: constituent
+    benchmark_weights_path: null     # 实际求解需提供真实权重矩阵或 trading_date/symbol/weight 长表
+    shaper: {memory: 0.75, vol_weight: 0.12, ind_neutral_weight: 0.42, power: 1.8}
+    guard:
+      adaptive_stress_guard: true
+      stress_lookback: 10
+      stress_z_window: 252
+      stress_cumret_threshold: -0.03
+      stress_z_threshold: 1.5
+      vol_multiplier: 1.8
+      power_scale: 0.85
+      size_tilt: 0.15
     objective:
       alpha_scale: 1.0
-      risk_aversion: 2.5                     # lambda_risk (日频方差量纲)
-      turnover_penalty: 0.0015               # lambda_tc (15 bps 单边换手惩罚)
+      risk_aversion: 2.5
       include_specific_risk: true
-
+      trade_penalty_scale: 1.0
+      asymmetric_trade_penalty: {buy: 1.0, sell: 0.45}
+      persistence: 0.35
+      buy_hurdle: true
+      hurdle_penalty: 0.45
     constraints:
       cash_buffer_max: 0.02
       max_single_weight: 0.03
       max_active_weight: 0.015
       max_daily_turnover: 0.15
       style_deviation_default: 0.25
-      style_deviation_overrides:
-        SIZE: 0.15
-        BETA: 0.20
+      style_deviation_overrides: {SIZE: 0.15, BETA: 0.20}
       industry_deviation: 0.02
       respect_t_close_suspend: true
-
     solver:
-      priority: ["MOSEK", "CLARABEL", "OSQP"]
-      mosek_license_file: "./configs/stocks/mosek.lic"
+      priority: [MOSEK, CLARABEL]
+      mosek_license_file: ./configs/stocks/mosek.lic
       mosek_num_threads: 1
       allow_slack_fallback: true
       slack_penalty: 1000.0
-
-# 信号塑形层 + 动态风控守卫参数（同时驱动原生优化器与策略导出）
-strategy:
-  h_max: 0.00625                     # 单票权重上限（指数增强顶格仓位）
-  tvr: 0.5                           # 单日双边换手硬上限
-  mode: horizon                      # single | horizon (双期跨期规划)
-  trade_penalty: 0.85                # 对称换手惩罚（horizon 未来期使用）
-  persistence: 0.35                  # 次期信号持续性
-  discount: 0.8                      # 次期折现因子
-  memory: 0.75                       # 慢速 EMA 记忆系数
-  vol_weight: 0.12                   # 低波 (RESVOL) 倾斜权重
-  ind_neutral_weight: 0.42           # 软行业中性化权重 (0=不中性, 1=完全中性)
-  power: 1.8                         # 头部幂次放大系数
-  adaptive_stress_guard: true        # Barra SIZE 10 日异动自适应风控
-  stress_lookback: 10
-  stress_z_window: 252
-  stress_cumret_threshold: -0.03
-  stress_z_threshold: 1.5
-  vol_multiplier: 1.8                # 防守体制下低波惩罚放大倍数
-  power_scale: 0.85                  # 防守体制下幂次收缩倍数
-  size_tilt: 0.15                    # 防守体制下大市值正向倾斜强度
-  asymmetric_trade_penalty:
-    buy: 1.00                        # 谨慎建仓（买方换手惩罚更重）
-    sell: 0.45                       # 快速止损
-  buy_hurdle: true                   # 防追高跳升门槛
-  hurdle_penalty: 0.45
 
 execution:
   lot_size: 100
@@ -90,33 +72,9 @@ execution:
   allow_short: false
   entry_window: "vwap_open_30m"      # 与 barra 执行时钟严格一致
   price_basis: "hfq"
-  reserve_cash: 1.0                  # 目标有效仓位系数（factorsim 契约命名：0.9 = 90% 仓位 + 10% 现金预留；1.0 = 满仓）
+  reserve_cash: 1.0                  # 目标投资比例，现金下界 1 - reserve_cash 不得超过 cash_buffer_max
 
-# 内置一键作业预设（由 scripts/run_stocks_backtest.py --profile 调用，免去每次手动改配置）
 profiles:
-  default:
-    description: "主平台标准实盘闭环（Barra QP + A 股非对称税费）"
-    portfolio_mode: "barra_qp"
-    fee_mode: "asymmetric"
-    init_cash: 10000000.0
-    reserve_cash: 1.0
-    input_signal_alignment: "T_close"
-  quantile:
-    description: "快速分位等权基线（仍在 barra vwap_open_30m 统一撮合）"
-    portfolio_mode: "quantile"
-    fee_mode: "asymmetric"
-    init_cash: 10000000.0
-    reserve_cash: 1.0
-    input_signal_alignment: "T_close"
-  factorsim_match:
-    description: "吸收原 local_backtest/config.yaml 全部作业参数（统一单边 0.003 费率与 0.9 仓位）"
-    portfolio_mode: "barra_qp"
-    fee_mode: "flat"
-    fee_rate: 0.003
-    init_cash: 20000000.0
-    reserve_cash: 0.9
-    start_date: "2020-07-02"
-    end_date: "2025-07-02"
-    source_dataset: "external_parquet"
-    external_signal_path: "./data/raw/stocks/barra/combo/signal/signal_data/shifted_signal.parquet"
-    input_signal_alignment: "T_exec"
+  default: {portfolio_mode: barra_qp, fee_mode: asymmetric}
+  quantile: {portfolio_mode: quantile, fee_mode: asymmetric}
+  flat_fee: {portfolio_mode: barra_qp, fee_mode: flat, fee_rate: 0.003}

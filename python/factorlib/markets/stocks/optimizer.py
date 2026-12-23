@@ -29,7 +29,7 @@
 --------
 
 全部配置均为 ``@dataclass(frozen=True)``，并提供 ``from_dict`` 解析嵌套 YAML 字典
-（未知键忽略、类型宽松转换、非法取值抛 ``ValueError``）。
+（股票配置入口拒绝未知键和已废弃的双期参数）。
 """
 
 from __future__ import annotations
@@ -41,6 +41,13 @@ from typing import Any
 
 import numpy as np
 
+from factorlib.core.config import (
+    STOCK_GUARD_NAMES,
+    STOCK_OPTIMIZER_SECTIONS,
+    STOCK_STYLE_FACTORS,
+    validate_stock_cash,
+)
+from factorlib.core.errors import ConfigError, DataAlignmentError
 from factorlib.core.optimizer_base import (
     BaseSignalShaper,
     BaseSignalShaperConfig,
@@ -61,20 +68,6 @@ except ImportError:  # pragma: no cover - 无 cvxpy 的纯 NumPy 环境
     cp = None  # type: ignore[assignment]
 
 _EPS = 1e-12
-
-#: Barra CNE5 十个风格因子（大写短名，与 ``BarraRiskModelStore.factors`` 对齐）
-_STYLE_FACTORS: tuple[str, ...] = (
-    "BETA",
-    "BTOP",
-    "EARNYILD",
-    "GROWTH",
-    "LEVERAGE",
-    "LIQUIDTY",
-    "MOMENTUM",
-    "RESVOL",
-    "SIZE",
-    "SIZENL",
-)
 
 _SUSPEND_FIELD_CANDIDATES: tuple[str, ...] = (
     "is_suspended",
@@ -101,16 +94,6 @@ _SPEC_VAR_FIELD_CANDIDATES: tuple[str, ...] = (
 # ==============================================================================
 # 通用工具函数
 # ==============================================================================
-
-
-def _pop_section(raw: dict[str, Any], keys: Sequence[str]) -> dict[str, Any]:
-    """弹出并合并嵌套配置小节（兼容多个别名键）。"""
-    merged: dict[str, Any] = {}
-    for key in keys:
-        value = raw.pop(key, None)
-        if isinstance(value, Mapping):
-            merged.update(dict(value))
-    return merged
 
 
 def _as_row_matrix(values: Any, n_rows: int, n_cols: int, name: str) -> np.ndarray | None:
@@ -416,11 +399,14 @@ class DynamicRiskGuard:
 class ConvexOptimizerConfig:
     """单期多因子 QP / 双期 Horizon 规划的求解配置（全部带默认值）。"""
 
+    barra_config: str | None = None
+    benchmark_weights_path: str | None = None
     benchmark_weight_mode: str = "mkt_cap_proxy"
     proxy_rank_range: tuple[int, int] | None = (301, 800)
     alpha_scale: float = 1.0
     risk_aversion: float = 2.5
-    turnover_penalty: float = 0.0015
+    trade_penalty_scale: float = 1.0
+    turnover_penalty: float = 0.0015  # 仅内部双期规划的第二期使用
     include_specific_risk: bool = True
     cash_buffer_max: float = 0.02
     max_single_weight: float = 0.03
@@ -441,6 +427,7 @@ class ConvexOptimizerConfig:
     hysteresis_band: float = 0.0
     solver_priority: tuple[str, ...] = ("MOSEK", "CLARABEL", "OSQP")
     mosek_license_file: str | None = None
+    mosek_num_threads: int = 1
     slack_penalty: float = 1000.0
     allow_slack_fallback: bool = True
     max_iterations: int = 200
@@ -462,6 +449,12 @@ class ConvexOptimizerConfig:
             raise ValueError(f"optimizer.alpha_scale 必须 >= 0, 实际 {self.alpha_scale}")
         if float(self.risk_aversion) < 0.0:
             raise ValueError(f"optimizer.risk_aversion 必须 >= 0, 实际 {self.risk_aversion}")
+        if (
+            type(self.trade_penalty_scale) not in (float, int)
+            or not np.isfinite(self.trade_penalty_scale)
+            or self.trade_penalty_scale < 0
+        ):
+            raise ConfigError("optimizer.trade_penalty_scale 必须为非负有限数")
         if float(self.turnover_penalty) < 0.0:
             raise ValueError(f"optimizer.turnover_penalty 必须 >= 0, 实际 {self.turnover_penalty}")
         if not (0.0 <= float(self.cash_buffer_max) < 1.0):
@@ -493,7 +486,10 @@ class ConvexOptimizerConfig:
         trade_pen = tuple(self.asymmetric_trade_penalty)
         if len(trade_pen) != 2:
             raise ValueError("optimizer.asymmetric_trade_penalty 必须为二元组 (buy, sell)")
-        if min(float(trade_pen[0]), float(trade_pen[1])) < 0.0:
+        if any(
+            type(value) not in (float, int) or not np.isfinite(value) or value < 0
+            for value in trade_pen
+        ):
             raise ValueError("optimizer.asymmetric_trade_penalty 两个分量都必须 >= 0")
         if float(self.hysteresis_band) < 0.0:
             raise ValueError(f"optimizer.hysteresis_band 必须 >= 0, 实际 {self.hysteresis_band}")
@@ -508,8 +504,12 @@ class ConvexOptimizerConfig:
         if not solvers:
             raise ValueError("optimizer.solver_priority 不能为空")
         object.__setattr__(self, "solver_priority", solvers)
-        if self.mosek_license_file is not None and not isinstance(self.mosek_license_file, str):
-            raise ValueError("optimizer.mosek_license_file 必须为字符串或 None")
+        for key in ("barra_config", "benchmark_weights_path", "mosek_license_file"):
+            path = getattr(self, key)
+            if path is not None and (not isinstance(path, str) or not path.strip()):
+                raise ConfigError(f"optimizer.{key} 必须为非空路径或 None")
+        if type(self.mosek_num_threads) is not int or self.mosek_num_threads < 1:
+            raise ConfigError("optimizer.mosek_num_threads 必须为正整数")
         if float(self.slack_penalty) <= 0.0:
             raise ValueError(f"optimizer.slack_penalty 必须 > 0, 实际 {self.slack_penalty}")
         if int(self.max_iterations) < 1:
@@ -517,14 +517,10 @@ class ConvexOptimizerConfig:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any] | None) -> ConvexOptimizerConfig:
-        """解析嵌套 YAML 字典（兼容 ``convex`` / ``optimizer`` 子节，未知键忽略）。"""
-        data = dict(raw or {})
-        for alias in ("convex", "optimizer", "convex_optimizer", "solve"):
-            if isinstance(data.get(alias), Mapping):
-                data = dict(data[alias])
-                break
-        base = cls()
-        return cls(**_kwargs_from_raw(data, base, _CONVEX_FIELD_NAMES))
+        try:
+            return cls(**_optimizer_kwargs(raw, layers=False))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ConfigError(f"optimizer 配置非法: {exc}") from exc
 
 
 @dataclass
@@ -612,6 +608,7 @@ class ConvexOptimizer:
             solver_priority=self.cfg.solver_priority,
             max_iterations=int(self.cfg.max_iterations),
             mosek_license_file=self.cfg.mosek_license_file,
+            mosek_num_threads=self.cfg.mosek_num_threads,
         )
 
     # ------------------------------------------------------------------
@@ -735,7 +732,13 @@ class ConvexOptimizer:
         else:
             locked = ~investable
 
-        wb_arr = _vector_or_none(wb, n, "wb")
+        if self.cfg.benchmark_weight_mode == "constituent":
+            if wb is None:
+                raise ConfigError("constituent 单日求解必须提供真实权重 wb")
+            wb_arr = _validate_constituents(wb, (n,))
+            wb_arr = wb_arr / wb_arr.sum()
+        else:
+            wb_arr = _vector_or_none(wb, n, "wb")
         if wb_arr is not None:
             wb_arr = np.where(np.isfinite(wb_arr), wb_arr, 0.0)
         neutral = self.cfg.benchmark_weight_mode == "absolute_neutral" or wb_arr is None
@@ -801,10 +804,10 @@ class ConvexOptimizer:
                 fc = np.where(np.isfinite(fc), fc, 0.0)
 
         cash_min = 0.0 if cash_buffer is None else float(cash_buffer)
-        if cash_min < 0.0:
-            raise ValueError(f"cash_buffer 必须 >= 0, 实际 {cash_min}")
+        if not np.isfinite(cash_min) or cash_min < 0.0:
+            raise ConfigError(f"cash_buffer 必须 >= 0, 实际 {cash_min}")
         if cash_min > float(self.cfg.cash_buffer_max) + 1e-12:
-            raise ValueError(
+            raise ConfigError(
                 f"cash_buffer={cash_min} 超过 optimizer.cash_buffer_max={self.cfg.cash_buffer_max}"
             )
 
@@ -987,7 +990,7 @@ class ConvexOptimizer:
         return self._solver_runner.solver_order()
 
     def _solver_kwargs(self, solver: str) -> dict[str, Any]:
-        """构造求解器专属参数（MOSEK 强制单线程）。"""
+        """构造求解器专属参数（MOSEK 默认单线程）。"""
         return self._solver_runner.solver_kwargs(solver)
 
     @contextlib.contextmanager
@@ -1034,7 +1037,9 @@ class ConvexOptimizer:
 
         objective: Any = float(self.cfg.alpha_scale) * cp.sum(cp.multiply(ctx.alpha, w))
         buy_pen, sell_pen = self.cfg.asymmetric_trade_penalty
-        objective = objective - buy_pen * cp.sum(buy) - sell_pen * cp.sum(sell)
+        objective -= self.cfg.trade_penalty_scale * (
+            buy_pen * cp.sum(buy) + sell_pen * cp.sum(sell)
+        )
         if ctx.alpha_ema is not None and self.cfg.buy_hurdle and float(self.cfg.hurdle_penalty) > 0:
             jump = np.maximum(ctx.alpha - ctx.alpha_ema, 0.0)
             if np.any(jump > 0.0):
@@ -1242,6 +1247,10 @@ class ConvexOptimizer:
             "status": status,
             "numpy_mode": bool(numpy_mode),
         }
+        if not ctx.horizon:
+            diagnostics["objective_recomputed"] = (
+                self._objective_value(ctx, weights) - self.cfg.slack_penalty * slack
+            )
         if slack > 0.0:
             diagnostics["slack_used"] = float(slack)
         if turnover_clipped:
@@ -1309,7 +1318,9 @@ class ConvexOptimizer:
         buys = np.clip(diff, 0.0, None)
         sells = np.clip(-diff, 0.0, None)
         buy_pen, sell_pen = self.cfg.asymmetric_trade_penalty
-        value -= buy_pen * float(np.sum(buys)) + sell_pen * float(np.sum(sells))
+        value -= self.cfg.trade_penalty_scale * (
+            buy_pen * float(np.sum(buys)) + sell_pen * float(np.sum(sells))
+        )
         if ctx.alpha_ema is not None and self.cfg.buy_hurdle:
             jump = np.maximum(ctx.alpha - ctx.alpha_ema, 0.0)
             value -= float(self.cfg.hurdle_penalty) * float(np.dot(jump, buys))
@@ -1418,25 +1429,87 @@ class BarraOptimizerConfig(ConvexOptimizerConfig):
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any] | None) -> BarraOptimizerConfig:
-        """解析嵌套 YAML 字典（``shaper`` / ``risk_guard`` / 求解参数平铺均可）。"""
-        data = dict(raw or {})
-        shaper_raw = _pop_section(data, ("shaper", "signal_shaper"))
-        guard_raw = _pop_section(
-            data, ("risk_guard", "riskguard", "guard", "adaptive_stress_guard")
-        )
-        convex_raw = _pop_section(data, ("convex", "optimizer", "convex_optimizer", "solve"))
-        merged = dict(convex_raw)
-        for name in _CONVEX_FIELD_NAMES:
-            if name in data:
-                merged[name] = data[name]
-        convex = ConvexOptimizerConfig.from_dict(merged)
-        kwargs = {name: getattr(convex, name) for name in _CONVEX_FIELD_NAMES}
-        return cls(
-            shaper=SignalShaperConfig.from_dict(shaper_raw),
-            risk_guard=DynamicRiskGuardConfig.from_dict(guard_raw),
-            seq_shape=bool(data.get("seq_shape", True)),
-            **kwargs,
-        )
+        try:
+            return cls(**_optimizer_kwargs(raw, layers=True))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ConfigError(f"optimizer 配置非法: {exc}") from exc
+
+
+_INTERNAL_FIELDS = {"horizon_mode", "discount", "turnover_penalty"}
+
+
+def _checked_mapping(raw: Any, allowed: set[str], section: str) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise ConfigError(f"{section} 必须为映射")
+    for name in raw:
+        if name not in allowed:
+            raise ConfigError(f"未知配置项 {section}.{name}")
+    return dict(raw)
+
+
+def _validate_types(data: Mapping[str, Any], defaults: Any) -> None:
+    for key, value in data.items():
+        default = getattr(defaults, key)
+        if isinstance(default, (bool, int)) and type(value) is not type(default):
+            raise ConfigError(f"optimizer.{key} 必须为 {type(default).__name__}")
+        if isinstance(default, float) and (
+            type(value) not in (int, float) or not np.isfinite(value)
+        ):
+            raise ConfigError(f"optimizer.{key} 必须为有限数值")
+
+
+def _optimizer_kwargs(raw: Mapping[str, Any] | None, *, layers: bool) -> dict[str, Any]:
+    """嵌套 YAML 与 Python 平铺参数共用校验，禁止同一参数从两个位置注入。"""
+    allowed = {f.name for f in fields(ConvexOptimizerConfig)} - _INTERNAL_FIELDS
+    if layers:
+        allowed.update(("shaper", "guard", "risk_guard", "seq_shape"))
+    data = _checked_mapping(
+        {} if raw is None else raw, allowed | STOCK_OPTIMIZER_SECTIONS.keys(), "optimizer"
+    )
+    for section, keys in STOCK_OPTIMIZER_SECTIONS.items():
+        values = _checked_mapping(data.pop(section, {}), keys, f"optimizer.{section}")
+        for name, value in values.items():
+            key = "solver_priority" if name == "priority" else name
+            if key in data:
+                raise ConfigError(f"optimizer.{key} 重复配置")
+            data[key] = value
+
+    if "guard" in data:
+        if "risk_guard" in data:
+            raise ConfigError("optimizer.guard 与 risk_guard 重复配置")
+        guard = _checked_mapping(data.pop("guard"), set(STOCK_GUARD_NAMES), "optimizer.guard")
+        data["risk_guard"] = {STOCK_GUARD_NAMES[k]: v for k, v in guard.items()}
+
+    penalty = data.get("asymmetric_trade_penalty")
+    if isinstance(penalty, Mapping):
+        if set(penalty) != {"buy", "sell"}:
+            raise ConfigError("optimizer.asymmetric_trade_penalty 必须且只能包含 buy 和 sell")
+        data["asymmetric_trade_penalty"] = (penalty["buy"], penalty["sell"])
+    if "style_deviation_overrides" in data:
+        overrides = data["style_deviation_overrides"]
+        if not isinstance(overrides, Mapping) or any(
+            str(k).upper() not in STOCK_STYLE_FACTORS
+            or type(v) not in (float, int)
+            or not np.isfinite(v)
+            for k, v in overrides.items()
+        ):
+            raise ConfigError("optimizer.style_deviation_overrides 必须为有效风格到有限数值的映射")
+    for name in ("solver_priority", "asymmetric_trade_penalty", "proxy_rank_range"):
+        if name not in data or (name == "proxy_rank_range" and data[name] is None):
+            continue
+        if not isinstance(data[name], (list, tuple)):
+            raise ConfigError(f"optimizer.{name} 必须为序列")
+    if any(not isinstance(v, str) or not v.strip() for v in data.get("solver_priority", ())):
+        raise ConfigError("optimizer.solver_priority 必须包含有效名称")
+    _validate_types(data, BarraOptimizerConfig() if layers else ConvexOptimizerConfig())
+    for name, cls in (("shaper", SignalShaperConfig), ("risk_guard", DynamicRiskGuardConfig)):
+        if name in data:
+            section = _checked_mapping(
+                data[name], {f.name for f in fields(cls)}, f"optimizer.{name}"
+            )
+            _validate_types(section, cls())
+            data[name] = cls(**section)
+    return data
 
 
 @dataclass(frozen=True)
@@ -1472,8 +1545,7 @@ class _ExposureBundle:
 class BarraPortfolioOptimizer:
     """Barra 组合优化器门面：信号塑形 -> 动态风控 -> 凸优化 -> 逐日目标权重。
 
-    ``w_b`` 三级降级：``constituent``（外部传入成分权重矩阵或字典）-> ``mkt_cap_proxy``
-    （按市值排序取 ``proxy_rank_range`` 段并按市值归一化）-> ``absolute_neutral``（``w_b = 0``）。
+    ``constituent`` 强制逐日真实权重。市值代理和绝对中性仅在对应模式下启用。
     """
 
     def __init__(
@@ -1530,8 +1602,7 @@ class BarraPortfolioOptimizer:
         reserve_cash:
             目标投资比例（``1 - 现金``），取值 ``(0, 1]``。
         """
-        if not (0.0 < float(reserve_cash) <= 1.0):
-            raise ValueError(f"reserve_cash 必须在 (0, 1] 之间, 实际 {reserve_cash}")
+        cash_min = validate_stock_cash(reserve_cash, self.cfg.cash_buffer_max)
         n_days, n_symbols = panel.shape
         raw_scores = np.asarray(scores, dtype=np.float64)
         if raw_scores.shape != (n_days, n_symbols):
@@ -1540,13 +1611,13 @@ class BarraPortfolioOptimizer:
         if len(date_list) != n_days:
             raise ValueError(f"dates 长度 {len(date_list)} 与面板交易日数 {n_days} 不一致")
 
+        constituent = self._resolve_constituent_matrix(panel)
         bundle = self._resolve_exposures(panel)
         industry = bundle.industry_field
         suspend = self._resolve_suspend(panel)
         mkt_cap = _first_field(panel, _MKT_CAP_FIELD_CANDIDATES)
         resvol = _first_field(panel, _RESVOL_FIELD_CANDIDATES)
         spec_var = self._resolve_spec_variance(panel, panel.dates, panel.symbols)
-        constituent = self._resolve_constituent_matrix(panel)
 
         guard_state: RiskGuardState | None = None
         if factor_returns is not None and self.cfg.risk_guard.enabled:
@@ -1559,7 +1630,7 @@ class BarraPortfolioOptimizer:
                 fr, date_list, factor_names=self._guard_names(fr.shape[1])
             )
 
-        cash_min = max(0.0, min(1.0 - float(reserve_cash), float(self.cfg.cash_buffer_max)))
+        self.shaper.reset()
         weights = np.zeros((n_days, n_symbols), dtype=np.float64, order="F")
         prev = np.zeros(n_symbols, dtype=np.float64)
         if last_hold is not None:
@@ -1764,11 +1835,13 @@ class BarraPortfolioOptimizer:
             if arr.ndim != 3 or arr.shape[:2] != (n_days, n_symbols):
                 raise ValueError(f"style_exposures 形状 {arr.shape} 必须为 (T, N, K) 或 (T, N)")
             for k in range(arr.shape[2]):
-                names.append(_STYLE_FACTORS[k] if k < len(_STYLE_FACTORS) else f"STYLE{k}")
+                names.append(
+                    STOCK_STYLE_FACTORS[k] if k < len(STOCK_STYLE_FACTORS) else f"STYLE{k}"
+                )
                 style_cols.append(k)
                 style_mats.append(arr[:, :, k])
         else:
-            for name in _STYLE_FACTORS:
+            for name in STOCK_STYLE_FACTORS:
                 field = panel.fields.get(f"barra_{name.lower()}")
                 if field is None:
                     continue
@@ -1824,48 +1897,15 @@ class BarraPortfolioOptimizer:
         return np.clip(np.where(np.isfinite(arr), arr, 0.0), 0.0, None)
 
     def _resolve_constituent_matrix(self, panel: Any) -> np.ndarray | None:
-        """解析外部传入的成分股权重（``(T, N)`` 矩阵 / ``{symbol: weight}`` / ``{date: row}``）。"""
+        """全时段校验发生在第一日求解前，避免中途切换基准。"""
+        if self.cfg.benchmark_weight_mode != "constituent":
+            return None
         raw = self.benchmark_weights
         if raw is None:
-            return None
-        n_days, n_symbols = panel.shape
-        if isinstance(raw, np.ndarray):
-            arr = np.asarray(raw, dtype=np.float64)
-            if arr.shape == (n_symbols,):
-                return np.broadcast_to(arr, (n_days, n_symbols)).copy()
-            if arr.shape == (n_days, n_symbols):
-                return arr
-            raise ValueError(
-                f"benchmark_weights 形状 {arr.shape} 必须为 (N={n_symbols},) 或 "
-                f"(T={n_days}, N={n_symbols})"
-            )
-        if not isinstance(raw, Mapping) or not raw:
-            return None
-        values = list(raw.values())
-        if all(np.isscalar(v) for v in values):
-            matrix = np.zeros((n_days, n_symbols), dtype=np.float64)
-            symbol_index = _symbol_index(panel.symbols)
-            for key, value in raw.items():
-                pos = symbol_index.get(_normalize_symbol(key))
-                if pos is not None:
-                    matrix[:, pos] = float(value)
-            return matrix
-        if all(isinstance(v, np.ndarray) or np.isscalar(v) for v in values):
-            date_rows: dict[str, np.ndarray] = {}
-            for key, value in raw.items():
-                row = np.asarray(value, dtype=np.float64).ravel()
-                if row.size != n_symbols:
-                    raise ValueError(
-                        f"benchmark_weights[{key!r}] 长度 {row.size} 与股票数 {n_symbols} 不一致"
-                    )
-                date_rows[str(key)[:10]] = row
-            matrix = np.zeros((n_days, n_symbols), dtype=np.float64)
-            for t in range(n_days):
-                row = date_rows.get(str(panel.dates[t])[:10])
-                if row is not None:
-                    matrix[t] = row
-            return matrix
-        return None
+            from factorlib.markets.stocks.profile import StocksProfile
+
+            raw = StocksProfile._load_benchmark_weights(self.cfg, panel)
+        return _validate_constituents(raw, panel.shape)
 
     def _benchmark_row(
         self,
@@ -1875,16 +1915,14 @@ class BarraPortfolioOptimizer:
         mask_active: np.ndarray,
         constituent: np.ndarray | None,
     ) -> np.ndarray | None:
-        """构造第 ``t`` 日基准权重 ``w_b``（三级降级），绝对中性模式返回 ``None``。"""
+        """构造第 ``t`` 日基准权重 ``w_b``，绝对中性模式返回 ``None``。"""
         mode = self.cfg.benchmark_weight_mode
         if mode == "absolute_neutral":
             return None
-        if mode == "constituent" and constituent is not None:
-            row = np.asarray(constituent[t], dtype=np.float64).copy()
-            row = np.where(np.isfinite(row), np.clip(row, 0.0, None), 0.0)
-            total = float(np.sum(row))
-            if total > _EPS:
-                return row / total
+        if mode == "constituent":
+            if constituent is None:
+                raise ConfigError("constituent 缺少真实成分权重")
+            return constituent[t]
         proxy = self._proxy_benchmark_row(cap_row, mask_active)
         if proxy is not None:
             return proxy
@@ -1924,17 +1962,17 @@ class BarraPortfolioOptimizer:
         return row
 
 
-def _normalize_symbol(symbol: Any) -> str:
-    """把股票代码归一化为 6 位数字（剥离交易所后缀）。"""
-    text = str(symbol).strip()
-    if "." in text:
-        text = text.split(".", 1)[0]
-    return text.zfill(6) if text.isdigit() and len(text) < 6 else text
-
-
-def _symbol_index(symbols: Sequence[Any]) -> dict[str, int]:
-    """构建归一化代码 -> 列下标映射。"""
-    return {_normalize_symbol(sym): pos for pos, sym in enumerate(symbols)}
+def _validate_constituents(raw: Any, shape: tuple[int, ...]) -> np.ndarray:
+    try:
+        weights = np.asarray(raw, dtype=np.float64)
+    except (ValueError, TypeError) as exc:
+        raise DataAlignmentError("constituent 权重必须为数值矩阵") from exc
+    if weights.shape != shape:
+        raise DataAlignmentError(f"benchmark_weights 形状 {weights.shape} 与 {shape} 不匹配")
+    totals = weights.sum(axis=-1)
+    if not np.all(np.isfinite(totals)) or np.any(totals <= _EPS) or np.any(weights < 0):
+        raise DataAlignmentError("constituent 每日权重必须有限、非负且总和为正")
+    return weights
 
 
 # ==============================================================================
@@ -1967,5 +2005,3 @@ __all__ = [
     "drift_positions",
     "soft_industry_neutralize",
 ]
-
-_CONVEX_FIELD_NAMES: tuple[str, ...] = tuple(f.name for f in fields(ConvexOptimizerConfig))

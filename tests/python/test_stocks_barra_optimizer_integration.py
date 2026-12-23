@@ -10,9 +10,11 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import numpy as np
+import polars as pl
 import pytest
 from factorlib.core.config import (
     StockBacktestConfig,
@@ -23,9 +25,15 @@ from factorlib.core.config import (
     load_stock_barra_config,
     load_stock_fees_config,
 )
+from factorlib.core.errors import ConfigError, DataAlignmentError
 from factorlib.core.panel import Panel
 from factorlib.markets.stocks.backtest import run_stock_backtest_pipeline
-from factorlib.markets.stocks.optimizer import PositionDriftTracker, drift_positions
+from factorlib.markets.stocks.optimizer import (
+    BarraOptimizerConfig,
+    BarraPortfolioOptimizer,
+    PositionDriftTracker,
+    drift_positions,
+)
 from factorlib.markets.stocks.profile import StocksProfile, normalize_optimizer_config
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -91,15 +99,22 @@ def test_backtest_yaml_optimizer_section_flattened() -> None:
     assert bt.portfolio.mode in ("quantile", "barra_qp")
     assert "objective" in bt.portfolio.optimizer
     assert "solver" in bt.portfolio.optimizer
-    assert bt.strategy["power"] == pytest.approx(1.8)
+    assert not hasattr(bt, "strategy")
 
     flat = normalize_optimizer_config(bt.portfolio.optimizer, bt)
     assert flat["risk_aversion"] == pytest.approx(2.5)
-    assert flat["turnover_penalty"] == pytest.approx(0.0015)
+    assert flat["trade_penalty_scale"] == 1.0
     assert flat["max_single_weight"] == pytest.approx(0.03)
     assert flat["style_deviation_overrides"] == {"SIZE": 0.15, "BETA": 0.20}
-    assert flat["solver_priority"] == ["MOSEK", "CLARABEL", "OSQP"]
-    assert flat["horizon_mode"] is True
+    assert flat["solver_priority"] == ["MOSEK", "CLARABEL"]
+    assert not {"horizon_mode", "discount", "turnover_penalty"}.intersection(flat)
+    assert flat["benchmark_weight_mode"] == "constituent"
+    assert flat["benchmark_weights_path"] is None
+    assert flat["shaper"]["memory"] == 0.75
+    assert flat["persistence"] == 0.35
+    assert BarraOptimizerConfig.from_dict(flat) == BarraOptimizerConfig.from_dict(
+        bt.portfolio.optimizer
+    )
     assert flat["asymmetric_trade_penalty"] == (1.0, 0.45)
     assert flat["shaper"]["ind_neutral_weight"] == pytest.approx(0.42)
     assert flat["shaper"]["power"] == pytest.approx(1.8)
@@ -155,7 +170,7 @@ def test_build_weights_barra_qp_numpy_mode(profile_no_risk_store: StocksProfile)
         mode="barra_qp",
         top_quantile=bt.portfolio.top_quantile,
         max_single_weight=bt.portfolio.max_single_weight,
-        optimizer=bt.portfolio.optimizer,
+        optimizer={**bt.portfolio.optimizer, "benchmark_weight_mode": "mkt_cap_proxy"},
     )
     w = profile_no_risk_store.build_weights(
         scores=scores,
@@ -312,3 +327,159 @@ def test_backtest_dual_fee_mode_divergence() -> None:
     for res in (res_asym, res_flat):
         for d in range(1, T):
             assert abs(res.equity[d] - (res.equity[d - 1] + res.net_pnl[d])) < 1e-6
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "horizon_mode",
+        "discount",
+        "turnover_penalty",
+        "risk_aversoin",
+        "strategy",
+        "factorsim_match",
+    ],
+)
+def test_optimizer_rejects_invalid_settings(key: str) -> None:
+    for raw in (
+        {key: 1},
+        *(
+            {section: {key: 1}}
+            for section in ("objective", "constraints", "solver", "guard", "shaper", "risk_guard")
+        ),
+    ):
+        for parse in (normalize_optimizer_config, BarraOptimizerConfig.from_dict):
+            with pytest.raises(ConfigError, match=key):
+                parse(raw)
+
+
+def test_optimizer_paths_and_parameters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    profile = StocksProfile(root=tmp_path)
+    panel = _make_barra_panel(T=2, N=2)
+    license_file = tmp_path / "test.lic"
+    license_file.touch()
+    (tmp_path / "risk").mkdir()
+    (tmp_path / "risk/store.json").touch()
+    (tmp_path / "custom.yaml").write_text("risk_store_dir: risk\n")
+    loaded = []
+
+    def load_store(version: str, *, risk_store_dir: Path) -> None:
+        loaded.append((version, risk_store_dir))
+
+    monkeypatch.setattr(profile, "load_risk_model", load_store)
+    monkeypatch.setenv("MOSEKLM_LICENSE_FILE", "previous")
+    pl.DataFrame(
+        {
+            "trading_date": ["2024-01-02", "2024-01-01", "2024-01-02"],
+            "symbol": ["S001", "S000", "S000"],
+            "weight": [0.7, 1.0, 0.3],
+        }
+    ).write_parquet(tmp_path / "weights.parquet")
+    cfg = StockPortfolioConfig(
+        mode="barra_qp",
+        optimizer={
+            "barra_config": "custom.yaml",
+            "benchmark_weight_mode": "constituent",
+            "benchmark_weights_path": "weights.parquet",
+            "shaper": {"memory": 0.2},
+            "guard": {
+                "adaptive_stress_guard": False,
+                "stress_lookback": 7,
+                "stress_z_window": 40,
+                "stress_cumret_threshold": -0.04,
+            },
+            "objective": {"persistence": 0.8, "trade_penalty_scale": 0.15},
+            "solver": {"mosek_license_file": "test.lic", "mosek_num_threads": 4},
+        },
+    )
+    opt = profile.build_barra_optimizer(cfg, panel=panel)
+    assert loaded == [("barra", tmp_path / "risk")]
+    assert opt.cfg.benchmark_weights_path == str(tmp_path / "weights.parquet")
+    np.testing.assert_allclose(opt.benchmark_weights, [[1.0, 0.0], [0.3, 0.7]])
+    assert opt.shaper.cfg.memory == 0.2
+    assert opt.optimizer.cfg.persistence == 0.8
+    assert opt.optimizer.cfg.trade_penalty_scale == 0.15
+    assert opt.cfg.risk_guard.enabled is False
+    assert opt.cfg.risk_guard.lookback_days == 7
+    assert opt.cfg.risk_guard.zscore_window == 40
+    assert opt.cfg.risk_guard.cumret_threshold == -0.04
+    assert opt.optimizer._solver_kwargs("MOSEK") == {"mosek_params": {"MSK_IPAR_NUM_THREADS": 4}}
+    assert opt.optimizer._solver_runner.mosek_license_file == license_file
+    with opt.optimizer._mosek_license_env():
+        assert os.environ["MOSEKLM_LICENSE_FILE"] == str(license_file)
+    assert os.environ["MOSEKLM_LICENSE_FILE"] == "previous"
+
+
+@pytest.mark.parametrize(
+    "date, symbol, weight",
+    [
+        ("20240103", "S001", 1.0),
+        ("20240101", "S000", 1.0),
+        ("20240102", "UNKNOWN", 1.0),
+        ("20240102", "S001", 0.0),
+        ("20240102", "S001", -1.0),
+        ("20240102", "S001", float("nan")),
+    ],
+)
+def test_constituent_file_alignment(tmp_path: Path, date: str, symbol: str, weight: float) -> None:
+    panel = _make_barra_panel(T=2, N=2)
+    path = tmp_path / "weights.parquet"
+    cfg = StockPortfolioConfig(
+        mode="barra_qp",
+        optimizer={"benchmark_weight_mode": "constituent", "benchmark_weights_path": str(path)},
+    )
+    profile = StocksProfile(root=tmp_path)
+    with pytest.raises(ConfigError, match="benchmark_weights_path"):
+        profile.build_barra_optimizer(cfg, panel=panel)
+    pl.DataFrame(
+        {"trading_date": ["20240101", date], "symbol": ["S000", symbol], "weight": [1.0, weight]}
+    ).write_parquet(path)
+    with pytest.raises(DataAlignmentError):
+        profile.build_barra_optimizer(cfg, panel=panel)
+    with pytest.raises(DataAlignmentError):
+        BarraPortfolioOptimizer(BarraOptimizerConfig.from_dict(cfg.optimizer)).build_weights(
+            panel, np.ones(panel.shape)
+        )
+
+
+def test_backtest_cli_precedence_and_cash_validation() -> None:
+    from scripts.run_stocks_backtest import main, parse_args, resolve_backtest_config
+
+    quantile, _ = resolve_backtest_config(parse_args(["--profile", "quantile"]), ROOT)
+    assert quantile.portfolio.mode == "quantile"
+    override, _ = resolve_backtest_config(
+        parse_args(["--profile", "quantile", "--mode", "barra_qp"]), ROOT
+    )
+    assert override.portfolio.mode == "barra_qp"
+    flat, fees = resolve_backtest_config(
+        parse_args(
+            [
+                "--profile",
+                "flat_fee",
+                "--fee-rate",
+                "0.001",
+                "--init-cash",
+                "123456",
+                "--reserve-cash",
+                "0.98",
+                "--align",
+                "T_exec",
+                "--start-date",
+                "2024-01-02",
+            ]
+        ),
+        ROOT,
+    )
+    assert fees.fee_mode == "flat"
+    assert fees.fee_rate == pytest.approx(0.001)
+    assert flat.execution.reserve_cash == 0.98
+    assert flat.capital.init_cash == 123456
+    assert flat.signal_bridge.input_signal_alignment == "T_exec"
+    assert str(flat.start_date) == "2024-01-02"
+    for flag in ("--reserve-cash", "--invest-ratio"):
+        with pytest.raises(ConfigError, match="cash_buffer_max"):
+            resolve_backtest_config(parse_args([flag, "0.97"]), ROOT)
+    with pytest.raises(ConfigError, match="benchmark_weights_path"):
+        main(["--synthetic"], ROOT)
+    with pytest.raises(SystemExit):
+        parse_args(["--profile", "factorsim_match"])

@@ -3,7 +3,7 @@
 (scripts/run_stocks_research_suite.py)。
 
 采用三步 Checkpoint 流水线（`a1`: S-Exp1 因子池与 STGP；`a2`: S-Exp2 双标签 ML + RTX 4070S DL；
-`b`: S-Exp3 Barra MOSEK 消融 + S-Exp4 微盘危机归因与 DSR/PBO），
+`b`: S-Exp3 Barra QP 消融 + S-Exp4 微盘危机归因与 DSR/PBO），
 严格隔离样本区间（Train 2016–2020 | Valid 2021 | Lockbox OOS 2022–2026.11），
 生成实证研究报告 `docs/research/stocks_zz1000_enhancement_report.md`。
 """
@@ -34,17 +34,16 @@ if str(ROOT / "scripts") not in sys.path:
 from factorlib.core.backtest import BacktestResult  # noqa: E402
 from factorlib.core.config import (  # noqa: E402
     AdmissionConfig,
-    CapitalConfig,
     GPConfig,
     LightGBMConfig,
     MLConfig,
-    StockBacktestConfig,
-    StockExecutionConfig,
     StockFeesConfig,
     StockPortfolioConfig,
     WalkForwardConfig,
+    load_stock_backtest_config,
+    load_stock_barra_config,
 )
-from factorlib.core.errors import DataAlignmentError  # noqa: E402
+from factorlib.core.errors import ConfigError, DataAlignmentError  # noqa: E402
 from factorlib.core.evaluate import calc_active_performance_metrics  # noqa: E402
 from factorlib.core.overfitting_audit import compute_dsr, run_overfitting_audit  # noqa: E402
 from factorlib.core.panel import Panel  # noqa: E402
@@ -58,7 +57,6 @@ from factorlib.markets.profile import PanelSpec  # noqa: E402
 from factorlib.markets.stocks.backtest import run_stock_backtest_pipeline  # noqa: E402
 from factorlib.markets.stocks.barra import (  # noqa: E402
     BarraAttributionResult,
-    BarraRiskModelStore,
     attribute_barra_portfolio_returns,
 )
 from factorlib.markets.stocks.bridge import SignalBridge  # noqa: E402
@@ -189,20 +187,50 @@ def _load_official_index_returns(
     return daily
 
 
-def _normalize_constituent_weights(mat: np.ndarray, mask: np.ndarray) -> np.ndarray:
-    arr = np.where(mask & np.isfinite(mat) & (mat > 0.0), mat, 0.0)
-    out = np.zeros_like(arr, dtype=np.float64, order="F")
-    row_sums = np.sum(arr, axis=1)
-    for t in range(arr.shape[0]):
-        rs = float(row_sums[t])
-        if rs > 1e-12:
-            out[t, :] = arr[t, :] / rs
-        else:
-            ok = mask[t, :]
-            cnt = int(np.sum(ok))
-            if cnt > 0:
-                out[t, ok] = 1.0 / float(cnt)
-    return out
+def _project_constituent_weights(
+    weights: np.ndarray,
+    source_dates: list[str],
+    source_symbols: list[str],
+    panel: Panel,
+    *,
+    index_id: str,
+) -> np.ndarray:
+    if weights.shape != (len(source_dates), len(source_symbols)):
+        raise DataAlignmentError(f"{index_id} 成分权重形状 {weights.shape} 与源日期或证券不符")
+    for symbols in (source_symbols, panel.symbols):
+        codes = {str(symbol).strip().split(".", 1)[0].zfill(6) for symbol in symbols}
+        if len(codes) != len(symbols):
+            raise DataAlignmentError(f"{index_id} 成分权重映射存在重复证券代码")
+    rows = {day: i for i, day in enumerate(source_dates)}
+    target_days = [str(day)[:10] for day in panel.dates]
+    if len(rows) != len(source_dates) or len(set(target_days)) != len(target_days):
+        raise DataAlignmentError(f"{index_id} 成分权重映射存在重复日期")
+    try:
+        source_rows = [rows[day] for day in target_days]
+    except KeyError as exc:
+        raise DataAlignmentError(f"{index_id} 缺少 {exc.args[0]} 的成分权重") from exc
+    if np.any(np.isinf(weights) | (weights < 0)):
+        raise DataAlignmentError(f"{index_id} 成分权重含无穷值或负值")
+    projected, _ = SignalBridge.project(
+        scores_src=weights,
+        source_dates=source_dates,
+        source_symbols=source_symbols,
+        target_panel=panel,
+        input_signal_alignment="T_close",
+        source_dataset=f"rq:{index_id}",
+        min_symbol_match_ratio=0.85,
+    )
+    # 非成分股可为空，任何正权重成分丢失都会改变真实基准。
+    expected = np.count_nonzero(weights > 0, axis=1)[source_rows]
+    missing = np.flatnonzero(expected != np.count_nonzero(projected > 0, axis=1))
+    if missing.size:
+        raise DataAlignmentError(f"{index_id} 在 {target_days[missing[0]]} 有成分证券未匹配")
+    arr = np.where(np.isfinite(projected), projected, 0.0)
+    row_sums = np.sum(arr, axis=1, keepdims=True)
+    missing = np.flatnonzero(~np.isfinite(row_sums) | (row_sums <= 1e-12))
+    if missing.size:
+        raise DataAlignmentError(f"{index_id} 在 {target_days[missing[0]]} 缺少有效成分权重")
+    return np.asfortranarray(arr / row_sums, dtype=np.float64)
 
 
 def _summarize_backtest_with_excess(
@@ -783,22 +811,35 @@ def run_stage_a2(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
 
 
 def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
-    """Stage B: 仅持有 `barra` 面板运行 S-Exp3 (MOSEK 消融) 与 S-Exp4 (2024微盘归因+DSR/PBO)。"""
+    """Stage B: 仅持有 `barra` 面板运行 S-Exp3 (Barra QP 消融) 与 S-Exp4 (2024微盘归因+DSR/PBO)。"""
     t0 = time.perf_counter()
     ckpt_path = out_dir / "stage_a_checkpoint.npz"
     stage_a_summary = json.loads((out_dir / "stage_a_summary.json").read_text(encoding="utf-8"))
 
-    print("[Step B] 加载 barra 执行面板与 Barra 42 因子 RiskStore...", flush=True)
-    profile = StocksProfile(root=ROOT)
-    barra_panel = profile.load_panel(PanelSpec(version="barra"))
-    risk_store = BarraRiskModelStore.load(ROOT / "data/derived/stocks/barra/risk_store")
+    bt_cfg = load_stock_backtest_config(ROOT / "configs/stocks/backtest.yaml", root=ROOT)
+    optimizer = bt_cfg.portfolio.optimizer
+    solver = dict(optimizer.get("solver", {}))
+    if license_file := solver.get("mosek_license_file"):
+        solver["mosek_license_file"] = str(ROOT / license_file)
+    barra_path = optimizer.get("barra_config") or "configs/stocks/barra.yaml"
+    barra_cfg = load_stock_barra_config(ROOT / barra_path, root=ROOT)
+    if barra_cfg.risk_store_dir is None:
+        raise ConfigError(f"{barra_path} 缺少 risk_store_dir，无法运行指数增强研究")
 
     with np.load(ckpt_path, allow_pickle=False) as npz:
+        for key in ("index_weight_000852_sh", "index_weight_000905_sh"):
+            if key not in npz.files:
+                raise DataAlignmentError(f"{ckpt_path} 缺少真实指数成分权重 {key}")
         src_dates = [str(d)[:10] for d in npz["dates"].tolist()]
         src_syms = [str(s) for s in npz["symbols"].tolist()]
         ens_src = np.asarray(npz["pred_ensemble_idio"], dtype=np.float64)
         w1000_src = np.asarray(npz["index_weight_000852_sh"], dtype=np.float64)
         w500_src = np.asarray(npz["index_weight_000905_sh"], dtype=np.float64)
+
+    print("[Step B] 加载 barra 执行面板与 Barra 42 因子 RiskStore...", flush=True)
+    profile = StocksProfile(root=ROOT)
+    risk_store = profile.load_risk_model("barra", risk_store_dir=barra_cfg.risk_store_dir)
+    barra_panel = profile.load_panel(PanelSpec(version="barra"))
 
     print(
         "[Step B] 经 SignalBridge (T_close) 将 ensemble_idio 与指数成分权重投影至 barra...",
@@ -813,24 +854,6 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         source_dataset="rq:ensemble_idio",
         min_symbol_match_ratio=0.85,
     )
-    w1000_barra, _ = SignalBridge.project(
-        scores_src=w1000_src,
-        source_dates=src_dates,
-        source_symbols=src_syms,
-        target_panel=barra_panel,
-        input_signal_alignment="T_close",
-        source_dataset="rq:000852",
-        min_symbol_match_ratio=0.85,
-    )
-    w500_barra, _ = SignalBridge.project(
-        scores_src=w500_src,
-        source_dates=src_dates,
-        source_symbols=src_syms,
-        target_panel=barra_panel,
-        input_signal_alignment="T_close",
-        source_dataset="rq:000905",
-        min_symbol_match_ratio=0.85,
-    )
 
     oos_idx = _date_indices(barra_panel.dates, "2022-01-04", "2026-11-06")
     oos_panel = Panel(
@@ -843,10 +866,14 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         meta=dict(barra_panel.meta),
     )
     oos_scores = np.asfortranarray(scores_barra[oos_idx, :], dtype=np.float64)
-    w_b_1000 = _normalize_constituent_weights(w1000_barra[oos_idx, :], oos_panel.mask)
-    w_b_500 = _normalize_constituent_weights(w500_barra[oos_idx, :], oos_panel.mask)
-
-    del barra_panel, scores_barra, w1000_barra, w500_barra, ens_src, w1000_src, w500_src
+    del barra_panel, scores_barra, ens_src
+    w_b_1000 = _project_constituent_weights(
+        w1000_src, src_dates, src_syms, oos_panel, index_id="000852.XSHG"
+    )
+    w_b_500 = _project_constituent_weights(
+        w500_src, src_dates, src_syms, oos_panel, index_id="000905.XSHG"
+    )
+    del w1000_src, w500_src
     gc.collect()
 
     idx_pq = ROOT / "data/raw/stocks/rq/benchmark/index_bar_1d.parquet"
@@ -854,18 +881,6 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     bench_500 = _load_official_index_returns(idx_pq, "000905.XSHG", oos_panel.dates)
     fr_aligned = risk_store.align_factor_returns(oos_panel.dates)
 
-    bt_cfg = StockBacktestConfig(
-        capital=CapitalConfig(init_cash=10_000_000.0),
-        portfolio=StockPortfolioConfig(mode="quantile"),
-        execution=StockExecutionConfig(
-            lot_size=100,
-            t_plus_one=True,
-            allow_short=False,
-            entry_window="vwap_open_30m",
-            price_basis="hfq",
-            reserve_cash=1.0,
-        ),
-    )
     fees_real = StockFeesConfig(
         market="stocks",
         lot_size=100,
@@ -887,7 +902,6 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     )
 
     sec_mat = oos_panel.fields.get("barra_industry", oos_panel.fields.get("sector"))
-    mosek_lic = ROOT / "configs/stocks/mosek.lic"
 
     bt_summaries: dict[str, dict[str, Any]] = {}
     results: dict[str, BacktestResult] = {}
@@ -948,53 +962,18 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     results["ZZ1000_T2_IndNeut_Top10"] = res_t2
 
     def _make_opt_cfg(*, guard_enabled: bool) -> BarraOptimizerConfig:
+        # 两组指数各自使用 A 阶段保存的真实成分权重，仅切换风控守卫用于消融。
         return BarraOptimizerConfig.from_dict(
             {
+                **optimizer,
+                "solver": solver,
                 "benchmark_weight_mode": "constituent",
-                "alpha_scale": 1.0,
-                "risk_aversion": 2.5,
-                "turnover_penalty": 0.0015,
-                "include_specific_risk": True,
-                "cash_buffer_max": 0.02,
-                "max_single_weight": 0.02,
-                "max_active_weight": 0.012,
-                "max_daily_turnover": 0.15,
-                "style_deviation_default": 0.25,
-                "style_deviation_overrides": {
-                    "SIZE": 0.15,
-                    "SIZENL": 0.15,
-                    "RESVOL": 0.20,
-                    "BETA": 0.20,
-                },
-                "industry_deviation": 0.02,
-                "horizon_mode": False,
-                "asymmetric_trade_penalty": (0.0020, 0.0010),
-                "solver_priority": ("MOSEK", "CLARABEL", "OSQP"),
-                "mosek_license_file": str(mosek_lic),
-                "mosek_num_threads": 2,
-                "allow_slack_fallback": True,
-                "slack_penalty": 1000.0,
-                "shaper": {
-                    "center_rank": True,
-                    "ind_neutral_weight": 0.35,
-                    "vol_weight": 0.10,
-                    "power": 1.4,
-                    "memory": 0.55,
-                },
-                "risk_guard": {
-                    "enabled": guard_enabled,
-                    "lookback_days": 10,
-                    "z_window": 252,
-                    "cumret_threshold": -0.025,
-                    "stress_z_threshold": 1.4,
-                    "vol_multiplier": 2.0,
-                    "power_scale": 0.80,
-                    "size_tilt": 0.18,
-                },
+                "benchmark_weights_path": None,
+                "guard": {**optimizer.get("guard", {}), "adaptive_stress_guard": guard_enabled},
             }
         )
 
-    print("[S-Exp3] 求解 ZZ1000_T3_Barra_QP (MOSEK)...", flush=True)
+    print("[S-Exp3] 求解 ZZ1000_T3_Barra_QP...", flush=True)
     t_s = time.perf_counter()
     opt_t3 = BarraPortfolioOptimizer(
         _make_opt_cfg(guard_enabled=False),
@@ -1002,7 +981,11 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         benchmark_weights=w_b_1000,
     )
     w_t3 = opt_t3.build_weights(
-        oos_panel, oos_scores, factor_returns=fr_aligned, dates=list(oos_panel.dates)
+        oos_panel,
+        oos_scores,
+        factor_returns=fr_aligned,
+        dates=list(oos_panel.dates),
+        reserve_cash=bt_cfg.execution.reserve_cash,
     )
     t3_solve_s = time.perf_counter() - t_s
     res_t3 = run_stock_backtest_pipeline(
@@ -1028,7 +1011,7 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         flush=True,
     )
 
-    print("[S-Exp3] 求解 ZZ1000_T4_Barra_QP_Guard (MOSEK + DynamicRiskGuard)...", flush=True)
+    print("[S-Exp3] 求解 ZZ1000_T4_Barra_QP_Guard (DynamicRiskGuard)...", flush=True)
     t_s = time.perf_counter()
     opt_t4 = BarraPortfolioOptimizer(
         _make_opt_cfg(guard_enabled=True),
@@ -1036,7 +1019,11 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         benchmark_weights=w_b_1000,
     )
     w_t4 = opt_t4.build_weights(
-        oos_panel, oos_scores, factor_returns=fr_aligned, dates=list(oos_panel.dates)
+        oos_panel,
+        oos_scores,
+        factor_returns=fr_aligned,
+        dates=list(oos_panel.dates),
+        reserve_cash=bt_cfg.execution.reserve_cash,
     )
     t4_solve_s = time.perf_counter() - t_s
     res_t4 = run_stock_backtest_pipeline(
@@ -1077,7 +1064,11 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         benchmark_weights=w_b_500,
     )
     w_500 = opt_500.build_weights(
-        oos_panel, oos_scores, factor_returns=fr_aligned, dates=list(oos_panel.dates)
+        oos_panel,
+        oos_scores,
+        factor_returns=fr_aligned,
+        dates=list(oos_panel.dates),
+        reserve_cash=bt_cfg.execution.reserve_cash,
     )
     t500_solve_s = time.perf_counter() - t_s
     res_500 = run_stock_backtest_pipeline(

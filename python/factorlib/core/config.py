@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass, field
+import math
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -186,12 +187,34 @@ class UniverseConfig:
         return out
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        if not isinstance(node, yaml.MappingNode):
+            raise ConfigError(f"配置需要映射: {node.start_mark}")
+        self.flatten_mapping(node)
+        result = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            try:
+                if key in result:
+                    raise ConfigError(f"重复键 {key!r}: {key_node.start_mark}")
+            except TypeError as exc:
+                raise ConfigError(f"配置键非法: {key_node.start_mark}") from exc
+            result[key] = self.construct_object(value_node, deep=deep)
+        return result
+
+
 def _load_yaml(path: Path) -> dict[str, Any]:
     path = Path(path)
     if not path.exists():
         raise ConfigError(f"配置文件不存在: {path}")
     with path.open("r", encoding="utf-8") as fh:
-        raw = yaml.safe_load(fh) or {}
+        try:
+            raw = yaml.load(fh, Loader=_UniqueKeyLoader)
+        except yaml.YAMLError as exc:
+            raise ConfigError(f"配置文件 {path} YAML 无效: {exc}") from exc
+    if raw is None:
+        return {}
     if not isinstance(raw, dict):
         raise ConfigError(f"配置文件根节点必须是映射: {path}")
     return raw
@@ -885,9 +908,9 @@ class StockPortfolioConfig:
             raise ConfigError("stocks portfolio.max_gross_leverage 必须 > 0")
         if not (0.0 <= self.rebalance_buffer < 1.0):
             raise ConfigError("stocks portfolio.rebalance_buffer 必须在 [0, 1) 内")
-        if self.mode not in ("quantile", "barra_qp", "custom_strategy"):
+        if self.mode not in ("quantile", "barra_qp"):
             raise ConfigError(
-                f"stocks portfolio.mode 必须为 'quantile'、'barra_qp' 或 'custom_strategy', 实际 {self.mode!r}"
+                f"stocks portfolio.mode 必须为 'quantile' 或 'barra_qp', 实际 {self.mode!r}"
             )
         if not isinstance(self.optimizer, dict):
             raise ConfigError("stocks portfolio.optimizer 必须为映射（YAML dict）")
@@ -904,13 +927,13 @@ class StockExecutionConfig:
     allow_short: bool = False
     entry_window: str = "open"
     price_basis: str = "hfq"
-    # 目标有效仓位比例 / factorsim reserve_cash 兼容字段（0.9 = 90% 目标仓位 + 10% 现金预留）
+    # 目标投资比例（0.9 = 90% 目标仓位 + 10% 现金预留）
     reserve_cash: float = 1.0
 
     def __post_init__(self) -> None:
         if self.lot_size != 100:
             raise ConfigError(f"stocks execution.lot_size 必须 == 100, 实际 {self.lot_size}")
-        if not (0.0 < float(self.reserve_cash) <= 1.0):
+        if type(self.reserve_cash) not in (int, float) or not (0.0 < self.reserve_cash <= 1.0):
             raise ConfigError(
                 f"stocks execution.reserve_cash 必须位于 (0, 1]，实际 {self.reserve_cash}"
             )
@@ -1000,18 +1023,42 @@ class StockSignalBridgeConfig:
             )
 
 
+def validate_stock_cash(reserve_cash: float, cash_buffer_max: float) -> float:
+    """reserve_cash 表示投资比例，不能通过截短现金下界改变目标仓位。"""
+    if type(reserve_cash) not in (int, float) or not 0 < reserve_cash <= 1:
+        raise ConfigError("execution.reserve_cash 必须在 (0, 1] 内")
+    if type(cash_buffer_max) not in (int, float) or not 0 <= cash_buffer_max < 1:
+        raise ConfigError("optimizer.constraints.cash_buffer_max 必须在 [0, 1) 内")
+    cash_min = 1.0 - reserve_cash
+    if cash_min > cash_buffer_max + 1e-12:
+        raise ConfigError(f"1 - reserve_cash = {cash_min} 超过 cash_buffer_max = {cash_buffer_max}")
+    return cash_min
+
+
 @dataclass(frozen=True)
 class StockBacktestConfig:
     capital: CapitalConfig = field(default_factory=CapitalConfig)
     portfolio: StockPortfolioConfig = field(default_factory=StockPortfolioConfig)
     execution: StockExecutionConfig = field(default_factory=StockExecutionConfig)
-    # `strategy` 段：信号塑形与风控守卫参数（同时驱动原生优化器与策略导出）
-    strategy: dict[str, Any] = field(default_factory=dict)
     dataset: str = "barra"
     signal_bridge: StockSignalBridgeConfig = field(default_factory=StockSignalBridgeConfig)
     start_date: date | None = None
     end_date: date | None = None
     profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.dataset != "barra":
+            raise ConfigError("stocks backtest.dataset 必须为 barra")
+        if self.start_date and self.end_date and self.start_date > self.end_date:
+            raise ConfigError("timeline.start_date 不得晚于 end_date")
+        optimizer = self.portfolio.optimizer
+        if optimizer:
+            constraints = optimizer.get("constraints", optimizer)
+            if not isinstance(constraints, dict):
+                raise ConfigError("optimizer.constraints 必须为映射")
+            validate_stock_cash(
+                self.execution.reserve_cash, constraints.get("cash_buffer_max", 0.02)
+            )
 
     def to_dict(self) -> dict[str, Any]:
         out = asdict(self)
@@ -1139,21 +1186,180 @@ def load_stock_fees_config(path: Path) -> StockFeesConfig:
     )
 
 
+#: Barra CNE5 十个风格因子（大写短名，与 ``BarraRiskModelStore.factors`` 对齐）
+STOCK_STYLE_FACTORS: tuple[str, ...] = (
+    "BETA",
+    "BTOP",
+    "EARNYILD",
+    "GROWTH",
+    "LEVERAGE",
+    "LIQUIDTY",
+    "MOMENTUM",
+    "RESVOL",
+    "SIZE",
+    "SIZENL",
+)
+
+STOCK_OPTIMIZER_SECTIONS = {
+    "objective": {
+        "alpha_scale",
+        "risk_aversion",
+        "include_specific_risk",
+        "trade_penalty_scale",
+        "asymmetric_trade_penalty",
+        "persistence",
+        "buy_hurdle",
+        "hurdle_penalty",
+    },
+    "constraints": {
+        "cash_buffer_max",
+        "max_single_weight",
+        "max_active_weight",
+        "max_daily_turnover",
+        "style_deviation_default",
+        "style_deviation_overrides",
+        "industry_deviation",
+        "respect_t_close_suspend",
+    },
+    "solver": {
+        "priority",
+        "mosek_license_file",
+        "mosek_num_threads",
+        "allow_slack_fallback",
+        "slack_penalty",
+        "max_iterations",
+    },
+}
+STOCK_GUARD_NAMES = {
+    "adaptive_stress_guard": "enabled",
+    "stress_lookback": "lookback_days",
+    "stress_z_window": "zscore_window",
+    "stress_cumret_threshold": "cumret_threshold",
+    "stress_z_threshold": "stress_z_threshold",
+    "vol_multiplier": "vol_multiplier",
+    "power_scale": "power_scale",
+    "size_tilt": "size_tilt",
+}
+
+_STOCK_PROFILES = {"default", "quantile", "flat_fee"}
+_PROFILE_KEYS = {
+    "portfolio_mode",
+    "fee_mode",
+    "fee_rate",
+    "init_cash",
+    "reserve_cash",
+    "start_date",
+    "end_date",
+    "source_dataset",
+    "external_signal_path",
+    "input_signal_alignment",
+}
+
+
+def _check_stock_keys(raw: Any, keys: set[str], section: str) -> None:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{section} 必须为映射")
+    for key in raw:
+        if key not in keys:
+            raise ConfigError(f"未知配置项 {section}.{key}")
+
+
+def _validate_stock_optimizer(raw: dict[str, Any]) -> None:
+    sections = {
+        **STOCK_OPTIMIZER_SECTIONS,
+        "guard": set(STOCK_GUARD_NAMES),
+        "shaper": {"memory", "vol_weight", "ind_neutral_weight", "power", "center_rank"},
+    }
+    _check_stock_keys(
+        raw,
+        set(sections) | {"barra_config", "benchmark_weight_mode", "benchmark_weights_path"},
+        "portfolio.optimizer",
+    )
+    for name, keys in sections.items():
+        _check_stock_keys(raw.get(name, {}), keys, f"optimizer.{name}")
+    if raw.get("benchmark_weight_mode", "constituent") not in (
+        "constituent",
+        "mkt_cap_proxy",
+        "absolute_neutral",
+    ):
+        raise ConfigError("未知 benchmark_weight_mode")
+    solver = raw.get("solver", {})
+    if "priority" in solver:
+        priority = solver["priority"]
+        if (
+            not isinstance(priority, list)
+            or not priority
+            or any(not isinstance(item, str) or not item.strip() for item in priority)
+        ):
+            raise ConfigError("solver.priority 必须为非空求解器名称列表")
+    threads = solver.get("mosek_num_threads", 1)
+    if type(threads) is not int or threads < 1:
+        raise ConfigError("solver.mosek_num_threads 必须为正整数")
+    for path in ("benchmark_weights_path", "barra_config", "mosek_license_file"):
+        value = solver.get(path) if path == "mosek_license_file" else raw.get(path)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ConfigError(f"{path} 必须为非空路径或 null")
+    objective = raw.get("objective", {})
+    if "asymmetric_trade_penalty" in objective:
+        penalty = objective["asymmetric_trade_penalty"]
+        _check_stock_keys(penalty, {"buy", "sell"}, "asymmetric_trade_penalty")
+        if len(penalty) != 2:
+            raise ConfigError("asymmetric_trade_penalty 必须同时包含 buy 和 sell")
+        for value in penalty.values():
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ConfigError("asymmetric_trade_penalty 必须为有限非负数")
+    for name, value in (
+        ("memory", raw.get("shaper", {}).get("memory", 0.75)),
+        ("persistence", objective.get("persistence", 0.35)),
+    ):
+        if type(value) not in (int, float) or not 0 <= value < 1:
+            raise ConfigError(f"{name} 必须位于 [0, 1)")
+    scale = objective.get("trade_penalty_scale", 1.0)
+    if type(scale) not in (int, float) or not math.isfinite(scale) or scale < 0:
+        raise ConfigError("trade_penalty_scale 必须为有限非负数")
+    styles = raw.get("constraints", {}).get("style_deviation_overrides", {})
+    _check_stock_keys(styles, set(STOCK_STYLE_FACTORS), "style_deviation_overrides")
+    for key, value in styles.items():
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ConfigError(f"style_deviation_overrides.{key} 必须为有限非负数")
+
+
+def _check_profile(name: str, profile: dict[str, Any]) -> None:
+    keys = {"portfolio_mode", "fee_mode", "fee_rate"} if name == "flat_fee" else _PROFILE_KEYS
+    _check_stock_keys(profile, keys, f"profiles.{name}")
+    if name == "flat_fee" and (
+        profile.get("portfolio_mode", "barra_qp") != "barra_qp" or profile.get("fee_mode") != "flat"
+    ):
+        raise ConfigError("flat_fee 仅允许调整费率")
+
+
 def load_stock_backtest_config(path: Path, root: Path | None = None) -> StockBacktestConfig:
-    """加载并校验 ``configs/stocks/backtest.yaml``。"""
+    """加载并校验股票回测配置，成分权重覆盖范围在执行时按面板校验。"""
     raw = _load_yaml(path)
     base = Path(root) if root is not None else Path(".")
-    cap_sec = _section(raw, "capital")
-    port_sec = _section(raw, "portfolio")
-    exec_sec = _section(raw, "execution")
-    sb_sec = _section(raw, "signal_bridge")
-    tl_sec = _section(raw, "timeline")
-    strategy_sec = raw.get("strategy") or {}
-    if not isinstance(strategy_sec, dict):
-        raise ConfigError("stocks backtest.yaml 的 'strategy' 必须为映射")
-    profiles_sec = raw.get("profiles") or {}
-    if not isinstance(profiles_sec, dict):
-        raise ConfigError("stocks backtest.yaml 的 'profiles' 必须为映射")
+    sections = {
+        "capital": {f.name for f in fields(CapitalConfig)},
+        "portfolio": {f.name for f in fields(StockPortfolioConfig)},
+        "execution": {f.name for f in fields(StockExecutionConfig)},
+        "signal_bridge": {f.name for f in fields(StockSignalBridgeConfig)},
+        "timeline": {"start_date", "end_date"},
+        "profiles": _STOCK_PROFILES,
+    }
+    _check_stock_keys(raw, set(sections) | {"dataset"}, "stocks")
+    for name, keys in sections.items():
+        _check_stock_keys(raw.get(name, {}), keys, name)
+    cap_sec = raw.get("capital", {})
+    port_sec = raw.get("portfolio", {})
+    exec_sec = raw.get("execution", {})
+    sb_sec = raw.get("signal_bridge", {})
+    tl_sec = raw.get("timeline", {})
+    profiles_sec = raw.get("profiles", {})
+    optimizer = port_sec.get("optimizer", {})
+    _validate_stock_optimizer(optimizer)
+    if optimizer:
+        optimizer.setdefault("benchmark_weight_mode", "constituent")
+    for name, profile in profiles_sec.items():
+        _check_profile(name, profile)
 
     ext_sig_raw = sb_sec.get("external_signal_path")
     signal_bridge = StockSignalBridgeConfig(
@@ -1168,28 +1374,16 @@ def load_stock_backtest_config(path: Path, root: Path | None = None) -> StockBac
     ed_raw = tl_sec.get("end_date")
     start_d = _parse_date(sd_raw, "timeline.start_date") if sd_raw else None
     end_d = _parse_date(ed_raw, "timeline.end_date") if ed_raw else None
-    if start_d is not None and end_d is not None and start_d > end_d:
-        raise ConfigError("stocks backtest.yaml timeline.start_date 不得晚于 end_date")
-
-    exec_kwargs = dict(exec_sec)
-    invest_alias = exec_kwargs.pop("invest_ratio", None)
-    cash_reserve_alias = exec_kwargs.pop("cash_reserve_ratio", None)
-    if "reserve_cash" not in exec_kwargs:
-        if invest_alias is not None:
-            exec_kwargs["reserve_cash"] = float(invest_alias)
-        elif cash_reserve_alias is not None:
-            exec_kwargs["reserve_cash"] = max(0.05, min(1.0, 1.0 - float(cash_reserve_alias)))
 
     return StockBacktestConfig(
         capital=CapitalConfig(**cap_sec),
         portfolio=StockPortfolioConfig(**port_sec),
-        execution=StockExecutionConfig(**exec_kwargs),
-        strategy=dict(strategy_sec),
+        execution=StockExecutionConfig(**exec_sec),
         dataset=str(raw.get("dataset", "barra")),
         signal_bridge=signal_bridge,
         start_date=start_d,
         end_date=end_d,
-        profiles={str(k): dict(v) for k, v in profiles_sec.items() if isinstance(v, dict)},
+        profiles=profiles_sec,
     )
 
 
@@ -1201,11 +1395,9 @@ def apply_stock_backtest_profile(
     root: Path | None = None,
 ) -> tuple[StockBacktestConfig, StockFeesConfig]:
     """将 ``backtest.yaml`` 中 ``profiles.<name>`` 预设合并至 ``StockBacktestConfig`` 与 ``StockFeesConfig``。"""
-    from dataclasses import replace
-
     name = profile_name or "default"
-    if not bt_cfg.profiles:
-        return bt_cfg, fees_cfg
+    if name not in _STOCK_PROFILES:
+        raise ConfigError(f"未知 profile={name!r}")
     if name not in bt_cfg.profiles:
         if profile_name is None:
             return bt_cfg, fees_cfg
@@ -1214,6 +1406,7 @@ def apply_stock_backtest_profile(
         )
 
     prof = bt_cfg.profiles[name]
+    _check_profile(name, prof)
     base = Path(root) if root is not None else Path(".")
 
     cap = bt_cfg.capital
@@ -1221,14 +1414,12 @@ def apply_stock_backtest_profile(
         cap = replace(cap, init_cash=float(prof["init_cash"]))
 
     port = bt_cfg.portfolio
-    if "portfolio_mode" in prof and prof["portfolio_mode"] is not None:
+    if name != "flat_fee" and prof.get("portfolio_mode") is not None:
         port = replace(port, mode=str(prof["portfolio_mode"]))
 
     exe = bt_cfg.execution
-    if "invest_ratio" in prof and prof["invest_ratio"] is not None:
-        exe = replace(exe, reserve_cash=float(prof["invest_ratio"]))
-    elif "reserve_cash" in prof and prof["reserve_cash"] is not None:
-        exe = replace(exe, reserve_cash=float(prof["reserve_cash"]))
+    if "reserve_cash" in prof:
+        exe = replace(exe, reserve_cash=prof["reserve_cash"])
 
     sb = bt_cfg.signal_bridge
     sb_updates: dict[str, Any] = {}
@@ -1254,8 +1445,6 @@ def apply_stock_backtest_profile(
         end_d = (
             _parse_date(prof["end_date"], f"profiles.{name}.end_date") if prof["end_date"] else None
         )
-    if start_d is not None and end_d is not None and start_d > end_d:
-        raise ConfigError(f"profiles.{name}.start_date 不得晚于 end_date")
 
     fee_updates: dict[str, Any] = {}
     if "fee_mode" in prof and prof["fee_mode"] is not None:

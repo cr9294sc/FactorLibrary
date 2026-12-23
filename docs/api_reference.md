@@ -246,9 +246,8 @@ flowchart TD
 | `scripts/run_gp.py` | **强类型遗传规划自动化挖掘**：多岛并行演化，五步准入漏斗筛选，自动沉淀候选因子。 |
 | `scripts/run_ml.py` | **Walk-Forward 机器学习多因子合成**：Purged 扩展窗口训练 LightGBM、Ridge 或等权模型，输出样本外预测评分。 |
 | `scripts/run_backtest.py` | **期货实盘口径向量化回测**：基于离散手标准撮合状态机回测，产出交互式 HTML 诊断报告与财务账单。 |
-| `scripts/run_stocks_backtest.py` | **A 股统一信号桥接、MOSEK/Barra 组合优化与实盘回测入口**：支持 `--factor` / `--factor-file` / `--pred` / `--signal` 与 `--profile default\|quantile\|factorsim_match`。 |
+| `scripts/run_stocks_backtest.py` | **A 股统一信号桥接、MOSEK/Barra 组合优化与实盘回测入口**：支持 `--factor` / `--factor-file` / `--pred` / `--signal` 与 `--profile default\|quantile\|flat_fee`。 |
 | `scripts/build_stocks_lb_barra.py` | **Barra 派生面板与风险库构建器**：将 `data/raw/stocks/barra/` 转换为 `data/derived/stocks/barra/` 与 `risk_store/`。 |
-| `scripts/export_factorsim_strategy.py` | **外部策略导出器**：将 `configs/stocks/backtest.yaml` 导出为兼容 `factorsim` 的 `strategy.py` 与 `config.yaml`。 |
 | `scripts/run_pipeline.py` | **期货端到端全流程一键流水线 (P7 验收工具)**：串通面板检验、种子因子入库、GP 挖掘、ML 合成、风险平价优化与实盘回测。用法：`python scripts/run_pipeline.py` |
 | `scripts/download_rq_stocks.py` | **A 股米筐数据同步工具**：下载或更新 `data/raw/stocks/rq/` 日线、财务、行业及基准指数资产。 |
 | `scripts/backtest_volume_price_factor.py` | **A 股单因子对账评测脚本**：对 `Volume_Price_2_H5_2` 执行统一无渗漏后处理与双口径（`open_adj` / `vwap_adj`）全周期对账（可选 `--execution-simulation`）。 |
@@ -273,7 +272,7 @@ flowchart TD
 1. **A 股 Profile 与回测执行器 (`StocksProfile`, `StocksBacktester`, `run_stock_backtest_pipeline`)**：1 手 = 100 股，乘数恒为 1.0，无杠杆（保证金率 1.0），支持 A 股真实非对称税费（买入佣金含最低 5 元 + 过户费、卖出加征印花税）与 `flat` 统一单边费率双模式，严格执行 `T+1` 交收约束与涨跌停/停牌成交阻断 (`rust/factorlib_core/src/backtest/stocks.rs`)；
 2. **A 股双源独立底座 (`StockPanelLoader`, `ares_bridge.py`, `SignalBridge`, `RiskView`)**：`data/derived/stocks/rq`（5,478 只 A 股，`2015-11-01 ~ 2026-11-06`，字段详见面板 fields.json）与 `data/derived/stocks/barra`（5,642 只 A 股，`2016-01-06 ~ 2026-11-10`，`VwapBegin30` + 10 风格 + 31 行业 + `risk_store/`）。加载 `rq` 时自动通过 `RiskView` 挂载 `barra` 的 `vwap_open_30m` 标签（`y_h` / `y_idio_h`）与风格暴露；所有回测统一经 `SignalBridge` 投影至 `barra` 执行；
 3. **组合构建** 支持分位等权和单期 Barra 优化。`SignalShaper` 与 `DynamicRiskGuard` 处理信号和风控，实际成交由 Rust 撮合。
-4. **配置与作业预设 (`load_stock_backtest_config`, `apply_stock_backtest_profile`)**：统一解析 `configs/stocks/{data,barra,backtest,fees}.yaml` 与 `default` / `quantile` / `factorsim_match` 一键预设，详见 [`docs/stocks_user_guide.md`](../docs/stocks_user_guide.md)。
+4. **配置与作业预设 (`load_stock_backtest_config`, `apply_stock_backtest_profile`)**：统一解析 `configs/stocks/{data,barra,backtest,fees}.yaml` 与 `default` / `quantile` / `flat_fee` 一键预设，详见 [`docs/stocks_user_guide.md`](../docs/stocks_user_guide.md)。
 
 ---
 

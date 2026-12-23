@@ -311,7 +311,11 @@ class CvxpySolverRunner:
         *,
         max_iterations: int = 5000,
         mosek_license_file: Path | str | None = None,
+        mosek_num_threads: int = 1,
     ) -> None:
+        if type(mosek_num_threads) is not int or mosek_num_threads < 1:
+            raise ValueError("mosek_num_threads 必须为正整数")
+        self.mosek_num_threads = mosek_num_threads
         self.solver_priority = tuple(str(s).upper() for s in solver_priority)
         self.max_iterations = max(100, int(max_iterations))
         self.mosek_license_file = (
@@ -330,10 +334,10 @@ class CvxpySolverRunner:
         return order
 
     def solver_kwargs(self, solver: str) -> dict[str, Any]:
-        """生成特定求解器的标准执行参数（MOSEK 强制单线程避免多核冲突）。"""
+        """生成特定求解器的标准执行参数（MOSEK 默认单线程）。"""
         s = solver.upper()
         if s == "MOSEK":
-            return {"mosek_params": {"MSK_IPAR_NUM_THREADS": 1}}
+            return {"mosek_params": {"MSK_IPAR_NUM_THREADS": self.mosek_num_threads}}
         if s == "CLARABEL":
             return {"max_iter": self.max_iterations}
         if s == "OSQP":

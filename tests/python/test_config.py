@@ -18,6 +18,7 @@ from factorlib.core.config import (
     LightGBMConfig,
     MLConfig,
     PortfolioConfig,
+    StockPortfolioConfig,
     TreeLimitsConfig,
     VariationConfig,
     WalkForwardConfig,
@@ -306,6 +307,12 @@ timeline:
         load_data_config(p2, root=tmp_path)
 
 
+@pytest.mark.parametrize("mode", ["custom_strategy", "invalid_mode"])
+def test_stock_portfolio_rejects_unsupported_mode(mode: str) -> None:
+    with pytest.raises(ConfigError, match=r"stocks portfolio\.mode"):
+        StockPortfolioConfig(mode=mode)
+
+
 def test_stocks_configs_and_profile_validation(tmp_path: Path):
     """验证 M1.4 A 股整套配置文件加载及费率非负/min_commission>=0/lot_size==100 校验。"""
     res_f = validate_profile_configs("futures")
@@ -381,7 +388,7 @@ def test_stocks_dual_dataset_data_yaml(tmp_path: Path):
     assert barra_cfg.universe_filters.use_source_base_univ_mask is True
     assert barra_cfg.universe_filters.exclude_bjse is True
 
-    # 验证 fees.yaml 修复与 backtest.yaml factorsim_match 预设吸收
+    # 验证 flat_fee 只改变费率
     fees_cfg = load_stock_fees_config(Path("configs/stocks/fees.yaml"))
     assert fees_cfg.fee_mode == "asymmetric"
     assert fees_cfg.fee_rate == pytest.approx(0.003)
@@ -390,12 +397,11 @@ def test_stocks_dual_dataset_data_yaml(tmp_path: Path):
     assert bt_cfg.dataset == "barra"
     assert bt_cfg.execution.entry_window == "vwap_open_30m"
     assert bt_cfg.signal_bridge.enabled is True
-    bt_fs, fees_fs = apply_stock_backtest_profile(bt_cfg, fees_cfg, "factorsim_match")
-    assert bt_fs.capital.init_cash == pytest.approx(20000000.0)
-    assert bt_fs.execution.reserve_cash == pytest.approx(0.9)
-    assert bt_fs.signal_bridge.input_signal_alignment == "T_exec"
-    assert str(bt_fs.start_date) == "2020-07-02"
-    assert str(bt_fs.end_date) == "2025-07-02"
+    assert set(bt_cfg.profiles) == {"default", "flat_fee", "quantile"}
+    bt_fs, fees_fs = apply_stock_backtest_profile(bt_cfg, fees_cfg, "flat_fee")
+    assert bt_fs == bt_cfg
+    with pytest.raises(ConfigError, match="factorsim_match"):
+        apply_stock_backtest_profile(bt_cfg, fees_cfg, "factorsim_match")
     assert fees_fs.fee_mode == "flat"
     assert fees_fs.effective_flat_fee_rate == pytest.approx(0.003)
 
@@ -513,3 +519,83 @@ def test_invalid_label_rejected(label: str) -> None:
 
     with pytest.raises(ConfigError):
         parse_label_horizon(label)
+
+
+@pytest.mark.parametrize(
+    "fragment, bad_key",
+    [
+        ("dataset: barra\ndataset: barra", "重复键"),
+        ("portfolio: {optimizer: {solver: {priority: [MOSEK], priority: [CLARABEL]}}}", "重复键"),
+        ("strategy: {}", "strategy"),
+        ("profiles: {factorsim_match: {}}", "factorsim_match"),
+        ("profiles: {flat_fee: {init_cash: 1}}", "init_cash"),
+        ("profiles: {default: {fee_raet: 0.2}}", "fee_raet"),
+        ("signal_bridge: {aligment: T_exec}", "aligment"),
+        ("timeline: {start_day: null}", "start_day"),
+        ("capital: {int_cash: 20}", "int_cash"),
+        ("execution: {resreve_cash: 1.0}", "resreve_cash"),
+        ("portfolio: {optimizer: {horizon_mode: false}}", "horizon_mode"),
+        ("portfolio: {optimizer: {objective: {discount: 0.8}}}", "discount"),
+        ("portfolio: {optimizer: {objective: {turnover_penalty: 0.3}}}", "turnover_penalty"),
+        ("portfolio: {optimizer: {solver: {mosek_num_threads: 0}}}", "mosek_num_threads"),
+        ("portfolio: {optimizer: {guard: {z_window: 200}}}", "z_window"),
+        ("portfolio: {optimizer: {shaper: {persistence: 0.2}}}", "persistence"),
+        (
+            "portfolio: {optimizer: {objective: {asymmetric_trade_penalty: {buy: 1, sel: 0}}}}",
+            "sel",
+        ),
+        ("portfolio: {optimizer: {constraints: {style_deviation_overrides: {SIZ: 0.2}}}}", "SIZ"),
+    ],
+)
+def test_stock_yaml_rejects_invalid_keys(tmp_path: Path, fragment: str, bad_key: str) -> None:
+    path = tmp_path / "backtest.yaml"
+    path.write_text(fragment, encoding="utf-8")
+    with pytest.raises(ConfigError, match=bad_key):
+        load_stock_backtest_config(path)
+
+
+def test_stock_cash_bounds_and_profile_precedence(tmp_path: Path) -> None:
+    path = tmp_path / "backtest.yaml"
+    base = """
+portfolio:
+  mode: quantile
+  optimizer: {constraints: {cash_buffer_max: 0.02}}
+capital: {init_cash: 123456}
+execution: {reserve_cash: 0.98}
+timeline: {start_date: '2023-01-03', end_date: '2024-04-05'}
+signal_bridge: {source_dataset: external_parquet, external_signal_path: example.parquet, input_signal_alignment: T_exec}
+profiles:
+  default: {init_cash: 345678, reserve_cash: 0.97}
+  flat_fee: {portfolio_mode: barra_qp, fee_mode: flat, fee_rate: 0.003}
+"""
+    path.write_text(base, encoding="utf-8")
+    bt = load_stock_backtest_config(path)
+    fees = config.StockFeesConfig()
+    flat, flat_fees = config.apply_stock_backtest_profile(bt, fees, "flat_fee")
+    assert flat == bt
+    assert flat_fees.fee_mode == "flat" and flat_fees.fee_rate == 0.003
+    with pytest.raises(ConfigError, match="cash_buffer_max"):
+        config.apply_stock_backtest_profile(bt, fees, "default")
+    path.write_text(base.replace("0.97", "0.99"), encoding="utf-8")
+    merged, _ = config.apply_stock_backtest_profile(
+        load_stock_backtest_config(path), fees, "default"
+    )
+    assert merged.capital.init_cash == 345678
+    assert merged.execution.reserve_cash == 0.99
+    for value in ("0.97", "0", "-0.1", "1.1", ".nan", "true"):
+        path.write_text(base.replace("0.98", value), encoding="utf-8")
+        with pytest.raises(ConfigError, match="reserve_cash"):
+            load_stock_backtest_config(path)
+
+
+def test_stock_yaml_missing_benchmark_mode_requires_constituents(tmp_path: Path) -> None:
+    path = tmp_path / "backtest.yaml"
+    path.write_text(
+        "portfolio: {mode: barra_qp, optimizer: {benchmark_weights_path: null}}\n",
+        encoding="utf-8",
+    )
+    bt = load_stock_backtest_config(path)
+    assert bt.portfolio.optimizer["benchmark_weight_mode"] == "constituent"
+    assert config.validate_stock_cash(0.98 - 5e-13, 0.02) > 0.02
+    with pytest.raises(ConfigError, match="cash_buffer_max"):
+        config.validate_stock_cash(0.98 - 2e-12, 0.02)

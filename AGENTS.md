@@ -218,25 +218,26 @@ bash scripts/verify.sh --fast
 - **编码执行器（Codex CLI）**：具体功能实现、跨文件重构、单测编写、Rust/Python 性能代码改造。
 - **云端算力机（Colab CLI）**：承接超出本地 **23GB RAM / 12GB VRAM** 红线的数据处理、特征工程、模型训练与全量回测。
 
-### 2. Codex CLI 调用强制规范
-- **委派阈值**：涉及 **≥2 个源码文件**、新增/重构 **>60 行**、Rust/PyO3/向量化/凸优化/数值精度敏感代码、批量单测或审计重构时，**必须委派给 Codex**。单行配置、纯文档与简单 Git 操作由主控代理直接完成。
-- **标准命令**（严禁启动交互式 TUI，严禁 `--dangerously-bypass-approvals-and-sandbox` / `--yolo`）：
+### 2. Codex CLI 分级委派与控费规范
+- **难度分级与路由（先分级，再派发）**：
+  - **L1（主控直接完成，禁派 Codex）**：单文件/`≤60` 行小改、纯配置/文档同步、简单断言或 fixture 修复、悬空导入清理、10 分钟内可定位的门禁小修。
+  - **L2（Codex `medium`，默认档）**：常规跨文件 Python 重构、配置校验、模块拆分、批量单测、CLI 迁移及常规 Rust 改动。单张工单控制在 **3–5 个文件、单一职责**；涉及 `≥6` 个文件或跨子系统须先拆小单串行派发。
+  - **L3（Codex `high`，仅高风险开启）**：Rust/PyO3 生命周期与只读内存视图安全、并发/原子性边界、跨语言数值对账（`<1e-9`）、凸优化数学一致性、因果防泄漏核心算法。核心与外围须拆单：仅核心用 `high`，外围降为 `medium` 或主控接手。
+- **标准命令**（严禁交互式 TUI，严禁 `--dangerously-bypass-approvals-and-sandbox` / `--yolo`）：
   ```bash
   codex exec \
     -m gpt-6.3-astra \
+    -c model_reasoning_effort="<medium|high>" \
     -C /home/cr9294/repos/FactorLibrary \
     --sandbox workspace-write \
     --ephemeral \
     -o /tmp/codex_last_msg.md \
-    "<结构化任务单>"
+    "<结构化任务单>" > /tmp/codex_run.out 2> /tmp/codex_run.err
   ```
 - **沙箱与隔离**：只读分析用 `--sandbox read-only` 或 `codex review --uncommitted`；写代码用 `--sandbox workspace-write`；高风险/并行大重构附加 `--worktree`，验收后再合并。
-- **控费与上下文隔离**：任务必须单一闭环并给文件白名单，禁止全仓漫游；仅读 `-o /tmp/codex_last_msg.md` 与 `git diff --stat`，严禁灌入完整 stdout；监控才加 `--json` 并落盘过滤；严禁开启 `fast`/`priority`/`ultrafast` 高倍率档位；单任务重试 **≤2 次**，超限由主控代理接管诊断后重派。
-- **任务单 4 要素**：① 目标与文件白名单；② 契约与边界（schema、无前视泄漏、向后兼容）；③ 禁止事项（禁跑全量重型训练/回测，仅轻量单测或冒烟）；④ 交付标准（明确验收命令，末段汇报改动文件、规范依据与测试结果）。
-- **前置规范强制调用（重构/写代码必生效）**：凡派发给 Codex 的写代码任务（含重构），**第一步必须同时调用**：
-  1. **`context7` MCP**（`resolve-library-id` → `query-docs`）：核验涉及库/框架/PyO3/API 最新签名与变更（见上文第 5 条）；
-  2. **`pragmatic` Skill**（`~/.codex/skills/pragmatic/SKILL.md` 及按栈加载 `references/profile-python.md` 或 `references/profile-go-rust.md`，**勿读无关前端 profile**）：对齐架构、类型、边界校验与简洁注释规范；
-  并在最终汇报中**简述本次调用的 `context7` 库与 `pragmatic` 栈规范依据**。
+- **控费与上下文隔离**：给精确文件白名单与关键行号/符号，禁全仓漫游；Python 验证统一加 `UV_NO_SYNC=1`，仅跑最小定向测试与改动文件 lint，禁在单张工单内跑 `verify.sh --all` 或重型训练/回测；主控仅读 `-o /tmp/codex_last_msg.md` 与 `git diff --stat`（必要时抽查关键 diff 片段），严禁灌入完整 stdout；严禁开启 `fast`/`priority`/`ultrafast` 高倍率档位；单任务重试 **≤2 次**，超限或仅剩小修时由主控接管。
+- **任务单 4 要素**：① 目标、文件白名单与关键符号；② 契约与边界（含预消化的 API 签名、无前视泄漏、向后兼容）；③ 禁止事项（禁跑全量套件/重型任务，加 `UV_NO_SYNC=1`）；④ 交付标准（最小验收命令，末段汇报改动文件、规范依据与测试结果）。
+- **前置规范预消化（替代每单重复加载）**：派单前由**主控统一调用** `context7` MCP（`resolve-library-id` → `query-docs`）核验版本与 API 签名，并参照 `pragmatic` Skill（`SKILL.md` 及对应 Python / Go-Rust profile，勿读无关前端 profile），浓缩为 **5–10 行契约与 API 摘要**直接贴入任务单；Codex 仅在遇到摘要未覆盖的不确定 API 时才补查 `context7`，并在汇报末段简述所用依据。
 
 ### 3. 本地算力红线与 Colab CLI 云端卸载（防 OOM / 防泄漏）
 - **触发红线**（命中任一即禁在本地硬跑，先用 `free -g` 核查）：预计峰值 **RAM > 16 GB** 或本地可用 **< 6 GB**；预计峰值 **VRAM > 10 GB** 或 CUDA OOM；预估耗时 **> 15 min**；本地已触发 `MemoryError`、`SIGKILL (exit 137)` 或 CUDA OOM。
@@ -260,6 +261,7 @@ bash scripts/verify.sh --fast
 - **数据与收尾纪律**：**>100 MB** 数据集禁从本地重复直传（改从 Google Drive/私有存储拉取）；仅回传汇总指标（JSON/CSV）、图表与最终权重；任务结束**必跑 `colab sessions`** 确认无残留实例。
 
 ### 4. 验收门禁（主控代理执行）
-- Codex 完成后核查 `git status` / `git diff`（无越界改动、无大文件/临时产物）；
-- 本地跑通对应单测或 `bash scripts/verify.sh`，云端任务拉回并核对指标后再宣告完成；
+- 每次派发前简述分级（L1/L2/L3）、选档理由与拆单范围；
+- Codex 完成后核查 `git status` / `git diff`（无越界改动、无大文件/临时产物），并从 `/tmp/codex_run.err` 汇总本节点各单 token 消耗；
+- 节点收尾由主控统一执行 `bash scripts/verify.sh --all`、补齐少量兼容小修与文档同步，云端任务拉回并核对指标后再宣告完成；
 - 未经人工明确同意，严禁 `git push --force` 或删除未跟踪数据目录。

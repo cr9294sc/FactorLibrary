@@ -1,5 +1,7 @@
 # FactorLibrary: Production-Grade Quantitative Futures Factor Mining & Backtesting Platform
 
+> The [v3.1 plan](quantenv_factorlibrary_fusion_blueprint.md) describes proposed changes. Use the current Python package and scripts. The [audit](docs/quantenv_fusion_blueprint_audit.md) documents limitations in the default stock benchmark, portfolio grouping and position feedback.
+
 <div align="center">
 
 [![Python](https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
@@ -7,7 +9,7 @@
 [![PyO3](https://img.shields.io/badge/PyO3-0.22+-blue)](https://pyo3.rs/)
 [![Polars](https://img.shields.io/badge/Polars-1.0+-CD792C?logo=polars&logoColor=white)](https://pola.rs/)
 [![LightGBM](https://img.shields.io/badge/LightGBM-4.0+-008080)](https://lightgbm.readthedocs.io/)
-[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+![License](https://img.shields.io/badge/License-MIT-green.svg)
 
 <h3>Blazing-Fast Rust Native Core × Modern Python Scientific Computing Ecosystem</h3>
 <p><b>High-Frequency Microstructure Features → DSL Symbolic Expressions → Strongly-Typed Genetic Programming (STGP) Mining → SQLite Factor Asset Lifecycle Registry → Purged Walk-Forward ML Synthesis → Zero Look-Ahead Bias & Discrete Futures Execution Backtesting</b></p>
@@ -42,7 +44,7 @@
   - [3. Rust Native Engine (`factorlib_core.Engine`)](#3-rust-native-engine-factorlib_coreengine)
   - [4. SQLite Factor Registry (`factorlib.core.registry`)](#4-sqlite-factor-registry-factorlibcoreregistry)
   - [5. Portfolio Optimization & Futures Backtesting](#5-portfolio-optimization--futures-backtesting)
-- [68 High-Performance Operators Cheat Sheet](#68-high-performance-operators-cheat-sheet)
+- [High-Performance Operators Cheat Sheet](#high-performance-operators-cheat-sheet)
 - [Strict Anti-Lookahead Guarantee & Trading Semantics](#strict-anti-lookahead-guarantee--trading-semantics)
 - [Repository Structure](#repository-structure)
 - [Phase 2 Stock Market Adapter & Cross-Platform Backtesting](#phase-2-stock-market-adapter--cross-platform-backtesting)
@@ -73,7 +75,7 @@ flowchart TD
         AST["AST Parsing / Static Typecheck / Algebraic Canonicalization"]
         LRU["Global Subexpression ahash LRU Cache"]
         RayonEval["Rayon Multithreaded Batch Evaluation"]
-        Ops["68 Vectorized, Incremental & Cross-Sectional Ops"]
+        Ops["Vectorized, Incremental & Cross-Sectional Ops"]
         Metrics["RankIC / Quantile Returns / Turnover / Correlation"]
         Derived --> PanelMem
         PanelMem --> RayonEval
@@ -116,7 +118,7 @@ flowchart TD
 
 1. **Native Rust Computational Kernel**:
    - Fortran-order $(T, N)$ contiguous memory layout maximizing CPU cache locality and SIMD vectorization;
-   - 68 vectorized operators (including $O(1)$ dual-stack Welford variance/skewness/kurtosis, monotonic deque extrema, cross-sectional ranking);
+   - Vectorized operators (including $O(1)$ dual-stack Welford variance/skewness/kurtosis, monotonic deque extrema, cross-sectional ranking);
    - Multi-expression batch evaluation parallelized via Rayon, with global subexpression ahash LRU caching.
 2. **Strongly-Typed Genetic Programming (STGP)**:
    - Type-safe node system (`Series`, `Window`, `Constant`, `Bool`), completely preventing invalid syntax and evaluation panics;
@@ -128,7 +130,7 @@ flowchart TD
    - State transition: `candidate` $\to$ `accepted` $\to$ `active` $\to$ `deprecated`;
    - Tracks cross-split (Train/Valid/Test) and multi-horizon ($h \in [1, 3, 5, 10, 20]$) performance metrics.
 5. **Purged Walk-Forward ML Synthesis**:
-   - Annual expanding and rolling retraining with strict Purge Window ($h$) and Embargo Window to eliminate label overlap leakage;
+   - Annual expanding and rolling windows with purge and embargo intervals.
    - Cross-sectional MAD winsorization and Rank-Gauss normal transformation;
    - Supports Equal Weight, Rolling ICIR, Ridge regression, and LightGBM ranking models.
 6. **Realistic Futures Execution Semantics**:
@@ -177,26 +179,6 @@ bash scripts/verify.sh --fast
 
 # Full quality gate verification (Rust Clippy, Python Pytest, Proptests, Anti-Lookahead Audit)
 bash scripts/verify.sh --all
-```
-
-### 3. Launching the Dual-Market Web Workbench Service
-
-The platform provides a single-stack **FastAPI + Uvicorn** backend and zero-build ES module frontend (`python/factorlib/frontend/`) supporting top-level market switching (`futures` / `stocks`), 5 research pages (`#/{market}/{data|lab|compare|mining|registry}`), and detached background subprocess execution for GP, DL Alpha, and ML jobs:
-
-```bash
-# 1. Build standard derived panels for Futures and A-Shares
-python scripts/build_panel.py --market futures --version v1
-python scripts/build_panel.py --market stocks --version v1
-
-# 2. Start the Web Workbench service (http://127.0.0.1:8080, OpenAPI docs at /docs)
-python scripts/run_web.py --host 127.0.0.1 --port 8080
-
-# Or via the installed CLI entrypoint / Uvicorn directly
-factorlib-web --host 0.0.0.0 --port 8080 --market stocks
-uvicorn factorlib.workbench_server:app --host 127.0.0.1 --port 8080
-
-# 3. Run in synthetic demo mode (zero local parquet files required)
-python scripts/run_web.py --synthetic --port 8080
 ```
 
 ---
@@ -297,7 +279,6 @@ Artifacts are automatically stored in `runs/pipeline_YYYYMMDD_HHMMSS/`:
 | `scripts/run_ml.py` | Purged Walk-Forward ML synthesis (supports `--recipe <id>`): `python scripts/run_ml.py --start-year 2018 --end-year 2026` |
 | `scripts/run_backtest.py` | Realistic futures backtesting: `python scripts/run_backtest.py --factor "ts_zscore(close, 20)"` |
 | `scripts/run_pipeline.py` | Unified end-to-end research pipeline: `python scripts/run_pipeline.py` |
-| `scripts/run_web.py` | Dual-market 5-page FastAPI + Uvicorn Web Workbench service: `python scripts/run_web.py --port 8080` |
 | `scripts/download_rq_stocks.py` | Downloads Ricequant A-share daily bars and metadata into `data/raw/stocks/` |
 | `scripts/backtest_volume_price_factor.py` | Single-factor (`Volume_Price_2_H5_2`) A-share backtest & FactorLab reconciliation (`--execution-simulation` optional) |
 | `scripts/backtest_multi_factors.py` | Multi-factor A-share reconciliation across 5 canonical factors (`--execution-simulation`, `--tech-trend-high-low`) |
@@ -380,7 +361,7 @@ generate_html_report(result, output_path="runs/report.html")
 
 ---
 
-## 68 High-Performance Operators Cheat Sheet
+## High-Performance Operators Cheat Sheet
 
 | Category | Count | Operators & Signatures |
 |---|:---:|---|
@@ -400,7 +381,7 @@ generate_html_report(result, output_path="runs/report.html")
 2. **Execution Price**: Execution strictly uses the opening 30-minute volume-weighted average price at Day $T+1$:
    $$\text{VWAP}_{T+1} = \frac{\sum_{t=1}^{30} (\text{close}_t \times \text{volume}_t)}{\sum_{t=1}^{30} \text{volume}_t}$$
 3. **Contract Rollover**: Follows `rule=3` (excluding delivery month illiquidity). Closing old contract and opening new contract are processed independently with bilateral commission and slippage.
-4. **Purged Walk-Forward ML**: Strict Purge Window ($h$) between training and validation sets prevents overlapping return label leakage.
+4. **Purged Walk-Forward ML** — Allow at least h trading days and verify that every training target has matured before the next model freeze.
 5. **Mark-to-Market Accounting Identity**:
    $$\text{Cash}_d + \sum_{i=1}^N (\text{lots}_{i,d} \times \text{settle}_{i,d} \times \text{Multiplier}_i) == \text{Equity}_d$$
 
@@ -416,7 +397,7 @@ FactorLibrary/
 │   ├── ml/                       # Purged Walk-Forward machine learning synthesis
 │   └── markets/                  # Market adapters (futures ETL, stocks adapter & StockPanelLoader)
 ├── rust/factorlib_core/          # Native Rust calculation engine
-│   ├── src/ops/                  # 68 vectorized and incremental operators
+│   ├── src/ops/                  # Vectorized and incremental operators
 │   ├── src/expr/                 # AST parser, static typecheck, canonicalization, LRU cache
 │   ├── src/metrics/              # Fast metrics (RankIC, quantile returns, turnover, correlation)
 │   └── src/backtest/             # Futures realistic discrete execution state machine
@@ -433,14 +414,14 @@ FactorLibrary/
 
 Chinese A-share stock evaluation, PyTorch 1d DL Alpha, and cross-platform FactorLab MCP reconciliation are fully integrated under the unified `MarketProfile` architecture:
 - **A-Share Profile & Rust Execution Kernel (`StocksProfile`, `rust/factorlib_core/src/backtest/stocks.rs`)**: 1 lot = 100 shares, multiplier 1.0, zero leverage, asymmetric stamp duty on sells, T+1 settlement lock, and `can_buy_mask` / `can_sell_mask` limit-up/limit-down blocking;
-- **Full-Market Stock Panel (`StockPanelLoader` & `data/derived/stocks/v1`)**: Reshapes 5,323 A-shares (`2015-11-02 ~ 2024-12-31`, 2,231 trading days with a 42-day warmup buffer and 2,185 formal evaluation days in `2016-01-04 ~ 2024-12-31`) into Fortran-order matrices with zero-leak `apply_postprocess_pipeline` enforcement;
+- **A-share data** — The `stocks/rq` research panel and `stocks/barra` execution panel use separate clocks. Signals cross the two grids through `SignalBridge`.
 - **PyTorch 1d DL Alpha & 3-Gate Admission (`factorlib.dl`, `rust/factorlib_core/src/metrics/spanning.rs`)**: Supports `Gated-MLP`, `GRU`, `1D-TCN`, and `Spatio-Temporal Attention` ($O(N \cdot M)$ Market-Guided Routing for A-shares) with Purged Walk-Forward seed bagging, `.npz` OOS materialization, and 3-gate admission auditing (Corr < 0.60, Rust MGS2 Spanning orthogonal residual $t$-stat, and Layer-2 Walk-Forward synthesis ablation $\Delta\text{Sharpe}$);
-- **Verified Web & CLI Benchmark (`Volume_Price_2_H5_2`)**: Pre-loaded in the Web Workbench (`#/stocks/lab` & `#/stocks/compare`) and verified against FactorLab MCP (`bt_bb3a04da6b20456ab444dcb7e5450949`, `2016-01-04 ~ 2024-12-31`, 2,185 days: `1d RankIC = 0.0343 (open_adj) / 0.0416 (vwap_adj) vs 0.0431 (MCP vwap30)`, `5d RankIC = 0.0618 vs 0.0659`, `G10 Annual Excess = +11.97%`, `Excess Sharpe = 1.34`).
+- **FactorLab reference** — Use `Volume_Price_2_H5_2` to check operator and postprocessing parity. Historical performance figures use different price clocks.
 
 ---
 
 ## License & Contribution
 
-- Licensed under the [MIT License](LICENSE).
+- Licensed under the MIT License.
 - Pre-commit verification gate: `bash scripts/verify.sh --all`.
 - Git commit message format: `<type>(<scope>): <subject>` (e.g. `feat(factor): add cross-sectional RankIC operator`).

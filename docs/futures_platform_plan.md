@@ -1,7 +1,7 @@
-# FactorLibrary 期货因子挖掘平台：详细改造与工程实施技术白皮书
+# FactorLibrary 期货因子挖掘平台技术白皮书
 
-> **版本**：v2.0（2026-10-24 详尽技术设计与全周期工程实施竣工版）  
-> **实施状态**：**全部研发阶段（P0 ~ P7）100% 高质量竣工验收交付，全量门禁认证通过**  
+> **文档定位**　保留 v2 期货设计、双市场接口与历史工程记录。第 1–14 章中的目录、签名与参数是设计快照。当前用法见 [README](../README.md) 与 [股票手册](stocks_user_guide.md)。
+> **执行依据**　全仓重构与匿名因子研究仅按 [v3.1 执行计划](../quantenv_factorlibrary_fusion_blueprint.md) 审核。Phase 0 已完成，后续能力以逐节点验收为准。
 > **核心目标**：将现有的 pyrust-bt 事件驱动回测原型重构为**工业级面向中国商品与股指期货的量化因子挖掘与回测平台**。  
 > **技术主线**：**高频数据降采样与微结构特征提取 → 文本 DSL 算子表达式 → 强类型遗传规划（STGP）批量因子挖掘 → 因子库去相关与生命周期管理 → Purged Walk-Forward 机器学习多因子合成 → 严密防未来函数与期货实盘交易语义回测**。  
 > **架构原则**：单仓库单内核，实现「市场无关计算内核（Core）」与「市场适配层（MarketAdapter）」的绝对解耦。第一期专注期货完整闭环，为后续 A 股股票数据与因子接入保留规范接口。
@@ -24,10 +24,10 @@
 12. [期货实盘口径组合构建与向量化回测状态机](#12-期货实盘口径组合构建与向量化回测状态机)
 13. [生产级配置文件完整规范](#13-生产级配置文件完整规范)
 14. [全模块 API 接口蓝图与类结构设计](#14-全模块-api-接口蓝图与类结构设计)
-15. [分阶段实施路线图与文件级执行清单](#15-分阶段实施路线图与文件级执行清单)
+15. [当前重构边界](#15-当前重构边界)
 16. [风险审计矩阵与测试验证策略](#16-风险审计矩阵与测试验证策略)
-17. [后续 A 股股票市场接入规范说明](#17-后续-a-股股票市场接入规范说明)
-18. [双市场闭环演进附录（第 22–26 章：ES 统一工作台、1d DL、A 股闭环与期货六阶闭环 M1–M5）](#26-期货六阶闭环与双市场统一-es-模块工作台升级-m1--m5)
+17. [A 股双源面板](#17-a-股双源面板)
+18. [双市场补充说明](#双市场补充说明)
 
 ---
 
@@ -784,7 +784,7 @@ gantt
     样本外预测 Year 2019    :active, b5, 2019-01-01, 2019-12-31
 ```
 
-- **Purge 机制**：每个训练集的最末尾日期，必须向前剔除 $h$ 个交易日。因为第 $T$ 日计算标签 $y_T^{(h)}$ 包含了未来 $h$ 天价格，若不剔除将造成严重前瞻偏差。
+- **Purge 机制**　训练和验证末尾至少剔除 h 个交易日，并按实际交易日历检查每个标签在下一阶段冻结前已完全实现。
 - **Embargo 机制**：当验证集位于训练集之后时，在验证集起始端追加 $h$ 天的静默观察期。
 
 ### 11.3 核心预测模型体系
@@ -1043,7 +1043,7 @@ walk_forward:
   end_predict_year: 2026
   train_window: "expanding"       # expanding: 扩展窗口; rolling: 固定滚动
   min_train_years: 5
-  purge_window: 5                 # 必须与标签期数一致 (h=5)
+  purge_window: 5                 # 至少覆盖标签期数并核对成熟日
   validation_size_days: 252       # 早停验证集取最后 1 年
 
 # LightGBM 超参数
@@ -1170,96 +1170,9 @@ class FactorRegistry:
 
 ---
 
-## 15. 分阶段实施路线图与文件级执行清单
+## 15. 当前重构边界
 
-每个阶段设置明确的前置条件、产出工件与量化验收测试指标，按工序严格推进：
-
-```mermaid
-gantt
-    title 工程改造分阶段实施排期规划 (工期预估 5-7 周)
-    dateFormat YYYY-MM-DD
-    section P0 准备与审计
-    Git 整理与工具链安装      :active, p0_1, 2026-10-17, 2d
-    原始数据全量自动审计      :p0_2, after p0_1, 1d
-    section P1 数据管道 ETL
-    数据清洗与微观特征提取    :p1_1, after p0_2, 3d
-    研究面板 v1 构建与对齐    :p1_2, after p1_1, 2d
-    section P2 Rust 核心内核
-    宽矩阵与 50+ 算子实现     :p2_1, after p1_2, 4d
-    DSL 解析器与批并行求值    :p2_2, after p2_1, 3d
-    section P3 指标库与种子因子
-    截面指标计算与对账        :p3_1, after p2_2, 2d
-    SQLite 因子库与种子因子   :p3_2, after p3_1, 2d
-    section P4 遗传规划 STGP
-    STGP 变异交叉与演化循环   :p4_1, after p3_2, 4d
-    准入管线与多岛迁移        :p4_2, after p4_1, 2d
-    section P5 机器学习合成
-    Walk-Forward 切分与 LightGBM :p5_1, after p4_2, 4d
-    section P6 期货实盘回测
-    手数离散化与逐日盯市引擎  :p6_1, after p3_2, 4d
-    section P7 验收与文档
-    全流程串通测试与报告交付  :p7_1, after p5_1, 3d
-```
-
-### P0：仓库卫生、开发环境配置与数据深度审计（1–2 天）
-- [x] **代码库卫生整理**：
-  - 更新并固化 `.gitignore`，严防 `exports/`, `data/`, `runs/`, `target/` 误入版本控制。
-  - 创建初始基线 commit。
-  - 将所有原有的代码安全迁移至 `legacy/` 目录。
-- [x] **工具链安装**：
-  - 安装 Rustup（Stable 工具链）与 `cargo`。
-  - 安装 `uv`，创建标准虚拟环境并锁定 `pyproject.toml`。
-- [x] **数据自检脚本**（`scripts/audit_data.py`）：
-  - 遍历 12.7GB Parquet 文件，验证字段类型、极端异常值、空值率。
-  - 输出 `data/derived/futures/audit_report.md`，对确认项给出确凿数字。
-
-### P1：期货 ETL 管道与标准化研究面板构建（4–6 天）
-- [x] 实现 `etl/dominant.py`：构建严密的 rule=3, rank=1 主力映射表，精准记录换月日与新旧合约。
-- [x] 实现 `etl/exec_price.py`：流式解析 `bar_1m`，计算各品种每日开盘前 30m 的真实 VWAP。
-- [x] 实现 `etl/minute_features.py`：高性能流式聚合日内 10 项微观结构特征。
-- [x] 实现 `etl/aux_*.py`：清洗展期收益率、仓单库存变动率、龙虎榜会员净多头占比。
-- [x] 实现 `etl/build.py`：多表关联，组装长表 `panel_daily.parquet`，生成 `fields.json` 字段规格书。
-- [x] **验收测试**：执行“未来扰动测试（Perturbation Test）”——篡改 $T$ 日之后原始文件，校验生成的 $T$ 日面板特征完全不变。
-
-### P2：Rust 计算内核开发（factorlib_core）（5–7 天）
-- [x] 实现 `panel.rs`：构建列优先 Fortran 矩阵容器与多线程借用机制。
-- [x] 实现 `ops/{elem, ts, cs}.rs`：实现 50+ 个基本算子，时序算子全量采用增量或单调队列算法。
-- [x] 实现 `expr/{lexer, parser, ast, typecheck, canon, eval}.rs`：完整的 DSL 递归下降语法解析与代数规范化去重。
-- [x] 实现 `expr/cache.rs`：基于 `ahash` 的全局子表达式 LRU 缓存系统。
-- [x] 实现 `py.rs`：使用 PyO3 包装暴露 `Engine`，彻底释放 Python GIL。
-- [x] **验收测试**：编写 `proptest` 性质测试，对比纯 NumPy 实现（`ops_ref.py`），50+ 算子在随机矩阵（含大量 NaN）上误差必须 $< 10^{-9}$；压测吞吐量达 1000 表达式/秒。
-
-### P3：评估指标库、SQLite 因子注册表与种子因子验证（3–4 天）
-- [x] 实现 `metrics/{ic, quantile, turnover, corr}.rs`：Rust 原生高速指标库。
-- [x] 实现 `factorlib/core/registry.py`：创建 `factors.sqlite` 数据库与增删查改 ORM。
-- [x] 录入经典经典文献种子因子（动量、展期收益率、仓单时序变化、会员净多变动）。
-- [x] **验收测试**：验证种子因子在 2011–2018 训练集的 RankIC 统计方向与学术界共识完全一致。
-
-### P4：强类型遗传规划（STGP）批量挖掘引擎（5–7 天）
-- [x] 实现 `gp/primitives.py` 与 `gp/generate.py`：强类型原语集与 Ramped Half-and-Half 生成器。
-- [x] 实现 `gp/variation.py`：强类型约束下的交叉、变异、提升算子。
-- [x] 实现 `gp/islands.py`：多岛环形拓扑迁移控制器。
-- [x] 实现 `gp/admission.py`：自动五步准入决策器。
-- [x] 编写 `scripts/run_gp.py` 挖掘脚本，自动记录实验轨迹到 `runs/`。
-- [x] **验收测试**：固定种子可 100% 稳定复现结果；1000 个体 × 50 代在单机 10 分钟内完成；成功挖掘出进入库中的候选因子。
-
-### P5：Walk-Forward 机器学习多因子合成（4–5 天）
-- [x] 实现 `ml/splits.py`：支持 Purge & Embargo 的扩展窗口切分器。
-- [x] 实现 `ml/dataset.py`：特征截面 MAD 截断与 Rank Gauss 高斯化转换。
-- [x] 实现 `ml/models/{linear, lgbm}.py`：封装基线加权与 LightGBM 学习模型。
-- [x] 编写 `scripts/run_ml.py`：生成样本外多因子预测矩阵 `pred_panel.parquet`。
-- [x] **验收测试**：严格验证时序边界，无任何未来数据泄漏；LightGBM 样本外 RankIC 显著优于等权基线。
-
-### P6：期货实盘语义组合构建与向量化回测（4–6 天）
-- [x] 实现 `factorlib/core/portfolio.py`：波动率倒数平价、Ledoit-Wolf 收缩协方差、调仓缓冲带。
-- [x] 实现 `backtest/futures.rs`：整数手数转换、涨跌停阻断、换月双边成本、逐日盯市净值计算。
-- [x] 实现 `factorlib/core/report.py`：输出交互式 HTML 净值回撤、换手、交易成本拆解瀑布图。
-- [x] **验收测试**：执行手工推演小样本（包含涨跌停和换月），逐日核验 $\Delta E_d == \Delta \text{PnL}$ 绝对一致。
-
-### P7：整体验收与股票扩展接口固化（2–3 天）
-- [x] 编写端到端一键执行流水线测试 (`tests/python/test_e2e_pipeline.py`) 与全流程串通执行脚本 (`scripts/run_pipeline.py`)。
-- [x] 实现 `markets/stocks/adapter.py` 抽象规范固化、A 股交易规则与单元测试 (`tests/python/test_stocks_adapter.py`)。
-- [x] 整理项目全景文档、API Reference (`docs/api_reference.md`) 与 README，全量门禁认证通过，交付用户验收。
+期货和股票共用计算内核、因子表达式、评估与运行追踪。期货保留主力映射、换月分腿、结算、保证金、CTA 与独立账本。股票侧的单期优化器调整不改变期货优化模式。跨市场配置下沉、逐日撮合、统一 CLI 和类型门禁的实施顺序以 [v3.1](../quantenv_factorlibrary_fusion_blueprint.md) 为准。
 
 ---
 
@@ -1299,51 +1212,11 @@ graph BT
 
 ---
 
-## 17. 后续 A 股股票市场接入规范说明
+## 17. A 股双源面板
 
-为确保第一期期货平台完工后，无缝接入 A 股股票量化因子研究，系统在 `core` 内核与 `MarketAdapter` 抽象协议中做好了全方位预留：
+rq 存放研究特征，Barra 存放风险与执行数据。交易日与证券键在运行期投影。课程包单独存放，使用范围见融合计划。当前默认回测基准、分组掩码与持仓递推限制见[审计记录](quantenv_fusion_blueprint_audit.md)。
 
-### 17.1 股票与期货的核心差异与适配方案
-
-| 市场特性 | 商品/股指期货（第一期实施） | A 股股票市场（第二期无缝接入） | MarketAdapter 统一抽象策略 |
-|---|---|---|---|
-| **标的存续周期** | 存在到期日与换月展期，需连续拼接 | 长期存续（除退市外），代码固定 | 适配器统一输出规整的面板矩阵，内核不感知换月细节 |
-| **复权逻辑** | 比例后复权（基于换月收盘比） | 除权除息（送转股、分红派息除权因子） | 适配器内部完成复权清洗，向内核统一暴露 `*_adj` 字段 |
-| **交易机制** | $T+0$ 交易，双向多空对冲自由 | $T+1$ 交易机制，通常仅支持单向做多 | 适配器在 `tradable_mask` 与 `backtest` 中施加卖出可用头寸约束 |
-| **涨跌停规则** | 各品种浮动（4%~10%不等），单边市 | 主板 10%，创业/科创 20%，ST 5% | 适配器提供 `limit_locked` 掩码阻止不合规买卖 |
-| **最小交易单位** | 1 手（合约乘数根据品种 1~300 不等） | 1 手固定等于 100 股（卖出零股除外） | `contract_spec` 统一输出乘数矩阵 |
-| **交易税费** | 交易所手续费（平今差异）+ 跳数滑点 | 券商佣金 + 过户费 + 卖出单向印花税 | `CostModel` 协议统一支持多维非对称税费计算 |
-| **行业与市值** | 5~6 个工业板块，品种少，通常不强求中性化 | 申万 31 个一级行业，强烈的行业/市值偏好 | 启用 Rust 内核中预留的 `group_rank` 与 `cs_neutralize` |
-| **数据吞吐规模** | 约 80 品种 $\times$ 4000 天（矩阵极小） | 约 5000 只股票 $\times$ 4000 天（矩阵约 160MB） | Rust 内核列优先内存天然支持横向拓展，内存依然轻松常驻 |
-
-### 17.2 适配器实现蓝图骨架（`markets/stocks/adapter.py`）
-
-```python
-from factorlib.markets.base import MarketAdapter, ContractSpec, CostModel
-from factorlib.core.panel import Panel
-import numpy as np
-
-class StockMarketAdapter(MarketAdapter):
-    name = "stocks"
-
-    def calendar(self) -> np.ndarray:
-        # 读取 A 股交易日历 (剔除周末与法定节假日)
-        raise NotImplementedError("Stock market will be implemented in Phase 2.")
-
-    def universe_mask(self, panel: Panel) -> np.ndarray:
-        # A 股特有品种池过滤: 剔除 ST、*ST、上市不足 180 天次新股、停牌股
-        raise NotImplementedError("Stock market will be implemented in Phase 2.")
-
-    def contract_spec(self) -> ContractSpec:
-        # 1手 = 100股, 乘数恒为 1.0
-        return ContractSpec(multiplier=1.0, lot_size=100)
-
-    def cost_model(self) -> CostModel:
-        # 买入: 佣金万分之 1; 卖出: 佣金万分之 1 + 印花税千分之 1
-        ...
-```
-
-### 17.3 米筐 RQData 股票原始日频仓库与整年断点续传规范（Phase 2 数据底座）
+### 17.1 米筐股票原始日频仓库与整年断点续传
 
 - **隔离环境与密钥安全**：通过独立虚拟环境 `.venv-rqsdk` 安装 `rqdatac`（开启 Zstandard 传输压缩与 `enable_bjse=True` 北交所覆盖），许可证密钥隔离存储于本地受限权限 `.env`（严禁入库）。
 - **防幸存者偏差与省流落盘（`scripts/download_rq_stocks.py` -> `data/raw/stocks/`）**：
@@ -1351,22 +1224,7 @@ class StockMarketAdapter(MarketAdapter):
   - 按自然年正向（`2010 -> 2026`）原子打包 `bar_1d`（`adjust_type='none'` 原始日线）、`trade_status`（逐日真实 ST 与停牌掩码）、`daily_basic`（换手率、总市值、流通市值、PE/PB/PS）、`industry_sw`（申万 2021 一/二/三级历史月度截面）及 `index_weights`（沪深300/中证500/中证1000历史成分权重）；
   - 内置 `get_quota()` 实测单股单日流量哨兵，当日剩余配额不足下一完整自然年时主动在上一整年年末安全停机，并通过 `_state/{export_tasks.json, watermarks.json}` 支持次日一键断点续传。
 
-### 17.4 A 股研究面板标准化加载器与分方向执行模拟（`markets/stocks/panel_loader.py`）
-
-- **全市场标准截面构建（[`StockPanelLoader`](file:///home/cr9294/repos/FactorLibrary/python/factorlib/markets/stocks/panel_loader.py#L222)）**：从 `data/raw/stocks/` 构建 `(T, N)` Fortran 列优先面板，标准化生成 `BaseUnivMask`（剔除 ST/`*ST`、停牌及非存续期）、双向 `LimitMask`（收盘涨跌停与一字板置 `NaN`）、自然日 `listed_days` 与申万一级行业 `sector`，并在 [`StockPanelData.to_panel()`](file:///home/cr9294/repos/FactorLibrary/python/factorlib/markets/stocks/panel_loader.py#L75) 中兼容暴露 `listed_days`/`sector`/`limit_mask` 别名，确保股票对账脚本直接复用 `core/probe.py` 的 `apply_postprocess_pipeline` 消除 `decay`/`emadecay` 后掩码渗漏。
-- **同钟基准对齐与分方向涨跌停执行约束（[`compute_forward_returns`](file:///home/cr9294/repos/FactorLibrary/python/factorlib/markets/stocks/panel_loader.py#L98)）**：
-  - `open_adj` 主口径与 `000985.XSHG` 开盘基准 `bench_fwd_open_1` 同钟对齐 `[T+1, T+1+h]`；`vwap_adj` 对照口径在缺乏指数日内均价时配对 `bench_fwd_close_1` 并显式提示跨时钟追踪误差。
-  - 当开启 `execution_simulation=True` 时，采用分方向布尔掩码 `can_buy_mask`（仅在 $T+1$ 拦截开盘涨停、一字涨停、停牌或零成交）与 `can_sell_mask`（仅拦截收盘跌停、一字跌停、停牌或零成交）：一方面避免误删退出日 $T+1+h$ 涨停盈利标的（消除右删失偏差），另一方面若 $T+1+h$ 遇跌停或停牌无法平仓，通过向量化后向索引顺延至首个 `can_sell_mask=True` 的可卖出交易日结算真实平仓回报。
-
----
-
-## 结语
-
-本技术白皮书已完成所有细节设计，涵盖从底层内存布局、数学公式、DSL 语法规范、演化算法、机器学习集成到期货实盘记账状态机的每一个工程切面。所有设计均严格遵从“单向数据流、无未来函数、生产级防过拟合、零拷贝高并发”原则。
-
-后续工作可以在不改动既定架构的前提下，按照第 15 节的任务清单直接推进代码实现。
-
----
+## 双市场补充说明
 
 ## 18. FactorLab 6 阶段因子研发工作流与 12 算子声明式后处理扩展
 
@@ -1387,37 +1245,17 @@ class StockMarketAdapter(MarketAdapter):
 
 ---
 
-## 19. 现代化 6 阶段量化因子研发 Web 工作台与可视化系统
-
-为将后端的 6 阶段全生命周期能力转化为直观高效的投研生产力，平台构建了零构建依赖的现代量化因子单页工作台（SPA）：
-
-1. **核心服务与 API 架构 (`core/workbench.py` & `factorlib/workbench_server.py` / `scripts/run_web.py`)**：
-   - `FactorWorkbenchService` 统一抽象面板加载（真实面板与合成演示面板动态切换）、目录检索、实时探针、双层回测、不可变版本锁定及流水线调度；
-   - 具备零外部 Web 框架依赖的标准多线程 HTTP 服务端，开箱即用托管内置于 Wheel 的静态前端与 RESTful API（安装发行包后可通过 `factorlib-web` 启动）。
-2. **6 阶段因子 IDE (`python/factorlib/frontend/{index.html,styles.css,app.js}`)**：
-   - 目录检索抽屉（Stage 0/1）支持按分类筛选并快捷插入编辑器；
-   - 双模态编辑器（Stage 2）支持 DSL 表达式与 Python `def compute(context):` 因果代码，集成 12 算子声明式后处理可视化编排器；
-   - 实时静态探针面板（Stage 3）毫秒级推导 4 级预热天数、显隐式依赖树与阶段顺序违规告警。
-3. **双层回测与归因深度看板 (Layer 1 v4 + Layer 2 MTM)**：
-   - Layer 1 Schema v4：五分组复利净值折线图、累计 4 类 IC 与多头超额曲线图、6 大期货风格暴露水平归因图表及分年度明细表；
-   - Layer 2 实盘 MTM：净值回撤联动图、交易摩擦损耗瀑布图（毛盈亏 $\to$ 佣金 $\to$ 滑点 $\to$ 换月展期 $\to$ 净盈亏）、月度收益热力表与极端交易日明细。
-4. **SQLite 因子资产与版本中心**：
-   - 集中展示因子的全周期生命周期状态（`candidate -> accepted -> active -> deprecated`）；
-   - 提供不可变历史版本快照抽屉，支持随时载入任意历史版本。
-
----
-
-## 20. 市场抽象 (`MarketProfile`) 与股票持仓级回测语义 (M1)
+## 19. 市场抽象 (`MarketProfile`) 与股票持仓级回测语义
 
 为消除核心计算层对期货市场的隐式硬编码耦合与双市场 T+1 标签逻辑重复，平台在 M1 阶段完成了多市场架构隔离与 A 股持仓级回测内核建设：
 
-### 20.1 市场抽象 (`MarketProfile` 与核心层解耦)
+### 19.1 市场抽象 (`MarketProfile` 与核心层解耦)
 
 1. **`MarketProfile` 协议与注册中心 (`markets/profile.py`, `markets/registry.py`)**：
    - 定义不可变 `ExecutionRules`（`t_plus_one`, `allow_short`, `lot_size`, `price_limit_aware`, `entry_window`, `price_basis`）、`ResearchPaths`、`PanelSpec`、`CostModelSpec` 与 `Backtester` 协议；
    - `PROFILES` 注册中心通过 `get_profile("futures" | "stocks")` 统一提供各市场实现（`FuturesProfile` 与 `StocksProfile`）。
 2. **`core/` 零市场依赖边界 (`tests/python/test_import_boundaries.py`)**：
-   - `core/panel.py`：`Panel.load(path, aux_field_names=...)` 由所属 `MarketProfile` 传入辅助字段集（缺省回退读取 `fields.json` 与通用集合），彻底移除对 `markets.futures` 的导入；
+   - 当前优先读取显式辅助字段集合或 fields.json。默认期货字段的迁出列入 v3.1 的 3A 节点。
    - `core/backtest.py`：`BacktestResult` 扩展 `extras: dict[str, Any]`（承载股票 `tax`、`blocked_orders`、基准收益序列等市场扩展输出），`run_backtest(panel, weights, config, profile)` 仅作分发，期货实现迁至 `markets/futures/backtest.py`；
    - `core/styles.py` / `core/portfolio.py`：仅保留通用风格暴露归因与通用截断/缓冲带原语；期货 `compute_futures_styles` 与 `LedoitWolf` 协方差定标分别迁入 `markets/futures/{styles,portfolio}.py`，股票新增 `markets/stocks/{styles,portfolio}.py`（分位等权多头、可选申万行业中性、个股上限与换手缓冲带，**不使用全协方差矩阵**）。
 3. **统一 Rust T+1 标签内核 (`rust/factorlib_core/src/labels.rs`)**：
@@ -1425,10 +1263,10 @@ class StockMarketAdapter(MarketAdapter):
    - 所有跨 FFI 导出的标签矩阵严格调用 `make_nonwriteable()` 锁定只读，并在 `ops_ref.py` 与 `proptest_ops.rs` 完成高精度与因果性验证；
    - `StockPanelData.to_panel()` 写入标准 `Panel.labels`（`y_1, y_2, y_5, y_10` 等），并将基准前向收益 `bench_fwd_*`、原始价格与涨跌停/停牌/ST 掩码物理隔离至 `Panel.aux_fields`。
 
-### 20.2 股票回测语义 (`rust/factorlib_core/src/backtest/stocks.rs`)
+### 19.2 股票回测语义 (`rust/factorlib_core/src/backtest/stocks.rs`)
 
 1. **执行与持仓约束**：
-   - **执行价**：按 `entry_window` 与 `price_basis` 选取 `T+1` 日开盘价（`open_adj` / `open_raw`）或 `vwap_adj`；
+   - **执行价**　正式 A 股使用 T+1 日早盘 30 分钟复权 VWAP。开盘和全天均价仅作独立诊断。
    - **整手与零股**：买入向下取整为 `lot_size = 100` 股整数倍；全额清仓卖出允许零股；
    - **T+1 交收**：当日买入股份次日方可卖出；
    - **涨跌停与停牌**：通过 `can_buy_mask` / `can_sell_mask` 阻断不可成交订单并记录每日 `blocked_orders`；停牌期间禁止买卖且持仓严格按最后有效收盘价盯市；
@@ -1443,13 +1281,13 @@ class StockMarketAdapter(MarketAdapter):
 
 ---
 
-## 21. 混合投研控制面与 1m 扩展层契约 (Phase 1)
+## 20. 混合投研控制面与 1m 扩展层契约
 
-依据 `docs/superpowers/specs/2026-11-14-hybrid-research-and-dl-alpha-design.md` 第一阶段规划，平台完成了共享控制面、双市场隔离与 `1m` 扩展特征包挂载底座构建：
+共享运行记录、不可变配方与扩展特征包继续供本地脚本和 Python 包使用。
 
-### 21.1 SQLite WAL 控制面与契约扩展 (`core/registry.py`)
+### 20.1 SQLite WAL 控制面与契约扩展 (`core/registry.py`)
 
-1. **并发与持久性**：`FactorRegistry` 所有连接统一强制开启 `PRAGMA journal_mode = WAL`、`PRAGMA synchronous = NORMAL` 与 `PRAGMA busy_timeout = 5000`，支撑 Web 轻量交互与 CLI 重计算进程并发读写。
+1. **并发与持久性**　FactorRegistry 使用 SQLite WAL。RunTracker 继续维护心跳、进度、日志及运行状态。
 2. **双市场隔离与幂等迁移**：
    - `factor` 与 `experiment_run` 表增加 `market` 字段（`futures` | `stocks`），`factor` 唯一键升级为 `(market, canon_hash)`；
    - `_init_db()` 对旧版单市场 `factors.sqlite` 自动备份（`*.bak.<ts>`）并在事务内无损重建迁移至 `PRAGMA user_version = 2`。
@@ -1460,7 +1298,7 @@ class StockMarketAdapter(MarketAdapter):
    - `factor_type` 与 `source` 扩展支持 `dl_alpha`（`experiment_run.kind` 扩展 `dl`，`status` 扩展 `queued`/`cancelled`）；
    - `register_dl_alpha()` 统一将样本外 `(T, N)` 矩阵落盘至 `materialized/<market>/`、登记 `candidate` 因子并锁定初始不可变版本；`FactorDefinition` / `probe_factor` / `evaluate_factor_definition` / `WalkForwardPipeline.from_registry` 全面打通 `dl_alpha` 同构后处理与多因子合成。
 
-### 21.2 1m 扩展特征包挂载与双市场 CLI `--recipe` 闭环
+### 20.2 1m 扩展特征包挂载与双市场 CLI `--recipe` 闭环
 
 1. **扩展包契约 (`core/extensions.py`, `core/panel.py`)**：
    - 扩展包目录包含 `pack.json` 与 `features.parquet`，强制声明 `lag_days >= 0` 与 `asof_rule`（`T_close` | `T+1_open`），未声明者拒绝解析；`kind="intraday_tensor"` 预留为远期多模态接口；
@@ -1474,26 +1312,9 @@ class StockMarketAdapter(MarketAdapter):
 
 ---
 
-## 22. Web 分市场工作区与异步闭环改造 (Phase 2)
+## 21. `1d` DL Alpha 研发管线与正交审计
 
-依据 `docs/superpowers/specs/2026-11-14-hybrid-research-and-dl-alpha-design.md` 第二阶段与架构计划 M5.3 / M7 规范，平台完成以下单栈服务端、双市场前端工作区与异步审核闭环改造：
-
-1. **FastAPI 单栈服务端与市场路由隔离 (`factorlib/workbench_server.py`, `core/workbench.py`, `core/synthetic.py`)**：
-   - 将 `fastapi` 与 `uvicorn` 正式纳入 `pyproject.toml` 必选依赖并锁定 `uv.lock`，移除旧标准库 `ThreadingHTTPServer` 分支；
-   - 所有 REST 接口统一迁移至 `/api/{market}/...`（`futures` | `stocks`），旧阻塞式 `/api/pipeline/run` 按 M5.3 返回 HTTP `410 Gone` 并指引至异步 `POST /api/{market}/runs`；
-   - `FactorWorkbenchService` 实现按市场惰性加载与隔离缓存（A 股面板缺省提供 `create_synthetic_stocks_panel()` 并支持按需切换 `data/raw/stocks` 真实数据）。
-2. **零构建 ES 模块化分市场工作区 (`python/factorlib/frontend/`)**：
-   - 彻底去除外部 CDN 依赖，基于原生 CSS 变量（`--mk` 期货蓝 / A 股红）与 `<script type="module">` 拆分为 `main.js`、`api.js`、`state.js`、`router.js`、`components/charts.js` 与 `pages/{data,lab,compare,mining,registry}.js`；
-   - 落地顶层市场域切换器与域内 5 大页面：`#/futures|stocks/data`（体检 + `1d` 真实 K 线/组合 + `1m` 扩展包挂载 + `FeatureSet` 编辑器）、`.../lab`（Catalog + 双模态 + 后处理链 + 实时探针）、`.../compare`（单因子双层诊断 + 2~6 因子严格交集 A/B 对比）、`.../mining`（配方冻结 + 独立后台子进程派发 + 实时心跳/日志抽屉）、`.../registry`（`candidate` 队列 + 批量三关准入审计 + 晋升/驳回）。
-3. **后台独立子进程闭环与三关准入审计 (`scripts/run_dl.py`, `core/admission_audit.py`)**：
-   - `POST /api/{market}/runs` 以 `start_new_session=True` 派生独立后台进程执行 `run_gp.py` / `run_ml.py` / `run_dl.py`（Phase 2 Purged Walk-Forward 基线预览），立即返回 `run_id` 与 `pid`，支持刷新恢复、日志尾行查看与 `SIGTERM` 中止；
-   - 新增 `core/admission_audit.py`，打通候选因子三关准入审计（关 1 Rust `cross_correlation` 去重 + 关 2 Spanning 截面正交残差 + 关 3 因果 Ridge 合成消融 `ΔSharpe`）与多因子 A/B 对比（Rust `factor_correlation_matrix`）。
-
----
-
-## 23. `1d` DL Alpha 研发管线与正交审计 (Phase 3)
-
-依据 `docs/superpowers/specs/2026-11-14-hybrid-research-and-dl-alpha-design.md` 第 5 节与架构计划 M8 规范，平台完成基于 PyTorch + Rust 内核的双市场 `1d` DL Alpha 训练与增量准入体系：
+以下为现有通用 DL 研究能力。匿名因子实验只采用 v3.1 的模型清单。
 
 1. **双市场统一 `1d` 时序 Dataset 与防泄漏预处理器 (`factorlib.dl.dataset`)**：
    - **特征隔离与按需扩展**：从 `FeatureSet` 白名单抽取 `panel.fields`（自动兼容通过 `core/extensions.py` 按需挂载的 `1m` 日频扩展包特征），物理禁止读取 `aux_fields` 与 `labels`；对只读矩阵拷贝后再转入 PyTorch 张量，杜绝内存篡改与 `non-writable` 警告；
@@ -1511,36 +1332,7 @@ class StockMarketAdapter(MarketAdapter):
 
 ---
 
-## 24. Web 上线审查、原型细节补齐与 FactorLab MCP 跨平台对账闭环
-
-围绕 `docs/web_ui/prototype.html` 与 `docs/superpowers/specs/2026-11-14-hybrid-research-and-dl-alpha-design.md` 的上线验收，平台完成以下精度对齐、性能优化与冗余清理：
-
-1. **A 股派生面板 (`stocks/v1`) 与 `StockPanelLoader` 零差异对齐 (`core/panel.py`, `markets/stocks/panel_loader.py`)**：
-   - `compute_limit_mask()` 补齐 A 股停牌 (`is_suspended`)、收盘封死涨跌停 (`limit_up`/`limit_down`) 及一字板阻断掩码还原逻辑，确保 `Panel.load("data/derived/stocks/v1")` 与原始 `StockPanelLoader.load()` 在 `trdMask` 后处理阶段 100% 一致；
-   - `Panel.load()` 采用 Polars 稠密秩索引向量化填充与数值型 `sector` 直通拷贝，避免将浮点 `NaN` 误编码为字符串类别；同时 `Panel.to_rust_engine()` 引入基于字段/掩码状态指纹的 `Engine` 实例缓存；
-   - `build_stock_panel()` 保持 `base_univ_mask` 与 `StockPanelLoader.load()` 一致（剔除停牌、ST 与存续期外标的），将次新股阈值 (`120d`/`60d`) 交由后处理 `dropNewStock` 在时序滚动算子预热后执行；全周期 `data/derived/stocks/v1` 覆盖 `2015-11-01 ~ 2024-12-31`（`2231` 交易日 $\times$ `5323` 只 A 股，`2015-11~12` 为 42 日预热缓冲区，正式统计区间 `2016-01-04 ~ 2024-12-31` 共 `2185` 交易日）。
-2. **原型 UI 细节补齐与 FactorLab MCP 线上基准同屏对账 (`core/workbench.py`, `frontend/pages/{lab,compare}.js`)**：
-   - P2 单因子实验室探针 (`POST /api/{market}/probe`) 新增尾部窗口快速求值，输出求值耗时 (`elapsed_ms`)、有效覆盖率 (`coverage`)、`NaN` 率及 20 分箱截面分位数分布直方图 SVG；
-   - A 股工作台仅预置 **`Volume_Price_2_H5_2`** (`bt_bb3a04da6b20456ab444dcb7e5450949`) 作为跨数据源与 MCP 算子/数据对齐的**唯一黄金基准因子模板**（Phase 3 P0 已清理其余 4 个云端草稿因子），默认启用 10 分组 (`G1..G10`) 评价，并在 P3 回测结果页展示「本地 `open_adj` 无前视主口径 vs 本地 `vwap_adj` 对照口径 vs FactorLab MCP 线上 `vwap30` 基准」同屏对账表与多空/多头组合汇总表；
-   - 清理过渡期空壳 `markets/stocks/adapter.py` 与 `workbench.py` 中已废弃同步入口 `run_e2e_pipeline`，统一收敛至 `StocksProfile` 与异步子进程派发架构。
-
----
-
-## 25. A 股六阶闭环极简零预设工作台重构
-
-面向 A 股双数据源（`rq` + `barra`）全流程研发，平台将前端工作台重构为严格遵循「**投资研究（1. Data → 2. Factors → 3. Predictions → 4. Positions）→ 交易执行（5. Orders）→ 绩效监控与反馈调优（6. Returns & Adjustment）**」的零外部依赖、零强制预设单页工作台（`factor_lab_a.html` 与 `python/factorlib/frontend/index.html`），并由 `markets/stocks/closed_loop.py` 提供 `/api/stocks/closed-loop/*` 真实后端接口：
-
-1. **1. Data（双源底座与桥接设定）**：实时探测 `rq` 与 `barra` 派生面板元数据、`RiskView` 跨源只读挂载、`BarraRiskModelStore` (`42×42` COV) 与本地 `MOSEK` 求解器状态，支持 8 类总收益/纯特质收益标签（`y_1/2/5/10`、`y_idio_1/2/5/10`）与 `SignalBridge`（`T_close` / `T_exec`、`min_symbol_match_ratio`）。
-2. **2. Factors（双模态因子、12 步声明式后处理与真实探针）**：右侧词典动态加载全量 50+ A 股字段与 106 个 Rust 算子；后处理管线初始完全空白，支持自由组合 12 个声明式后处理算子；调用真实 `POST /api/stocks/probe` 输出 4 级预热窗口与 20 分箱分布直方图，并与本地 SQLite 因子库双向互通。
-3. **3. Predictions（四模态信号合成与跨源桥接）**：打通直接透传/自定义线性加权、Purged Walk-Forward ML（`LightGBM` / `Ridge`）、PyTorch `1d` DL（`st_attention` / `gated_mlp` / `gru` / `tcn`）后台训练及外部 Parquet 导入，统一经 `SignalBridge` 投影至 `barra` 并输出覆盖率与特质 RankIC。
-4. **4. Positions（零默认风格约束的 Barra 凸优化与规则构建）**：默认无隐藏风格限制、扩展模块（`SignalShaper`、`Horizon Mode`、`Asymmetric Trade Penalty`、`DynamicRiskGuard`）默认全关，支持一键执行「单日 MOSEK 求解快速诊断 (`solve_one_day`)」；规则构建模式扩展支持分位分层、`Top-N`、信号加权、调仓周期、行业中性选股与换手缓冲带。
-5. **5. Orders & 6. Returns / Adjustment**：严格锁定 `vwap_open_30m_adj` / `open_adj` 无前视成交价与 `asymmetric` / `flat` 双费率模型，调用 Rust `run_stock_backtest` 状态机生成净值/水下回撤、成本拆解、五分位收益、Barra CNE5 10 维风格暴露与分年度超额绩效表，支持任意历史 Run 锁定为 Adjustment 基线对比，并一键导出 `backtest.yaml`、`fees.yaml`、CLI 复现命令与 `factorsim` 兼容 `strategy.py`。
-
----
-
-## 26. 期货六阶闭环与双市场统一 ES 模块工作台升级 (M1 ~ M5)
-
-依据 [`docs/futures_closed_loop_plan.md`](file:///home/cr9294/repos/FactorLibrary/docs/futures_closed_loop_plan.md) 规划，平台在 M1 ~ M5 五个里程碑中全面补齐期货回测精度、14 因子风险模型、共享组合骨架与双市场零构建 ES 模块前端：
+## 22. 期货双时钟与风险模型
 
 1. **M1 — 97 品种费率补全与双执行时钟 v2 全历史底座 (`etl/{exec_price,daily,adjust,labels,build}.py`, `configs/futures/{data,fees,universe}.yaml`)**：
    - 补齐全部 97 个期货品种的合约乘数、`tick_size`、手续费与保证金配置，消除 74/97 品种静默回退 `default` 导致的名义本金失真；
@@ -1549,18 +1341,6 @@ class StockMarketAdapter(MarketAdapter):
 2. **M2 — Rust `futures.rs` v2 高精度动态撮合与独立 Python Oracle 对账 (`rust/factorlib_core/src/backtest/futures.rs`, `tests/python/oracles/futures_ledger_ref.py`)**：
    - 升级 `run_futures_backtest_v2`，支持逐日 2D 乘数/保证金矩阵、换月单边市/涨跌停延迟平旧仓账本（`pending_roll_lots` 按旧合约结算价与旧乘数独立盯市）、`realistic` / `flat` 双费率模式、逐日 5 类阻断与多空名义杠杆遥测；
    - 建立完全独立于 Rust 的 `futures_ledger_ref.py` 参考账本，全周期逐日盯市对账误差严格 `< 1e-8`，资金恒等式守恒 `< 1e-7`。
-3. **M3 — 14 因子因果期货风险模型、共享 `optimizer_base` 与对称闭环 API (`core/{optimizer_base,closed_loop_base}.py`, `markets/futures/{risk_model,optimizer,closed_loop,strategy_export}.py`)**：
-   - 落地全因果 14 因子期货风险模型（1 市场 + 6 标准风格 + 7 一级板块零和约束 WLS + EWMA/Ledoit-Wolf 收缩协方差 + 纯特质收益标签 `y_idio_h` + 14 因子收益归因）；
-   - 抽离 `BaseSignalShaper`、`CvxpySolverRunner`、`CustomStrategyRunner`、`PositionDriftBase` 与 `ClosedLoopControllerBase`，实现期货四模式优化器（Rule 波动率平价 / Horizon LP / 14 因子 QP / Custom `StrategyBase`，兼容 CS & TS）及 `/api/futures/closed-loop/*` 全量 REST/SSE 接口。
-4. **M4 — 双市场零构建 ES 模块重构与 4 项已知缺陷关闭 (`python/factorlib/frontend/{index.html,styles/editorial.css,closed_loop/*.js}`)**：
-   - 将原 4,926 行单文件 `index.html` 拆分为 `editorial.css` 与 12 个原生 ES 模块（`app, state, api, market_schema, stage1..6, export_modal, charts`），上线顶部 `[A 股 | 期货]` 市场切换器并实现状态/草稿/迭代记录严格隔离；
-   - 彻底关闭 `frontend_testing_report.md` 遗留的 4 项问题（导出原生 YAML `invest_ratio` / `cash_reserve_ratio` 语义对齐、Stage 2 Probe AST 依赖精确绑定、GP 轮询持久保留 `PID`、市场感知 LP 单标的上限引导）。
-5. **M5 — 全链路因果摄动门禁与三大流派 E2E 验收 (`tests/python/test_perturbation.py`, `futures_frontend_testing_report.md`)**：
-   - 新增 `test_futures_closed_loop_full_pipeline_perturbation`，验证原始数据扰动下从 ETL → 6 风格 → 14 因子风险模型 → Rule/QP 优化权重 → Rust `futures.rs` v2 双时钟全账本的历史 `[:cutoff_idx]` 严格无前视等价；
-   - 完成浏览器端到端期货 TC1（Carry）、TC2（STGP + Ridge + MOSEK QP）、TC3（TS CTA + StrategyBase + 3bps 平费率 + 3-Tab 导出）及 A 股切回隔离全流程实测验收并归档验收报告。
-6. **P0 精度收口与双市场 Stage 2 锁箱评分卡升级 (`risk_model.py`, `optimizer.py`, `futures/closed_loop.py`, `core/workbench.py`, `stage2_factors.js`)**：
-   - **期货 P0 精准收口**：① Stage 6 改用 Rust 回测后真实离散名义持仓权重 `realized_positions` 执行 14 因子与分品种归因，并提高 WLS 风格/板块斜率自适应岭正则（默认 `ridge=1e-2`、保留市场截距无偏）；② Stage 4 优化器新增与执行时钟绑定的开盘 30m 流动性占比门槛 (`min_exec_volume_20d_rate=0.80`) 与单手资金超限过滤 (`min_lot_capital`) 及高换手预警 (`turnover_penalty` 建议 `0.002~0.005`)；③ Stage 3 `LightGBM` 调用真实 Purged WF `LGBMRegressor`，`DL` 无 `pred_parquet` 时显式报错拒绝静默线性降级；
-   - **双市场 Stage 2 锁箱极速评分卡**：`FactorWorkbenchService.probe` 在物理截断 OOS Lockbox 尾部（A 股 `>= 2023`、期货 `>= 2022`）的前提下，单次点击同步输出 `Train` / `Valid` 双段 `RankIC`、`Idio RankIC`、`ICIR`、5 分位单调性、多空年化、换手率、期货 TS 诊断以及 Rust `calc_spanning_test` 正交增量 `t_stat_adj` 与 `PASS / WARN / FAIL` 准入判定。
-7. **会员持仓拥挤度与一致性 CTA 扩展包及策略模板 (`markets/futures/member_signals.py`, `scripts/build_member_extension.py`, `configs/futures/member_crowd_consist_strategy.py`)**：
-   - 基于 `exports/member_rank/full/` 主力合约口径 (`rule=3, rank=1`) 离线构建 `member_crowd_consist@v1` 扩展特征包（`mr_crowd1..3` 拥挤度 + `N=5, T∈{20,60,120}` 一致性 15 维特征，`lag_days=0`, `asof_rule="T_close"`），期货工作台加载真实 `v2` 面板时自动挂载；
-   - 预置 `MemberCrowdConsistCtaStrategy(StrategyBase)` 支持 `uniform` 统一基准与 `report_composite` 研报三资产复合（股指延续 vs 商品/国债反转、规则一/二因果重构），零前端修改即可通过工作台 Stage 2/4/5/6 完成端到端验证。
+
+3. **风险与组合**　期货保留 14 因子风险模型、共享塑形和求解工具、规则组合、跨期规划、QP 与自定义 StrategyBase。会员持仓扩展由 `scripts/build_member_extension.py` 构建，策略模板在 `configs/futures/member_crowd_consist_strategy.py`。
+4. **回归验收**　保留独立账本及 `test_futures_closed_loop_full_pipeline_perturbation`，覆盖 ETL、风险暴露、优化权重与逐日撮合。历史研究结果见[期货 CTA 报告](research/futures_cta_research_report.md)。

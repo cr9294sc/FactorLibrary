@@ -1,6 +1,6 @@
 # FactorLibrary 工业级量化因子挖掘与回测平台 API 参考手册 (API Reference)
 
-> **版本**：v2.0 (全阶段竣工版)  
+> 本文描述 `455aa4c` 的现有接口。迁移目标见 [v3.1 执行计划](../quantenv_factorlibrary_fusion_blueprint.md)。当前 A 股自动基准存在两日错位，分组受未来收益缺失影响，优化器按上一期目标权重递推。未经复核请勿引用默认超额绩效。
 > **语言**：Python 3.12+ / Rust 2021 Edition (PyO3)  
 > **核心模块**：`factorlib` (上层算法流) + `factorlib_core` (底层计算内核)
 
@@ -180,7 +180,7 @@ flowchart TD
   - 交易机制：T+1 交收机制，单向做多约束（默认禁止融券裸做空）。
 - **`StockPanelData` & `StockPanelLoader` (`factorlib.markets.stocks.panel_loader`)**：全市场 A 股面板构建与方向性撮合引擎。
   - `StockPanelLoader.load(start_date=date(2015, 11, 1), end_date=date(2024, 12, 31), benchmark_id="000985.XSHG", exec_price_mode="open_adj") -> StockPanelData`：加载 5,323 只全市场标的并构造 Fortran 列优先矩阵、市场基准回报及方向性撮合掩码 `can_buy_mask`（阻断 $t+1$ 停牌/一字涨停/封板）与 `can_sell_mask`（阻断平仓日停牌/一字跌停/封板）。
-  - `StockPanelData.to_panel(horizon=1, exec_price_mode="open_adj") -> Panel`：零拷贝封装为标准 `Panel`，同时暴露 `"listed_days"`（共享 `stock_listed_days`）与 `"sector"`（共享 `industry_code`）字段别名以直接衔接统一后处理管道。
+  - `StockPanelData.to_panel(horizons=(1, 2, 5, 10)) -> Panel`：封装为标准 `Panel`，同时暴露 `"listed_days"`（共享 `stock_listed_days`）与 `"sector"`（共享 `industry_code`）字段别名以直接衔接统一后处理管道。
   - `StockPanelData.compute_forward_returns(horizons=(1, 2, 5, 10), exec_price_mode="open_adj", execution_simulation=False) -> dict[int, np.ndarray]`：支持 `execution_simulation=True` 方向性约束——仅拦截 $t+1$ 不可买入开仓，并在 $t+1+h$ 遇不可卖出时通过向量化后向扫描顺延至下一可卖出日平仓（若细分掩码缺省则兼容回退到 `limit_mask`）。
 
 ---
@@ -250,7 +250,6 @@ flowchart TD
 | `scripts/build_stocks_lb_barra.py` | **Barra 派生面板与风险库构建器**：将 `data/raw/stocks/barra/` 转换为 `data/derived/stocks/barra/` 与 `risk_store/`。 |
 | `scripts/export_factorsim_strategy.py` | **外部策略导出器**：将 `configs/stocks/backtest.yaml` 导出为兼容 `factorsim` 的 `strategy.py` 与 `config.yaml`。 |
 | `scripts/run_pipeline.py` | **期货端到端全流程一键流水线 (P7 验收工具)**：串通面板检验、种子因子入库、GP 挖掘、ML 合成、风险平价优化与实盘回测。用法：`python scripts/run_pipeline.py` |
-| `scripts/run_web.py` | **Web 因子研发工作台启动器**：托管只读浏览与单因子实验室单页工作台（支持 `--synthetic` 演示模式）。 |
 | `scripts/download_rq_stocks.py` | **A 股米筐数据同步工具**：下载或更新 `data/raw/stocks/rq/` 日线、财务、行业及基准指数资产。 |
 | `scripts/backtest_volume_price_factor.py` | **A 股单因子对账评测脚本**：对 `Volume_Price_2_H5_2` 执行统一无渗漏后处理与双口径（`open_adj` / `vwap_adj`）全周期对账（可选 `--execution-simulation`）。 |
 | `scripts/backtest_multi_factors.py` | **A 股多因子综合评测脚本**：对 5 大对齐因子统一接入 `apply_postprocess_pipeline` 执行对比验证（支持 `--execution-simulation`、`--tech-trend-high-low {adj,raw}`）。 |
@@ -272,9 +271,9 @@ flowchart TD
 
 系统通过 `MarketProfile` 协议 (`factorlib.markets.profile`) 与 `get_profile("futures" | "stocks")` (`factorlib.markets.registry`) 实现期货与 A 股双市场统一底座隔离：
 1. **A 股 Profile 与回测执行器 (`StocksProfile`, `StocksBacktester`, `run_stock_backtest_pipeline`)**：1 手 = 100 股，乘数恒为 1.0，无杠杆（保证金率 1.0），支持 A 股真实非对称税费（买入佣金含最低 5 元 + 过户费、卖出加征印花税）与 `flat` 统一单边费率双模式，严格执行 `T+1` 交收约束与涨跌停/停牌成交阻断 (`rust/factorlib_core/src/backtest/stocks.rs`)；
-2. **A 股双源独立底座 (`StockPanelLoader`, `ares_bridge.py`, `SignalBridge`, `RiskView`)**：`data/derived/stocks/rq`（5,478 只 A 股，`2015-11-01 ~ 2026-11-06`，50+ 1d 字段）与 `data/derived/stocks/barra`（5,642 只 A 股，`2016-01-06 ~ 2026-11-10`，`VwapBegin30` + 10 风格 + 31 行业 + `risk_store/`）。加载 `rq` 时自动通过 `RiskView` 挂载 `barra` 的 `vwap_open_30m` 标签（`y_h` / `y_idio_h`）与风格暴露；所有回测统一经 `SignalBridge` 投影至 `barra` 执行；
-3. **双轨组合构建 (`BarraPortfolioOptimizer` & `build_stocks_portfolio_weights`)**：支持分位等权基线（`quantile`）与「信号塑形 `SignalShaper` + 动态风控 `DynamicRiskGuard` + 低秩 Barra 42 因子 QP / Horizon LP (`MOSEK`/`CLARABEL`/`OSQP`) + 持仓漂移闭环」的 `barra_qp` 优化器；
-4. **配置与作业预设 (`load_stock_backtest_config`, `apply_stock_backtest_profile`)**：统一解析 `configs/stocks/{data,barra,backtest,fees}.yaml` 与 `default` / `quantile` / `factorsim_match` 一键预设，详见 [`docs/stocks_user_guide.md`](file:///home/cr9294/repos/FactorLibrary/docs/stocks_user_guide.md)。
+2. **A 股双源独立底座 (`StockPanelLoader`, `ares_bridge.py`, `SignalBridge`, `RiskView`)**：`data/derived/stocks/rq`（5,478 只 A 股，`2015-11-01 ~ 2026-11-06`，字段详见面板 fields.json）与 `data/derived/stocks/barra`（5,642 只 A 股，`2016-01-06 ~ 2026-11-10`，`VwapBegin30` + 10 风格 + 31 行业 + `risk_store/`）。加载 `rq` 时自动通过 `RiskView` 挂载 `barra` 的 `vwap_open_30m` 标签（`y_h` / `y_idio_h`）与风格暴露；所有回测统一经 `SignalBridge` 投影至 `barra` 执行；
+3. **组合构建** 支持分位等权和单期 Barra 优化。`SignalShaper` 与 `DynamicRiskGuard` 处理信号和风控，实际成交由 Rust 撮合。
+4. **配置与作业预设 (`load_stock_backtest_config`, `apply_stock_backtest_profile`)**：统一解析 `configs/stocks/{data,barra,backtest,fees}.yaml` 与 `default` / `quantile` / `factorsim_match` 一键预设，详见 [`docs/stocks_user_guide.md`](../docs/stocks_user_guide.md)。
 
 ---
 
@@ -294,28 +293,12 @@ flowchart TD
 
 ---
 
-## 8. 统一研发工作台与 FastAPI 双市场服务接口 (`workbench`, `admission_audit`, `workbench_server`)
-
-- **`FactorWorkbenchService` (`factorlib.core.workbench`)**：
-  - 双市场惰性缓存 (`futures` | `stocks`) 与 `create_synthetic_stocks_panel` (`factorlib.core.synthetic`)；
-  - `get_context(market)`、`switch_panel_source(mode, panel_dir, market)`、`get_kline(market, symbol, range_bars, adj, basket)`；
-  - `list_extensions(market)`、`mount_extension(pack_id, action, market)`、`list_feature_sets(market)`、`save_feature_set(payload, market)`；
-  - `probe(definition, market)`、`save_draft(payload, market)`、`run_workflow(payload, market)`、`compare_factors_ab(payload, market)`；
-  - `create_recipe(payload, market)`、`launch_run(payload, market)`（派生 `start_new_session=True` 独立后台子进程）、`list_runs(market)`、`get_run_detail(run_id, market)`、`cancel_run(run_id, market)`；
-  - `batch_audit_factors(payload, market)`（三关准入审计：`core/admission_audit.py`）、`batch_update_factor_status(...)`。
-- **FastAPI 单栈服务端 (`factorlib.workbench_server` & `scripts/run_web.py`)**：
-  - 启动命令：`python scripts/run_web.py --port 8080`、或安装 Wheel 后直接执行 `factorlib-web --port 8080`；
-  - 全面按市场隔离的 REST API (`/api/{market}/context`, `/api/{market}/panel/kline`, `/api/{market}/feature-sets`, `/api/{market}/probe`, `/api/{market}/workflow/run`, `/api/{market}/compare`, `/api/{market}/recipes`, `/api/{market}/runs`, `/api/{market}/factors/audit` 等)；旧阻塞式 `/api/pipeline/run` 返回 HTTP `410 Gone`；
-  - 托管零构建 ES 模块前端 (`factorlib/frontend/{index.html,styles.css,main.js,api.js,state.js,router.js,components/charts.js,pages/*.js}`)，支持 `#/{market}/{page}` 路由与 5 大研究页面。
-
----
-
-## 9. `1d` DL Alpha 研发管线与正交审计内核 (`factorlib.dl`, `metrics/spanning.rs`)
+## 8. `1d` DL Alpha 研发管线与正交审计内核 (`factorlib.dl`, `metrics/spanning.rs`)
 
 - **PyTorch 时序与防泄漏 Dataset (`factorlib.dl.dataset`)**：
   - `prepare_dl_panel_data(panel, feature_names, target_label, ...)`：物理屏蔽 `aux_fields` 与 `labels`，从 `panel.fields`（含按需挂载的 `1m` 扩展特征）抽取输入，执行逐日因果 MAD 去极值 + Rank-Gauss / CS Z-Score，并支持 `demean` / `sector` 标签去 Beta 中性化；
   - `FoldScaler`：严格仅在当前折 `train_indices` 内部拟合 `[0.5%, 99.5%]` 截断与标准化参数后静态变换 `valid` / `test`；
-  - `build_dl_folds(...)` & `assert_folds_no_leakage(...)`：复用 `PurgedWalkForwardSplitter`，强制断言 `purge_window >= horizon` 并严格隔离外层盲测 Lockbox；
+  - `build_dl_folds(...)` & `assert_folds_no_leakage(...)`：复用 `PurgedWalkForwardSplitter`，强制断言 `purge_window >= horizon`。是否符合时间隔离要求还需核对每个标签的实现日；
   - `gather_day_windows(...)`：基于 `(T, N, C)` float32 按日批动态切片严格因果 `[t-L+1..t]` 滑窗，支持 A 股 5000+ 标的低显存训练。
 - **分市场基准模型族 (`factorlib.dl.models`)**：
   - `GatedMLPAlpha` (`gated_mlp`)：多尺度因果汇总 + SwiGLU 门控残差块；

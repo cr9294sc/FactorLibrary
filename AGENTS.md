@@ -1,5 +1,7 @@
 # AGENTS.md - FactorLibrary 协同开发智能体操作指南
 
+本轮重构按 [QuantENV × FactorLibrary v3.1 执行计划](quantenv_factorlibrary_fusion_blueprint.md) 逐节点审核。下表给出工程契约，待实施项以计划列出的验收结果为准。
+
 本项目是一个由 Rust 极速计算内核与 Python 科学计算生态融合构建的**多市场（期货 & A 股双数据源）量化因子挖掘、组合优化与实盘级回测平台（FactorLibrary）**。
 所有在此代码库工作的智能体（Agents）必须严格遵守以下**量化研究闭环范式（Quantitative Research Closed-Loop Model）**、工程规范与行为准则。
 
@@ -27,9 +29,9 @@
 | **1. Data**<br>（双源底座与视图桥接） | Investment Research | • **物理分库、各守时钟、运行期单向投影**：A 股托管 `stocks/rq`（米筐 2015–2026 全量 OHLCV、`daily_basic` 估值换手、`num_trades`、指数成分权重，特征时钟 `open_adj`）与 `stocks/barra`（Barra CNE5 10 风格、31 行业、`VwapBegin30`、特质收益 `CNE5SpecRet`、日频协方差 `COV`，执行时钟 `vwap_open_30m`）两套独立数据集，零物理合表；<br>• **变量别名兼容**：统一支持 FactorLab MCP 标准变量别名（如 `daily_derived_returns_c2c_1d`、`daily_derived_returns_intra`、`barra_cne5_*`）；<br>• **跨源投影**：加载 `rq` 时自动通过 `RiskView` 只读挂载 `barra` 的 `vwap_open_30m` 标签与风格暴露，通过 `SignalBridge`（支持 `T_close`/`T_exec` 显式对齐）跨源投递信号至 `barra`。 | • `rust/factorlib_core/src/panel.rs`<br>• `python/factorlib/core/panel.py`<br>• `python/factorlib/markets/stocks/{panel_loader,ares_bridge,bridge,barra}.py`<br>• `configs/{futures,stocks}/data.yaml` |
 | **2. Factors**<br>（算子库与因子生产线） | Investment Research | • **Rust 极速算子库**：维护逐元素、时序滚动（$O(1)$ Welford/单调队列）、横截面、多元加权回归残差（`cs_multi_wls_resi`）、Barra 市值加权标准化（`barra5_zScore`）等核心 1d 算子及 FactorLab 同名别名；<br>• **双模态定义与 12 步声明式后处理**：支持 DSL AST 表达式与因果 Python 代码，链式执行 `baseUniMask → trdMask → dropNewStock → MAD/winsor → indNeut → riskNeutMulti → decay/emadecay → zScore/rank`；<br>• **黄金对账基准**：锁定 `Volume_Price_2_H5_2` 为跨数据源与线上 MCP 算子/后处理数值对齐的唯一黄金基准因子。 | • `rust/factorlib_core/src/ops/`<br>• `rust/factorlib_core/src/expr/`<br>• `python/factorlib/core/{ops_ref,probe,dsl}.py`<br>• `python/factorlib/gp/` |
 | **3. Predictions**<br>（横截面收益预测与合成） | Investment Research | • **双轨预测目标**：同时支持总收益标签（`y_1/2/5/10`）与剥离市场/行业/风格后的**纯特质收益标签**（`y_idio_1/2/5/10`）；<br>• **多因子合成与外部信号接入**：支持 Purged Walk-Forward ML（LightGBM/Ridge）、PyTorch DL Alpha 合成，以及通过 `SignalBridge` 导入外部预合成信号（如 `shifted_signal.parquet`）。 | • `python/factorlib/ml/`<br>• `python/factorlib/dl/`<br>• `python/factorlib/markets/stocks/bridge.py`<br>• `configs/{futures,stocks}/ml_default.yaml` |
-| **4. Positions**<br>（模块化组合优化器） | Investment Research | • **三层模块化融合架构（`optimizer.py`）**：<br>  1. **信号塑形层（SignalShaper）**：截面排序归一化、软行业中性化（`ind_neutral_weight`）、低波因子倾斜（`-vol_weight * RESVOL`）、非线性头部幂次放大（`power`）与 EMA 慢速记忆（`memory`）；<br>  2. **动态风控守卫（DynamicRiskGuard）**：监测 Barra `FactorRet['SIZE']` 等风格短期异动，在微盘流动性危机期自适应收紧风格敞口与低波惩罚；<br>  3. **凸优化求解层（ConvexOptimizer）**：支持「双期跨期规划 Horizon LP」与「Barra 42 因子低秩协方差 QP/SOCP」组合，内嵌非对称买卖换手惩罚（`asymmetric_trade_penalty`）与防追高跳升门槛（`buy_hurdle`），支持 `MOSEK`/`CLARABEL` 双轨求解；<br>• **持仓漂移闭环**：逐日根据真实价格涨跌、停牌/涨跌停阻断与 `reserve_cash` 动态递推昨日真实漂移持仓 `last_hold`。 | • `python/factorlib/markets/stocks/{optimizer,portfolio}.py`<br>• `python/factorlib/core/portfolio.py`<br>• `configs/stocks/{barra,backtest}.yaml` |
+| **4. Positions**<br>（模块化组合优化器） | Investment Research | • **三层模块化融合架构（`optimizer.py`）**：<br>  1. **信号塑形层（SignalShaper）**：截面排序归一化、软行业中性化（`ind_neutral_weight`）、低波因子倾斜（`-vol_weight * RESVOL`）、非线性头部幂次放大（`power`）与 EMA 慢速记忆（`memory`）；<br>  2. **动态风控守卫（DynamicRiskGuard）**：监测 Barra `FactorRet['SIZE']` 等风格短期异动，在微盘流动性危机期自适应收紧风格敞口与低波惩罚；<br>  3. **凸优化求解层（ConvexOptimizer）**：A 股生产路径使用单期 Barra 42 因子低秩协方差优化，内嵌非对称买卖换手惩罚（`asymmetric_trade_penalty`）与防追高跳升门槛（`buy_hurdle`），支持 `MOSEK`/`CLARABEL` 双轨求解；<br>• **持仓漂移闭环（3B 待验收）**：逐日根据真实价格涨跌、停牌/涨跌停阻断与 `reserve_cash` 动态递推昨日真实漂移持仓 `last_hold`。 | • `python/factorlib/markets/stocks/{optimizer,portfolio}.py`<br>• `python/factorlib/core/portfolio.py`<br>• `configs/stocks/{barra,backtest}.yaml` |
 | **5. Orders**<br>（实盘语义订单与撮合） | Execution | • **严格因果执行时钟**：A 股所有回测统一落盘至 `barra` 域以 $T+1$ `vwap_open_30m_adj` 执行（严禁静默回退全天 VWAP）；<br>• **市场微观约束与双费率模式**：A 股 T+1 锁仓、100 股整手、停牌与涨跌停阻断（`blocked_orders`）、期货换月平旧开新；同时支持「A 股真实非对称佣金/印花税/过户费/滑点」与「统一单边费率（如 `fee_rate: 0.003` 对账模式）」。 | • `rust/factorlib_core/src/backtest/{stocks,futures}.rs`<br>• `python/factorlib/markets/stocks/backtest.py`<br>• `configs/{futures,stocks}/fees.yaml` |
-| **6. Returns & Adjustment**<br>（绩效归因与反馈调优） | Monitor & Feedback | • **多维绩效监控与 Barra 归因**：输出分年度/全周期净值、Sharpe、最大回撤、特质 RankIC，以及 Barra 42 因子（国家 + 10 风格 + 31 行业 + 特质 Alpha + 交易成本）收益与风险归因；<br>• **Adjustment 反馈调优闭环**：针对特定极端行情段（如 2024 年初微盘股回撤段）定位风险暴露源，通过声明式 YAML 参数与 `--profile` 预设调节 **Predictions**（标签/中性化）、**Positions**（`power`/`ind_neutral_weight`/`vol_weight`/`adaptive_stress_guard`/`asymmetric_trade_penalty`）与 **Orders**（`reserve_cash`/换手阈值），并支持一键导出外部兼容策略文件。 | • `rust/factorlib_core/src/metrics/`<br>• `python/factorlib/core/{evaluate,report,registry}.py`<br>• `scripts/run_stocks_backtest.py`、`scripts/run_backtest.py` |
+| **6. Returns & Adjustment**<br>（绩效归因与反馈调优） | Monitor & Feedback | • **多维绩效监控与 Barra 归因**：输出分年度/全周期净值、Sharpe、最大回撤、特质 RankIC，以及 Barra 42 因子（国家 + 10 风格 + 31 行业 + 特质 Alpha + 交易成本）收益与风险归因；<br>• **Adjustment 反馈调优闭环**：针对特定极端行情段（如 2024 年初微盘股回撤段）定位风险暴露源，通过声明式 YAML 参数与 `--profile` 预设调节 **Predictions**（标签/中性化）、**Positions**（`power`/`ind_neutral_weight`/`vol_weight`/`adaptive_stress_guard`/`asymmetric_trade_penalty`）与 **Orders**（`reserve_cash`/换手阈值）。 | • `rust/factorlib_core/src/metrics/`<br>• `python/factorlib/core/{evaluate,report,registry}.py`<br>• `scripts/run_stocks_backtest.py`、`scripts/run_backtest.py` |
 
 ---
 
@@ -75,9 +77,9 @@
 
 1. **严禁未来函数（No Look-Ahead Bias）**：
    - 统一遵循米筐 `trading_date`。$T$ 日信号只能使用截至 $T$ 日 15:00 收盘已知的数据。
-   - 撮合成交统一使用 $T+1$ 开盘前 30 分钟的 VWAP（$\sum(\text{close} \times \text{volume}) / \sum \text{volume}$）。
+   - 撮合成交统一使用 $T+1$ 开盘后首 30 分钟的 VWAP（$\sum(\text{close} \times \text{volume}) / \sum \text{volume}$）。
    - 换月日严禁使用跨合约价格直接作差，必须分别以新旧合约实际成交价进行平旧开新。
-   - 机器学习训练必须进行严密的时序隔离（Purge Window = $h$）。
+   - 训练与验证末尾至少隔离 $h$ 个交易日，并核对标签实际成熟时刻早于下一阶段冻结时刻。
 2. **数据资产保护**：
    - 严禁将 `exports/`、`data/`、`runs/`、`*.parquet`、`*.sqlite` 等数据文件提交至 Git 仓库。
    - 在执行 `git add` 之前必须核查 `git status`，杜绝大文件入库。
@@ -178,7 +180,7 @@ bash scripts/verify.sh --fast
   pytest tests/python/test_perturbation.py
   ```
   - 在全历史面板中随机选取基准交易日 $T_{\text{perturb}}$，人为篡改 $T > T_{\text{perturb}}$ 的后续行情数据；
-  - 检验 $T \le T_{\text{perturb}}$ 的所有历史因子值、复权因子、截面标签与主力合约映射必须保持 **0 差值（绝对 bit 等价）**；
+  - 截至扰动日已知的历史因子、复权因子、主力合约映射、事前选股与已成熟标签须严格不变。尚未实现的前瞻标签允许变化，禁止其缺失状态反向影响分组、预测或换手。
 - **AST 语法树防未来语法阻断**：
   - 通过 `rust/factorlib_core/src/expr/typecheck.rs` 静态拦截任何前向未来算子（如 `shift(-k)`、前向移动均值）及未注册未知变量。
 

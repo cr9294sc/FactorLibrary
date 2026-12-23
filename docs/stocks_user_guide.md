@@ -1,5 +1,7 @@
 # FactorLibrary A 股量化全流程用户使用手册
 
+> 本文描述 `455aa4c` 的现有接口。迁移目标见 [v3.1 执行计划](../quantenv_factorlibrary_fusion_blueprint.md)。当前 A 股自动基准存在两日错位，分组受未来收益缺失影响，优化器按上一期目标权重递推。未经复核请勿引用默认超额绩效。
+
 > **适用范围**：A 股全市场（`data/derived/stocks/{rq, barra}`）研究、因子编写与探针校验、GP/ML/DL 多因子、本地 **MOSEK** Barra 组合优化与 Rust 实盘级回测全闭环。  
 > **推荐环境**：所有命令均在仓库根目录使用 `.venv/bin/python`（或已激活的 Python 3.12 虚拟环境）运行。
 
@@ -7,11 +9,11 @@
 
 ## 0. 全局六阶闭环总览
 
-FactorLibrary A 股链路严格遵循 **「投资研究 → 交易执行 → 绩效监控」** 六阶闭环，并做到**零手动切表、零时钟错配**：
+股票研究从数据、因子、预测进入组合构建、订单撮合与收益分析。
 
 ```text
   [1. Data: rq & barra]
-   ├─ 特征域 `rq`   (2,677 交易日 x 5,478 标的, 50+ 量价/估值/指数权重字段)
+   ├─ 特征域 `rq`   (2,677 交易日 x 5,478 标的, 量价/估值/指数权重字段)
    │    └─ 加载时自动通过 RiskView 挂载 `barra` 的 vwap_open_30m 标签 (y_h, y_idio_h) 与 10 风格暴露
    └─ 执行域 `barra` (2,628 交易日 x 5,642 标的, VwapBegin30 + CNE5 + 42x42 COV risk_store)
           │
@@ -176,18 +178,18 @@ def compute(context):
 
 ### 3.3 外部预合成信号宽表
 
-直接传入宽表 Parquet（索引/首列为日期、列名为 6 位或带交易所后缀股票代码，如 `data/raw/stocks/barra/combo/signal/signal_data/shifted_signal.parquet`），[`SignalBridge`](file:///home/cr9294/repos/FactorLibrary/python/factorlib/markets/stocks/bridge.py#L139) 会自动处理代码归一与 `T_close` / `T_exec` 对齐。
+直接传入宽表 Parquet（索引/首列为日期、列名为 6 位或带交易所后缀股票代码，如 `data/raw/stocks/barra/combo/signal/signal_data/shifted_signal.parquet`），[`SignalBridge`](../python/factorlib/markets/stocks/bridge.py#L139) 会自动处理代码归一与 `T_close` / `T_exec` 对齐。
 
 ---
 
 ## 4. Positions：Barra 组合优化与本地 MOSEK 求解全流程
 
-平台通过 [`BarraPortfolioOptimizer`](file:///home/cr9294/repos/FactorLibrary/python/factorlib/markets/stocks/optimizer.py) 实现 **SignalShaper → DynamicRiskGuard → ConvexOptimizer** 三层融合求解。
+平台通过 [`BarraPortfolioOptimizer`](../python/factorlib/markets/stocks/optimizer.py) 实现 **SignalShaper → DynamicRiskGuard → ConvexOptimizer** 三层融合求解。
 
 ### 4.1 确认本地 MOSEK 许可证就绪
 
-1. 许可证文件位于 [`configs/stocks/mosek.lic`](file:///home/cr9294/repos/FactorLibrary/configs/stocks/backtest.yaml#L53)（已在 `.gitignore` 中忽略）。
-2. [`configs/stocks/backtest.yaml`](file:///home/cr9294/repos/FactorLibrary/configs/stocks/backtest.yaml#L51-L57) 默认求解器优先级：
+1. 许可证文件位于 [`configs/stocks/mosek.lic`](../configs/stocks/backtest.yaml#L53)（已在 `.gitignore` 中忽略）。
+2. [`configs/stocks/backtest.yaml`](../configs/stocks/backtest.yaml#L51-L57) 默认求解器优先级：
    ```yaml
    solver:
      priority: ["MOSEK", "CLARABEL", "OSQP"]
@@ -225,20 +227,22 @@ EOF
 ### 4.2 优化核心参数说明（`configs/stocks/backtest.yaml`）
 
 - **`portfolio.optimizer`（硬约束与风险模型）**：
-  - `objective.risk_aversion` / `turnover_penalty` / `include_specific_risk`：日频风险厌恶与换手惩罚；
+  - `objective.risk_aversion` 与 `include_specific_risk` 控制风险项。当前 `turnover_penalty` 仅影响双期分支，不能用于单期调参。
   - `constraints.max_single_weight` / `max_active_weight` / `max_daily_turnover`：单票、偏离度与换手硬约束；
   - `constraints.style_deviation_default` / `style_deviation_overrides`（如 `SIZE: 0.15`, `BETA: 0.20`）与 `industry_deviation: 0.02`：Barra 10 风格与 31 行业偏离控制；
   - `benchmark_weight_mode`：`mkt_cap_proxy`（如 `[301, 800]` 模拟中证 500）、`constituent` 或 `absolute_neutral`。
 - **`strategy`（信号塑形与风控守卫）**：
   - `power`（头部幂次放大）、`ind_neutral_weight`（软行业中性）、`vol_weight`（低波 `RESVOL` 惩罚）、`memory`（EMA 记忆）；
   - `adaptive_stress_guard`（监测 `FactorRet['SIZE']` 10 日异动并在微盘回撤体制下收紧敞口）；
-  - `mode: horizon`（双期跨期规划，`persistence` / `discount`）、`asymmetric_trade_penalty`（买 `1.00` / 卖 `0.45`）与 `buy_hurdle`。
+  - 常规路径不传第二期预测，实际采用单期求解。`persistence` 参与防追高参考信号，买卖惩罚由 `asymmetric_trade_penalty` 指定。
+
+当前 `constituent` 模式可能丢失权重路径并回退到代理。正式研究必须另核实真实指数、权重和成交额来源，数据不全时暂停对应实验。
 
 ---
 
 ## 5. Orders & Returns：统一运行 A 股回测
 
-全部 A 股回测统一使用独立入口 [`scripts/run_stocks_backtest.py`](file:///home/cr9294/repos/FactorLibrary/scripts/run_stocks_backtest.py)，执行域固定在 `barra`（`vwap_open_30m`），支持 CLI 参数覆盖，**无需反复修改 YAML**：
+全部 A 股回测统一使用独立入口 [`scripts/run_stocks_backtest.py`](../scripts/run_stocks_backtest.py)，执行域固定在 `barra`（`vwap_open_30m`），支持 CLI 参数覆盖，**无需反复修改 YAML**：
 
 ### 5.1 四大高频场景命令
 
@@ -329,19 +333,3 @@ res = run_stock_backtest_pipeline(barra_panel, weights, config=bt_cfg, fees=fees
 print(res.summary())
 generate_html_report(res, Path("runs/sdk_demo/report.html"), v4_stats=v4_stats, probe_report=probe_rep)
 ```
-
----
-
-## 7. Web 六阶闭环交互式工作台（`scripts/run_web.py` / `factor_lab_a.html`）
-
-平台提供零外部依赖、零强制预设的 A 股六阶闭环 Web 工作台，直连 FastAPI + Rust 计算内核与本地 MOSEK 求解器：
-
-```bash
-# 启动 A 股六阶闭环 Web 工作台服务（默认监听 http://127.0.0.1:8080）
-.venv/bin/python scripts/run_web.py --market stocks --host 127.0.0.1 --port 8080
-```
-
-工作台严格对应 **1. Data → 2. Factors → 3. Predictions → 4. Positions → 5. Orders → 6. Returns & Adjustment**：
-- **零预设高自由度**：初始后处理链、因子暂存池、Barra 风格偏离硬约束均为空白，4 大组合增强模块（`SignalShaper`、`Horizon Mode`、`Asymmetric Trade Penalty`、`DynamicRiskGuard`）默认全部关闭，所有算子与约束均由用户按需显式开启；
-- **全链路真实后端驱动**：支持在网页端实时校验 `rq`/`barra` 双源面板与 `RiskStore`、检索 50+ 字段与 106 个算子、运行 Rust 静态探针、执行四模态信号合成与 `SignalBridge` 覆盖率审计、单日 `MOSEK` 求解诊断（`solve_one_day`）及 Rust 状态机全链路回测；
-- **Adjustment 闭环调优与一键导出**：在 `6. Returns` 中可将任意历史 Run 锁定为对比基线，查看 Barra CNE5 10 维风格暴露与分年度超额表现，点击回跳至 `2. Factors` ~ `5. Orders` 调参复测，并在顶栏一键导出 `backtest.yaml`、`fees.yaml`、CLI 复现命令与 `factorsim` 兼容 `strategy.py`。

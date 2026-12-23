@@ -1,15 +1,15 @@
-# QuantENV × FactorLibrary 融合蓝图：缺失与漏洞审计报告
+# QuantENV × FactorLibrary 历史探针与测量审计记录
 
-> 被审对象：[quantenv_factorlibrary_fusion_blueprint.md](../quantenv_factorlibrary_fusion_blueprint.md)
+> 本文保留旧方案的实测证据和局限，章节中的“蓝图”指当时的研究设想。现行范围、工单和准入标准见 [v3.1 执行计划](../quantenv_factorlibrary_fusion_blueprint.md)。2017–2024 匿名结果受上游筛选偏差影响，仅作相对对照。
 > 审计方式：读源码（`panel.py` / `registry.py` / `optimizer.py` / `ml/dataset.py` / `dl/dataset.py` / `gp/engine.py`）加 5 个实测探针。
-> 探针脚本在 [scripts/probes/](../scripts/probes/)，数据在 `data/derived/probes/`，结果在 `runs/probes/`（均已 gitignore）。
+> [探针脚本](../scripts/probes/) 可在 `455aa4c` 查阅。数据和产物分别位于本地 `data/derived/probes/` 与 `runs/probes/`，未纳入 Git。
 > 机器：RTX 4070 SUPER 12GB、23GB RAM、10 核。
 
 ---
 
 ## 0. 结论摘要
 
-蓝图的工程设想大，但它依赖的 5 个前提，实测下来有 4 个不成立或被严重高估：
+蓝图的工程设想大，但它依赖的 5 个前提，以下列出实测结果和风险：
 
 | # | 蓝图前提 | 实测结论 | 严重度 |
 |---|---|---|---|
@@ -17,7 +17,7 @@
 | P2 | 信号有"快信号 α1d + 慢信号 α5d"两层期限结构，值得做双期 QP | 因子衰减很慢，α1d 与 α5d 日均秩相关 0.90，α5d 对 α1d 的残差增量 ICIR 只有 0.18–0.30 | 高 |
 | P3 | 400 因子 + 复杂非线性模型（MLP/GBDT 三剑客/ST-Attention）带来显著增益 | Ridge 的 RankIC 反而最高；非线性只提升 Pearson IC（尾部），代价是预测更不稳定 | 高 |
 | P4 | 750 万行 `label` 有效样本就是"在池样本"，竞赛 IC=0.088 可作为口径 | 标签 NaN 编码了未来可交易性；按它筛行会让 RankIC 虚高约 12%（0.0816 对 0.0726） | 高 |
-| P5 | 现有 Rust 回测、基准、超额口径可信，可以直接做漏斗归因 | 回测内置 `benchmark_returns` 与组合错位 2 天；已发布超额和 IR 严重失真（IR 0.45 对 1.29） | 高 |
+| P5 | 现有 Rust 回测、基准、超额口径可信，可以直接做漏斗归因 | 回测内置 `benchmark_returns` 与组合错位 2 天；该探针默认路径的超额和 IR 失真（IR 0.45 对 1.29） | 高 |
 
 另外有 3 类问题：蓝图对代码改造成本的低估、数学和口径漏洞、可以删掉的自研底座（见第 2–4 节）。
 
@@ -44,7 +44,7 @@
 - A 段全部因子 \|t\| 都大于 3，说明上游有明显的显著性筛选。
 - 因子本身也可能就是稳定的，这个探针**无法区分**"后见之明筛选"与"真稳定"。所以结论是"不能排除污染"，不是"已证明污染"。
 - 蓝图把 2017–21 当训练集、2022–24 当干净样本外，这个设计的前提不成立。
-- 蓝图的 Exp5 要求"2025–26 纯盲测"，但 `anon400` 在 2024-12-31 就断了，黑盒因子在 2025 年之后无法验证。
+- 匿名特征截至 2024-12-31。2025 年起只能对显式白盒公式做历史留出检验。
 
 ### 1.2 因子很慢，没有"快慢双轨"（探针 5，[probe5_ic_lag.py](../scripts/probes/probe5_ic_lag.py)）
 
@@ -238,8 +238,8 @@
 | 日期对齐后重算（barra_qp_asymmetric） | 9.4% | 6.6% | 1.43 |
 
 - 分年度（flat，对齐后）：2023 年超额 10.0%、IR 2.25；2024 年超额 7.1%、IR 0.86。
-- 可能的成因：[ares_bridge.py:362](../python/factorlib/markets/stocks/ares_bridge.py#L362) 构造 `bench_fwd_close_1[:-2] = b[2:]/b[1:-1] − 1`，第 t 行放的是 t+2 日收益；[ares_bridge.py:665](../python/factorlib/markets/stocks/ares_bridge.py#L665) 又把它同时当作 `bench_ret`；[backtest.py:137-138](../python/factorlib/markets/stocks/backtest.py#L137) 直接取同一行使用。
-- 我没有读 Rust 端，所以不确定引擎内部有没有再平移。从实测相关性看，没有。
+- 已确认的调用链：[ares_bridge.py:362](../python/factorlib/markets/stocks/ares_bridge.py#L362) 构造 `bench_fwd_close_1[:-2] = b[2:]/b[1:-1] − 1`，第 t 行放的是 t+2 日收益；[ares_bridge.py:665](../python/factorlib/markets/stocks/ares_bridge.py#L665) 又把它同时当作 `bench_ret`；[backtest.py:137-138](../python/factorlib/markets/stocks/backtest.py#L137) 直接取同一行使用。
+- v3.1 复核确认 [Rust 撮合](../rust/factorlib_core/src/backtest/stocks.rs#L501) 直接使用当日 `bench[d]`。传入远期基准会使超额收益错位。
 - 影响：蓝图的"六阶损耗漏斗"和"多产线超额"都依赖这个口径，需要先修再用。校验脚本是 [probe4_true_excess.py](../scripts/probes/probe4_true_excess.py)。
 
 ### 3.6 DSR / PBO 的试验数无法确定
@@ -267,8 +267,7 @@
 | LightGBM（约 164 万行，早停第 101 轮） | 约 42 秒 |
 | 探针 3 整体 | 4 分 52 秒，峰值内存约 17GB |
 
-- 以上规模在 RTX 4070 SUPER 12GB + 23GB RAM 上全部可行，不需要 FeatureLake 或 `DaySlicedTensorStore` 之类的重基础设施。
-- 全量 750 万行 × 400 维 float32 约 12GB，对树模型会逼近 23GB 内存上限，需要流式或子采样。
+- 上表记录单次探针资源消耗。17 GB 峰值已超过当前本地运行限制，后续按 v3.1 的预算分块或转云端。
 
 ### 4.2 低 ROI 项
 
@@ -282,60 +281,20 @@
 
 ---
 
-## 5. 蓝图缺失项（没写但必须有）
+## 5. v3.1 复核补充（455aa4c）
 
-1. **污染处置方案**：探针 1 无法证明或排除污染，蓝图没有"污染成立时怎么办"的预案。建议把 2025+ 的 `rq` 白盒数据作为唯一干净样本外；`anon400` 只做 2017–24 内的相对对比，并在报告中明确标注。
-2. **标签掩码的处置**：蓝图没有区分"训练/评估用的有效样本"和"事前可知的在池样本"。需要显式的事前在池定义，禁止用 `label` 的 NaN 筛行。
-3. **基准与超额口径的单元测试**：蓝图的漏斗归因依赖内置基准，却没有对齐测试。第 3.5 节的错位问题是一个具体案例。
-4. **alpha 到收益量纲的校准**：蓝图的双期规划把无量纲排序分数直接当收益，没有 IC×σ 的标定步骤。
-5. **成本与容量的标定数据**：平方根冲击成本的系数无法在没有成交数据的情况下标定，需要明确"用敏感性区间而不是点估计"。
-6. **数据使用范围**：`anon400` 来自课程项目数据包（README 称为 FIN6106 Final Project Data / student package）。蓝图把它作为生产特征湖的一部分，并把结果写入"QR 简历 STAR 指标"，没有说明数据授权范围。使用前需要确认可否用于课程之外的场景。
-7. **报告口径的诚实性约束**：蓝图的交付物包含"QR 简历 STAR 实证指标和面试深挖问答手册"。在污染、掩码前视、基准错位都没有解决前，不应对外引用 IC=0.088、超额 13.8% 之类的数字。
-8. **更长期限的验证**：IC 在 10 日仍保留一半（1.2 节），蓝图的标签只到 `y_10`。如果要找慢信号，应当测试 20 日及以上。
+以下为合成数据和源码复核，不能当作投资绩效。
 
----
+| 观察 | 对应证据 | 计划处理 |
+|---|---|---|
+| 缺基准时，绝对收益和 Sharpe 被作为超额指标返回 | [Rust 汇总](../rust/factorlib_core/src/backtest/stocks.rs#L579) | 1A 明确绝对模式和缺失处理 |
+| 同一合成序列按 252 日年化得到 Rust −7.6271、Python −5.6343 | [Python 复利计算](../python/factorlib/core/evaluate.py#L420) 与 [Rust 统计](../rust/factorlib_core/src/backtest/stocks.rs#L541) | 1A 统一 IR 分子和统计区间 |
+| 12 只股票固定排序，改空第 3 日最高分股票的未来收益，第 3、4 日 Top 换手从 0 变为 25% | [分组前过滤收益](../rust/factorlib_core/src/metrics/quantile.rs#L106) | 1A 先分组，后做事后收益统计 |
+| 40 只股票的 CLARABEL 单期测试中，turnover_penalty 从 0.0015 调到 1，最大权重变化为 0。将买卖系数缩至四分之一，换手约从 40% 上升到 50% | [目标函数](../python/factorlib/markets/stocks/optimizer.py#L1035) | 1B 验证参数传递和实际解 |
+| 上一期目标直接进入下一日求解，权重路径和线程字段在配置转换后缺失 | [优化器](../python/factorlib/markets/stocks/optimizer.py#L1602)、[配置转换](../python/factorlib/markets/stocks/optimizer.py#L1420) | 1B 与 3B 分别处理 |
+## 6. 附录：探针清单与局限
 
-## 6. 修订后的模块裁决与路线
-
-### 6.1 模块与实验裁决
-
-| 项 | 裁决 | 涉及文件 | 一句话理由 |
-|---|---|---|---|
-| ① FeatureLake / 重写 Panel | **MODIFY（缩）** | 新增独立 memmap 模块 | float32 memmap 加日索引即可，不动 `Panel` |
-| ② FactorXRay（Barra 解剖） | **KEEP** | 新增脚本 | 批量截面回归，GPU/numpy 就能做，价值最高 |
-| ③ 半衰期谱 / 聚类 | **MODIFY** | 同 ② | 探针 5 已给出结论：84.5% 是慢因子，聚类意义有限，并入 ② |
-| ④ STGP 师生蒸馏 | **KILL** | `gp/engine.py` | 保真度无法验证、教师可能被污染、2025+ 无法验证 |
-| ⑤ Rust 时序衍生 | **DEFER** | — | 信号本身偏慢，先用少量因子验证时序衍生是否有增益 |
-| ⑥ predict/ 重写 | **MODIFY** | `ml/dataset.py` | 只保留 Ridge + 一个 GBDT 或 MLP；砍 ST-Attention、三目标损失、XGB/CatBoost、Stacking |
-| ⑦ 真双期 QP | **KILL（当前口径下）** | `optimizer.py` | α5d 相对 α1d 增量很弱，单期 QP 已拿到大部分净收益 |
-| ⑧ 摩擦漏斗 / 容量 | **KEEP + MODIFY** | `backtest.py`、`ares_bridge.py` | 先修基准错位，容量改用 30 分钟参与率 |
-| Exp1 | **KEEP** | | |
-| Exp2 | **MODIFY** | | 砍成 3 特征集 × 2 标签 × 3 模型；明确标注污染 |
-| Exp3 | **MODIFY** | | 保留漏斗，去掉真双期，改成"现有单期 QP 的基准与成本敏感性" |
-| Exp4 | **DEFER** | | 先修基准，且 DSR 的试验数无法确定 |
-| Exp5 | **KILL** | | 蒸馏无法验证，2025+ 缺教师 |
-
-> 与初版裁决的差异：⑦ 从 DEFER 升级为 KILL（探针 4 与 5 的证据），⑥ 进一步收窄（探针 3 的证据）。
-
-### 6.2 建议的执行顺序
-
-1. **先修测量**（不涉及模型）：
-   - 修复 `bench_ret` 的 2 日错位，并补上日期对齐回归测试（涉及核心代码，必须过 `bash scripts/verify.sh --all`）。
-   - 在评估层禁止用标签 NaN 筛行，改用事前可知的在池掩码。
-2. **再做解剖（Exp1）**：
-   - 对 400 因子做 Barra 42 因子回归，找出风格纯度与特质残差 IC。
-   - 目的是判断这批因子里真正的增量 alpha 有多少，而不是继续堆模型。
-3. **模型层保持克制**：
-   - 以 Ridge（rank-gauss 目标）为基线，再加一个 LightGBM 或 MLP 做对照，多种子 bagging 后再判断增益。
-   - 评估指标同时看 RankIC、ICIR、预测自相关，不只看 Pearson IC。
-4. **组合层不改**：沿用现有单期 `BarraPortfolioOptimizer`，只做敏感性（`turnover_penalty`、`max_daily_turnover`、`reserve_cash`）。
-5. **污染处置**：用 2025+ 的 `rq` 白盒数据，做一个纯白盒基线的盲测，作为唯一干净样本外参照。
-
----
-
-## 7. 附录：探针清单与局限
-
-### 7.1 脚本与复现
+### 6.1 脚本与复现
 
 | 探针 | 脚本 | 产出 | 备注 |
 |---|---|---|---|
@@ -346,17 +305,10 @@
 | 探针 5 | [probe5_ic_lag.py](../scripts/probes/probe5_ic_lag.py) | 控制台输出 | 约 2 分 43 秒 |
 | 探针 3 | [probe3_models.py](../scripts/probes/probe3_models.py) | `runs/probes/probe3_results.npy` | 约 4 分 52 秒 |
 
-### 7.2 局限
+### 6.2 局限
 
 - 所有探针只用 2023–24 做测试，覆盖一个完整的微盘危机（2024 年初）和一次急涨（2024 年 9 月），样本有限；且受 1.1 节污染影响。
 - 探针 3：单种子，未做 bagging；训练集子采样；MLP 与 LightGBM 未调参，结论只表明"差距不大"。
 - 探针 4：只覆盖 1000 万 AUM；冲击成本与容量没有建模；回测使用的是现有 `barra_qp` 配置，参数没有为这个信号调优。
 - 探针 1 无法区分"后见之明筛选"与"因子真稳定"。
 - 标签掩码对 IC 的影响（1.4 节）用 `barra` 的 `y_1` 与 Ridge 信号估计，没有验证对其他模型的影响幅度。
-- 没有读 Rust 端回测引擎，基准错位的根因归属只是推断。
-- 脚本没有跑 `ruff` 与 `verify.sh`，不能直接提交。
-
-### 7.3 建议的提交标题（待门禁通过后）
-
-- `test(probe): 添加 anon400 选择偏差、IC 滞后与模型对照探针脚本`
-- `fix(backtest): 修复基准收益 bench_ret 与组合收益错位 2 日`（涉及核心代码，需单独提交并补回归测试）

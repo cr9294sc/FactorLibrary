@@ -1,18 +1,19 @@
 # FactorLibrary: 双市场量化因子挖掘、深度学习 (DL Alpha) 与实盘回测平台
 
+> [QuantENV × FactorLibrary v3.1 执行计划](quantenv_factorlibrary_fusion_blueprint.md) 记录待实施的重构。当前使用 Python 包和脚本。A 股自动基准、分组掩码与持仓反馈有已知限制，见[审计记录](docs/quantenv_fusion_blueprint_audit.md)。
+
 <div align="center">
 
 [![Python](https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Rust](https://img.shields.io/badge/Rust-2021_Edition-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![PyO3](https://img.shields.io/badge/PyO3-0.22+-blue)](https://pyo3.rs/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.4+-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.163+-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![Polars](https://img.shields.io/badge/Polars-1.0+-CD792C?logo=polars&logoColor=white)](https://pola.rs/)
 [![LightGBM](https://img.shields.io/badge/LightGBM-4.0+-008080)](https://lightgbm.readthedocs.io/)
-[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+![License](https://img.shields.io/badge/License-MIT-green.svg)
 
 <h3>极速 Rust 原生计算内核 × 现代 Python 科学计算与 PyTorch 生态</h3>
-<p><b>期货 (1d+1m) 与 A 股 (1d) 双市场统一底座 → DSL / Python 因果沙箱 → STGP 遗传规划与 PyTorch 1d DL Alpha 自动挖掘 → Rust Spanning 三关正交准入 → FastAPI 分市场 Web 投研工作台</b></p>
+<p><b>双市场研究面板 → 因子挖掘与合成 → 组合优化 → Rust 撮合 → 绩效与归因报告</b></p>
 
 </div>
 
@@ -39,9 +40,9 @@
 - [分模块生产级 CLI 脚本指南](#分模块生产级-cli-脚本指南)
   - [1. 种子因子入库 (`init_seed_factors.py`)](#1-种子因子入库-init_seed_factorspy)
   - [2. 强类型遗传规划独立挖掘 (`run_gp.py`)](#2-强类型遗传规划独立挖掘-run_gppy)
-  - [3. Purged Walk-Forward 机器学习独立合成 (`run_ml.py`)](#3-purged-walk-forward-机器学习独立合成-run_mlpy)
-  - [4. 期货实盘向量化回测 (`run_backtest.py`)](#4-期货实盘向量化回测-run_backtestpy)
-  - [5. 现代化 6 阶段量化因子研发 Web 工作台 (`run_web.py`)](#5-现代化-6-阶段量化因子研发-web-工作台-run_webpy)
+  - [3. PyTorch 1d 深度学习因子滚动训练](#3-pytorch-1d-深度学习因子滚动训练-run_dlpy)
+  - [4. Purged Walk-Forward 机器学习独立合成 (`run_ml.py`)](#4-purged-walk-forward-机器学习独立合成-run_mlpy)
+  - [5. 期货与 A 股实盘向量化回测](#5-期货与-a-股实盘向量化回测-run_backtestpy)
   - [6. 全资产代码质量认证门禁 (`verify.sh`)](#6-全资产代码质量认证门禁-verifysh)
   - [7. A 股统一回测、MOSEK 组合优化与用户手册](#7-a-股统一回测mosek-组合优化与用户手册)
 - [Python SDK 核心编程范式](#python-sdk-核心编程范式)
@@ -63,7 +64,7 @@
 
 **FactorLibrary** 是一个专为中国商品与股指期货市场打造的工业级量化因子挖掘与实盘回测平台。平台严格遵循「**市场无关计算内核（Core）**」与「**市场适配层（MarketAdapter）**」的绝对解耦设计原则，核心热路径采用 Rust 原生实现并通过 PyO3 导出为极速扩展库，上层采用 Python 构建灵活强大的量化研究全生命周期工作流。
 
-系统全流程实现**严密防未来函数**因果对齐机制，从原始微观高频行情流式清洗、VWAP 撮合价提取，到 AST 代数化简、强类型遗传规划（STGP）批量挖掘、五步准入漏斗、Purged Walk-Forward 机器学习多因子合成，直至手数离散化实盘语义回测与交互式 Plotly HTML 报告产出，支持百代万级表达式高并发快速评估。同时预留了完整的 A 股股票市场扩展适配接口规范。
+系统采用交易日历与信号、执行时钟分离的设计，从原始微观高频行情流式清洗、VWAP 撮合价提取，到 AST 代数化简、强类型遗传规划（STGP）批量挖掘、五步准入漏斗、Purged Walk-Forward 机器学习多因子合成，直至手数离散化实盘语义回测与交互式 Plotly HTML 报告产出，支持百代万级表达式高并发快速评估。同时预留了完整的 A 股股票市场扩展适配接口规范。
 
 ---
 
@@ -137,19 +138,19 @@ flowchart TD
    - 基于唯一代数指纹 `canon_hash` 精确去重，四阶段生命周期流转：`candidate` $\to$ `accepted` $\to$ `active` $\to$ `deprecated`；
    - 完备记录实验批次轨迹（`run_tracker`）与跨样本段（Train/Valid/Test）多预测期数（1, 3, 5, 10, 20）评估指标。
 5. **Purged Walk-Forward 机器学习多因子合成**：
-   - 按年扩展（Expanding）与滚动（Rolling）重训机制，训练/验证/测试严密时序隔离带（Purge Window = $h$），杜绝标签重叠前瞻泄露；
+   - 支持按年扩展与滚动重训。隔离至少 h 个交易日，研究时还需核对目标收益的实际成熟时刻。
    - 截面中位数极值截断（MAD Winsorization）与排序高斯化（Rank Gauss）；
    - 支持 Equal Weight、Rolling ICIR、Ridge 与 LightGBM 截面排序回归。
 6. **期货实盘交易语义向量化回测**：
-   - 统一遵循米筐 `trading_date`，信号基于 $T$ 日收盘生成，执行于 $T+1$ 开盘前 30 分钟真实成交价 $\text{VWAP} = \sum(\text{close} \times \text{volume}) / \sum \text{volume}$；
+   - 统一遵循米筐 `trading_date`，信号基于 $T$ 日收盘生成，执行于 $T+1$ 开盘后首 30 分钟真实成交价 $\text{VWAP} = \sum(\text{close} \times \text{volume}) / \sum \text{volume}$；
    - 目标连续权重动态转为品种整数手数；
    - 涨跌停锁死阻断、换月平旧开新双边手续费与滑点、动态保证金超限强平阻断；
    - 严格满足每日盯市记账恒等式：$\text{Cash}_d + \sum (\text{lots}_{i,d} \times \text{settle}_{i,d} \times \text{Multiplier}_i) == \text{Equity}_d$。
 7. **全资产交付与质量认证门禁体系**：
    - 内置 `bash scripts/verify.sh --all`，涵盖暂存区数据安全审计、`uv lock --check`、YAML/TOML 配置校验、Rust `rust-analyzer` / 零警告 Clippy / `cargo test`（43 项）、Python Ruff / Pytest（216 项）、因果摄动防未来函数审计（4 项）及全量 CLI 入口体检。
 8. **A 股双源独立架构与 Barra/MOSEK 实盘级回测**：
-   - 物理分库、运行时协同：`stocks/rq`（50+ 量价/估值/指数权重字段，加载时自动通过 `RiskView` 只读挂载 `barra` 的 `vwap_open_30m` 标签与 CNE5 风格）+ `stocks/barra`（`VwapBegin30`、42 因子日频协方差 `risk_store`）；
-   - 通过 [`BarraPortfolioOptimizer`](python/factorlib/markets/stocks/optimizer.py) 调用本地 `MOSEK` / `CLARABEL` 求解 Barra 低秩 QP 与跨期 Horizon LP，统一由 [`scripts/run_stocks_backtest.py`](scripts/run_stocks_backtest.py) 驱动 Rust T+1 整手撮合。
+   - 物理分库、运行时协同：`stocks/rq`（量价/估值/指数权重字段，加载时自动通过 `RiskView` 只读挂载 `barra` 的 `vwap_open_30m` 标签与 CNE5 风格）+ `stocks/barra`（`VwapBegin30`、42 因子日频协方差 `risk_store`）；
+   - 通过 [`BarraPortfolioOptimizer`](python/factorlib/markets/stocks/optimizer.py) 调用本地 `MOSEK` / `CLARABEL` 求解 Barra 低秩 QP ，统一由 [`scripts/run_stocks_backtest.py`](scripts/run_stocks_backtest.py) 驱动 Rust T+1 整手撮合。
    - 完整操作指南见 **[《A 股量化全流程用户使用手册》](docs/stocks_user_guide.md)**。
 
 ---
@@ -193,38 +194,6 @@ bash scripts/verify.sh --fast
 bash scripts/verify.sh --all
 ```
 
-### 3. 建立与启动双市场 Web 投研工作台服务 (Web Workbench Service)
-
-平台内置基于 **FastAPI + Uvicorn** 的单栈 HTTP 服务与原生 ES 模块前端（`python/factorlib/frontend/`，已定位为**只读台账浏览 + 单因子实验室**）：
-
-```bash
-# 方式 1：默认启动（自动加载本地 data/derived/futures/v1 与 data/derived/stocks/rq 真实面板，监听 127.0.0.1:8080）
-python scripts/run_web.py
-
-# 方式 2：使用打包注册的 CLI 命令启动并指定默认市场与端口
-factorlib-web --host 0.0.0.0 --port 8080 --market stocks
-
-# 方式 3：通过 Uvicorn 直接挂载 ASGI 应用实例
-uvicorn factorlib.workbench_server:app --host 127.0.0.1 --port 8080
-
-# 方式 4：强制启用内置合成演示面板（无需本地 Parquet 数据即可开箱体验全部 5 大页面与 GP/DL 挖矿）
-python scripts/run_web.py --synthetic --port 8080
-```
-
-服务启动后可访问：
-- **Web 交互投研工作台**：`http://127.0.0.1:8080`（支持 `#/{futures|stocks}/{data|lab|compare|mining|registry}` 路由直达）
-- **OpenAPI 交互文档**：`http://127.0.0.1:8080/docs`
-
-#### Web 工作台 5 大核心页面与操作流
-
-| 页面路由 | 页面名称 | 核心功能与投研操作 |
-|---|---|---|
-| `#/{market}/data` | **① 数据与特征池中心** | 面板体检卡 (`data_version`、缺失率、样本 Split 预览)、`1d` 真实 K 线与多标的归一化对比浏览器、`1m` 扩展特征包按需挂载、命名 `FeatureSet` 可视化编辑与版本对比 |
-| `#/{market}/lab` | **② 单因子实验室** | 左侧字段/扩展/68 算子/12 后处理目录树，中部 Rust DSL 与 Python `compute(context)` 双模态编辑器 + 声明式后处理链，右侧毫秒级探针（耗时、覆盖率、20 分箱截面分位数分布直方图、防未来函数静态拦截） |
-| `#/{market}/compare` | **③ 回测结果与对比** | **单因子模式**：Layer 1 Schema v4 全市场 IC/RankIC/PercIC/5dIC、分层净值 (`G1..G5` / `G1..G10`)、多空/多头超额组合、风格暴露归因、Layer 2 实盘逐日盯市回测与 **FactorLab MCP 线上权威基准同屏对账**；**多因子 A/B 模式**：2~6 因子严格 OOS 交集对比、Rust `cross_correlation` 热力图与 Spanning 正交残差累积 IC |
-| `#/{market}/mining` | **④ 挖掘 / DL 训练中心** | 支持 **STGP 批量挖掘**、**PyTorch 1d DL Alpha 滚动训练**（`GRU` / `Spatio-Temporal Attention` / `Gated-MLP` / `1D-TCN`）、**二层合成与消融**三类配方组装，一键生成 `sha256` 冻结 `recipe_id`，提供「`▶ 后台独立启动` (`start_new_session=True`)」与「`⧉ 复制 CLI 命令`」双出口及实时进度/PID/日志尾行看板 |
-| `#/{market}/registry` | **⑤ 审核与注册库** | 市场隔离的 `candidate` 待审候选队列与资产台账 (`accepted`/`active`/`deprecated`)，支持一键触发**「批量三关准入审计」**（关 1 `|ICIR|` + 换手 + Rust 去重 $\max|\rho|<0.60$ → 关 2 Rust MGS2 Spanning 正交残差 $t$-stat → 关 3 二层 Walk-Forward 合成消融费后 $\Delta\text{Sharpe}$）与同 `FeatureSet` 家族变体配额去重 |
-
 ---
 
 ## 数据管理与面板构建
@@ -233,7 +202,7 @@ python scripts/run_web.py --synthetic --port 8080
 
 平台默认支持米筐（Ricequant）格式期货历史行情数据资产（只读存放于 `exports/` 目录，约 12.7GB）：
 - `bar_1d/`：全品种日线 OHLCV、持仓量、结算价与成交额；
-- `bar_1m/`：全品种分钟线，用于流式提取 $T+1$ 开盘前 30 分钟真实成交价 VWAP；
+- `bar_1m/`：全品种分钟线，用于流式提取 $T+1$ 开盘后首 30 分钟真实成交价 VWAP；
 - `calendar/`：统一交易日历 (`calendar.parquet`)；
 - `dominant_mapping/`：主力合约映射字典（`rule=3` 避开交割月流动性枯竭）；
 - `roll_yield/`：展期收益率衍生数据；
@@ -358,7 +327,7 @@ python scripts/init_seed_factors.py \
 
 ### 2. 强类型遗传规划独立挖掘 (`run_gp.py`)
 
-启动多岛模型（Islands Topology）并行演化，支持静态 YAML 或直接加载 Web 冻结的 `--recipe <recipe_id>`：
+启动多岛模型（Islands Topology）并行演化，支持静态 YAML 或直接加载 注册库中冻结的 `--recipe <recipe_id>`：
 
 ```bash
 # 按配置文件启动
@@ -372,7 +341,7 @@ python scripts/run_gp.py \
   --min-valid-icir 0.3 \
   --runs-dir runs
 
-# 按 Web 端冻结的不可变配方启动 (自动同步心跳与 candidate 入库)
+# 按 注册库中冻结的不可变配方启动 (自动同步心跳与 candidate 入库)
 python scripts/run_gp.py --recipe <recipe_id> --market futures
 ```
 
@@ -420,14 +389,7 @@ python scripts/run_backtest.py \
   --fees configs/futures/fees.yaml
 ```
 
-### 6. 双市场量化因子研发 Web 工作台 (`run_web.py` / `factorlib-web`)
-
-```bash
-# 启动 FastAPI + Uvicorn 双市场研发工作台
-python scripts/run_web.py --host 127.0.0.1 --port 8080
-```
-
-### 7. 全资产代码质量认证门禁 (`verify.sh`)
+### 6. 全资产代码质量认证门禁 (`verify.sh`)
 
 所有开发者在提交代码前**必须**运行的质量认证脚本，提供多种执行模式：
 
@@ -642,18 +604,18 @@ Rust 内核原生注册 **128 项**向量化与时序算子（完整覆盖 Facto
 
 1. **时序因果对齐**：
    - 统一使用米筐 `trading_date`；
-   - $T$ 日所有因子值、复权因子、截面标签与主力合约映射只能读取截至 $T$ 日 15:00 收盘已知的数据；
+   - T 日因子、复权因子、事前在池掩码与主力合约映射只能读取截至 T 日 15:00 已发布的数据。未来标签独立存储。
    - 静态类型检查器阻断任何前向负数位移（如 `delay(x, -1)`）及未来标签。
 2. **真实实盘撮合成交机制**：
    - 严禁使用 $T$ 日收盘价直接作为成交价（收盘价已包含因果信息）；
-   - 执行撮合统一使用 $T+1$ 开盘前 30 分钟基于 1m bar 计算的真实加权平均价：
+   - 执行撮合统一使用 $T+1$ 开盘后首 30 分钟基于 1m bar 计算的真实加权平均价：
      $$\text{VWAP}_{T+1} = \frac{\sum_{t=1}^{30} (\text{close}_t \times \text{volume}_t)}{\sum_{t=1}^{30} \text{volume}_t}$$
    - 严禁使用 `turnover / volume`，彻底规避郑商所历史成交额置零除零隐患。
 3. **换月展期状态机与双边摩擦**：
    - 遵循 `dominant_mapping`（`rule=3` 避开交割月流动性枯竭）；
    - 换月日旧合约平仓与新合约开仓严格独立记账，按各自真实成交价双边计收手续费与滑点，严禁跨合约价格直接作差。
 4. **机器学习时序隔离 (Purged Walk-Forward)**：
-   - 训练集与验证集末尾精确剔除 $h$ 天标签重叠区间（Purge Window = $h$），消除标签重叠带来的样本穿透；
+   - 训练和验证至少隔离 h 个交易日，另核验标签是否在下一阶段冻结前完全实现。
    - 验证集与测试集前端设置静默隔离期（Embargo Window）。
 5. **逐日盯市 (Mark-to-Market) 守恒定律**：
    - 每日收盘记账严格满足资金守恒恒等式：
@@ -682,15 +644,13 @@ Rust 内核原生注册 **128 项**向量化与时序算子（完整覆盖 Facto
 ```text
 FactorLibrary/
 ├── python/factorlib/                      # 主 Python 算法包
-│   ├── core/                              # 面板容器、DSL、评估体系、组合优化、三关准入审计 (admission_audit)、工作台服务 (workbench)
+│   ├── core/                              # 面板容器、DSL、评估体系、组合优化、三关准入审计 (admission_audit)
 │   ├── dl/                                # PyTorch 1d 深度学习因子管线 (Dataset、Gated-MLP/GRU/TCN/ST-Attention、IC Loss、Walk-Forward Trainer)
-│   ├── frontend/                          # 零构建原生 ES 模块双市场 Web 工作台 (index.html, main.js, pages/{data,lab,compare,mining,registry}.js)
 │   ├── gp/                                # 强类型遗传规划自动化因子挖掘系统 (原语、变异、多岛拓扑、准入漏斗)
 │   ├── ml/                                # Purged Walk-Forward 机器学习多因子合成 (预处理、切分、LGBM、Ridge)
-│   ├── markets/                           # 双市场 Profile 适配层 (MarketProfile 协议与注册中心)
-│   │   ├── futures/                       # 期货 Profile、实盘回测、Ledoit-Wolf 组合、1m 扩展包与 ETL 清洗流
-│   │   └── stocks/                        # A 股双源适配层 (panel_loader, ares_bridge, bridge, barra, optimizer, backtest)
-│   └── workbench_server.py                # FastAPI + Uvicorn 单栈服务端入口 (/api/{market}/... 路由隔离)
+│   └── markets/                           # 双市场 Profile 适配层 (MarketProfile 协议与注册中心)
+│       ├── futures/                       # 期货 Profile、实盘回测、Ledoit-Wolf 组合、1m 扩展包与 ETL 清洗流
+│       └── stocks/                        # A 股双源适配层 (panel_loader, ares_bridge, bridge, barra, optimizer, backtest)
 ├── rust/factorlib_core/                   # Rust 极速计算内核
 │   ├── src/ops/                           # 128 项向量化、逐元素、Welford/单调队列、多元 WLS 残差算子 + 12 项后处理算子
 │   ├── src/expr/                          # AST 语法树、词法语法分析、静态类型检查、代数规范化、分片 LRU 缓存
@@ -706,7 +666,8 @@ FactorLibrary/
 │   ├── factorlab_1d_operator_alignment.md # FactorLab 106 算子与变量全量对齐规约
 │   ├── factorlab_mcp_catalog.md           # FactorLab MCP 算子与变量手册
 │   ├── futures_platform_plan.md           # 期货量化平台技术白皮书
-│   └── superpowers/                       # 精简版显式挖因子设计规范 (v2.1) 与演进路线图 (v2)
+│   └── quantenv_fusion_blueprint_audit.md # 探针和测量审计记录
+├── quantenv_factorlibrary_fusion_blueprint.md  # v3.1 唯一执行计划
 ├── exports/                               # 只读米筐原始期货 Parquet 数据资产 (已 gitignore)
 ├── data/                                  # 原始股票数据 (raw/stocks/{rq,barra})、派生面板 (futures/v1, stocks/{rq,barra}) 与 SQLite 因子库
 ├── runs/                                  # 实验产出目录 (心跳进度、日志、模型权重、HTML 诊断报告，已 gitignore)
@@ -721,22 +682,12 @@ FactorLibrary/
 针对 A 股股票市场研究、因子对账与机构级 Barra 组合优化，系统通过 **「双源物理分库 (`rq` + `barra`) + 运行期单向桥接 (`RiskView` / `SignalBridge`) + 本地 MOSEK 凸优化 + Rust 实盘状态机」** 实现零手动调参闭环（详细操作指南见 [`docs/stocks_user_guide.md`](docs/stocks_user_guide.md)）：
 
 1. **A 股 Profile 与 Rust 持仓回测 (`StocksProfile`, `rust/factorlib_core/src/backtest/stocks.rs`)**：1 手 = 100 股，乘数 1.0，无杠杆，支持真实非对称税费（买入佣金含 5 元最低消费 + 过户费、卖出印花税）与 `flat` 单边费率双模式，严格执行 `T+1` 锁仓与涨跌停/停牌阻断；
-2. **双源协同底座 (`stocks/rq` & `stocks/barra`)**：`data/derived/stocks/rq/` 覆盖 `2015-11-01 ~ 2026-11-06`（5,478 只 A 股，50+ 量价/估值/指数权重字段），加载时自动通过 `RiskView` 只读挂载 `barra` 的 `vwap_open_30m` 标签（`y_h` / `y_idio_h`）与 10 维 CNE5 风格暴露；`data/derived/stocks/barra/` 覆盖 `2016-01-06 ~ 2026-11-10`（5,642 只 A 股，含 `VwapBegin30` 与 42 因子日频协方差 `risk_store/`），所有回测统一经 `SignalBridge` 落盘至 `barra` 以 `vwap_open_30m_adj` 撮合；
+2. **双源协同底座 (`stocks/rq` & `stocks/barra`)**：`data/derived/stocks/rq/` 覆盖 `2015-11-01 ~ 2026-11-06`（5,478 只 A 股，量价/估值/指数权重字段），加载时自动通过 `RiskView` 只读挂载 `barra` 的 `vwap_open_30m` 标签（`y_h` / `y_idio_h`）与 10 维 CNE5 风格暴露；`data/derived/stocks/barra/` 覆盖 `2016-01-06 ~ 2026-11-10`（5,642 只 A 股，含 `VwapBegin30` 与 42 因子日频协方差 `risk_store/`），所有回测统一经 `SignalBridge` 落盘至 `barra` 以 `vwap_open_30m_adj` 撮合；
 3. **本地 MOSEK 求解器与策略预设 (`configs/stocks/backtest.yaml`)**：`BarraPortfolioOptimizer` 优先读取 `configs/stocks/mosek.lic` 调用 `MOSEK`（支持 `CLARABEL`/`OSQP` 容错降级），`scripts/run_stocks_backtest.py` 内置 `default`（Barra QP + 非对称税费）、`quantile`（分位等权基线）与 `factorsim_match`（`shifted_signal.parquet` + `0.003` 单边费率 + `0.9` 仓位）三大预设；
-4. **Web 基准与 FactorLab MCP (`bt_bb3a04da6b20456ab444dcb7e5450949`) 对账实例 (`Volume_Price_2_H5_2`)**：
+4. **黄金因子对账**（`Volume_Price_2_H5_2`）。保留表达式与后处理顺序供复现。跨时钟的历史绩效表不作为新研究基准。
    - 因子表达式：`neg(add(cs_zscore(ts_corr(close_hfq, log_amount, 20)), cs_zscore(ts_std(c2c_ret, 20))))`
    - 8 步后处理链：`baseUniMask -> trdMask -> dropNewStock:120 -> MAD:3 -> zScore -> indNeut:sector -> decay:5 -> rank`
 
-| 核心评价指标 (2016-01-04 ~ 2024-12-31) | 本地 Web 引擎 (`open_adj` 无前视主口径) | 本地对照口径 (`vwap_adj` 全天均价) | FactorLab MCP 线上基准 (`vwap30`) | 对账结论 |
-|---|---:|---:|---:|---|
-| **1d RankIC 均值** | `0.0343` | `0.0416` | `0.0431` | ✔ 高度吻合（`vwap` 口径偏差仅 `0.0015`） |
-| **1d RankIC IR** | `0.3119` | `0.3986` | `0.4019` | ✔ 高度吻合（`vwap` 口径偏差仅 `0.0033`） |
-| **RankIC > 0 胜率** | `63.30%` | `66.59%` | `67.96%` | ✔ 同向稳定 |
-| **5d Pearson IC** | `0.0273` | `0.0294` | `0.0332` | ✔ 跨周期衰减一致 |
-| **5d RankIC (Spearman)** | `0.0618` | `0.0636` | `0.0659` | ✔ 5 日秩相关高度一致 |
-| **G10 多头年化超额 (vs 000985)** | **`+11.97%`** | `+8.49%` | `+1.26%` | ✔ `open_adj` 消除日内均价稀释，完整保留早盘 Alpha |
-| **G10 多头超额夏普** | **`1.3391`** | `0.5142` | `0.1642` | ✔ 无前视开盘执行夏普显著占优 |
-| **加法超额最大回撤** | **`19.83%`** | `21.06%` | `28.73%` | ✔ 回撤控制更优 |
 
 ---
 

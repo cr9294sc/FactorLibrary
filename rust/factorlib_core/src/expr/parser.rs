@@ -327,17 +327,20 @@ fn coerce_for_slot(node: ASTNode, expected: DataType) -> ASTNode {
     node
 }
 
+fn fixed_args<const N: usize>(name: &str, args: Vec<ASTNode>) -> Result<[ASTNode; N], ParseError> {
+    args.try_into()
+        .map_err(|args: Vec<ASTNode>| ParseError::ArityMismatch {
+            op: name.to_string(),
+            expected: N,
+            actual: args.len(),
+        })
+}
+
 fn build_call_node(name: &str, mut args: Vec<ASTNode>) -> Result<ASTNode, ParseError> {
     if let Some(op) = UnaryOp::from_name(name) {
-        if args.len() != 1 {
-            return Err(ParseError::ArityMismatch {
-                op: name.to_string(),
-                expected: 1,
-                actual: args.len(),
-            });
-        }
+        let [a0] = fixed_args(name, args)?;
         let (t0, _) = op.signature();
-        let a0 = coerce_for_slot(args.remove(0), t0);
+        let a0 = coerce_for_slot(a0, t0);
         return Ok(ASTNode::UnaryCall {
             op,
             arg: Box::new(a0),
@@ -345,16 +348,10 @@ fn build_call_node(name: &str, mut args: Vec<ASTNode>) -> Result<ASTNode, ParseE
     }
 
     if let Some(op) = BinaryOp::from_name(name) {
-        if args.len() != 2 {
-            return Err(ParseError::ArityMismatch {
-                op: name.to_string(),
-                expected: 2,
-                actual: args.len(),
-            });
-        }
+        let [a0, a1] = fixed_args(name, args)?;
         let (t0, t1, _) = op.signature();
-        let a1 = coerce_for_slot(args.pop().unwrap(), t1);
-        let a0 = coerce_for_slot(args.pop().unwrap(), t0);
+        let a0 = coerce_for_slot(a0, t0);
+        let a1 = coerce_for_slot(a1, t1);
         return Ok(ASTNode::BinaryCall {
             op,
             lhs: Box::new(a0),
@@ -363,17 +360,11 @@ fn build_call_node(name: &str, mut args: Vec<ASTNode>) -> Result<ASTNode, ParseE
     }
 
     if let Some(op) = TernaryOp::from_name(name) {
-        if args.len() != 3 {
-            return Err(ParseError::ArityMismatch {
-                op: name.to_string(),
-                expected: 3,
-                actual: args.len(),
-            });
-        }
+        let [a0, a1, a2] = fixed_args(name, args)?;
         let (t0, t1, t2, _) = op.signature();
-        let a2 = coerce_for_slot(args.pop().unwrap(), t2);
-        let a1 = coerce_for_slot(args.pop().unwrap(), t1);
-        let a0 = coerce_for_slot(args.pop().unwrap(), t0);
+        let a0 = coerce_for_slot(a0, t0);
+        let a1 = coerce_for_slot(a1, t1);
+        let a2 = coerce_for_slot(a2, t2);
         return Ok(ASTNode::TernaryCall {
             op,
             cond: Box::new(a0),
@@ -431,6 +422,24 @@ pub fn parse_expr(input: &str) -> Result<ASTNode, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_arity_errors_report_the_original_argument_count() {
+        for (expr, expected, actual) in [
+            ("neg(close, open)", 1, 2),
+            ("add(close)", 2, 1),
+            ("where(close, open)", 3, 2),
+        ] {
+            assert!(
+                matches!(
+                    parse_expr(expr),
+                    Err(ParseError::ArityMismatch { expected: e, actual: a, .. })
+                        if (e, a) == (expected, actual)
+                ),
+                "{expr}"
+            );
+        }
+    }
 
     #[test]
     fn test_parser_depth_limit_blocks_overflow() {

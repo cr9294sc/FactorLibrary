@@ -260,9 +260,11 @@ def test_panel_load_isolates_aux_fields_from_dsl_and_python_sandbox(tmp_path: Pa
 
     # Rust Engine 对 aux 字段不可见
     engine = panel.to_rust_engine()
-    for bad_field in ("exec_vwap", "is_roll", "settle_raw", "r_exec_next"):
-        with pytest.raises(ValueError):
+    for bad_field in ("exec_vwap", "is_roll", "settle_raw"):
+        with pytest.raises(KeyError):
             engine.eval(bad_field)
+    with pytest.raises(ValueError):
+        engine.eval("r_exec_next")
 
     # Python 因子沙箱与静态探针对 aux 字段不可见
     from factorlib.core.probe import PythonFactorContext

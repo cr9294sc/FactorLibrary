@@ -13,6 +13,7 @@ r"""P2 验收测试：Rust 计算内核 (`factorlib_core`) 与 Python 参考实�
 
 from __future__ import annotations
 
+import gc
 import time
 from datetime import date, timedelta
 
@@ -1056,3 +1057,47 @@ def test_quantile_returns_finite_pairs_and_half_up_boundaries(sign: int) -> None
         assert np.all(np.abs(a[valid] - b[valid]) < 1e-9), key
     standalone = factorlib_core.calc_top_quantile_turnover(factor, mask, n_quantiles=4, sign=sign)
     np.testing.assert_array_equal(actual["top_turnover_series"], standalone["daily_turnover"])
+
+
+def test_engine_export_lifetime_and_cache_parity() -> None:
+    x = np.arange(36, dtype=np.float64).reshape(12, 3)
+    mask = np.ones_like(x, dtype=bool)
+    expr = "ts_mean(close, 3)"
+    reference = factorlib_core.Engine({"close": x}, mask).eval(expr, use_cache=False).copy()
+    engine = factorlib_core.Engine({"close": x}, mask)
+    single = engine.eval(expr)
+    (batch,) = engine.eval_batch([expr])
+    safe, invalid = engine.eval_batch_safe([expr, "("])
+    assert invalid is None and safe is not None
+    matrices = (single, batch, safe)
+    for matrix in matrices:
+        assert not matrix.flags.writeable
+        with pytest.raises(ValueError):
+            matrix[-1, 0] = -1.0
+        np.testing.assert_array_equal(matrix, reference, strict=True)
+
+    assert engine.cache_stats()["entries"] > 0
+    engine.clear_cache()
+    assert engine.cache_stats()["entries"] == 0
+    for matrix in matrices:
+        np.testing.assert_array_equal(matrix, reference, strict=True)
+    del engine
+    gc.collect()
+    for matrix in matrices:
+        np.testing.assert_array_equal(matrix, reference, strict=True)
+
+
+def test_engine_domain_errors() -> None:
+    x = np.ones((4, 5))
+    mask = x > 0
+    engine = factorlib_core.Engine({"close": x}, mask)
+    with pytest.raises(KeyError, match="missing_field"):
+        engine.eval("missing_field")
+    with pytest.raises(KeyError, match="missing_label"):
+        engine.rank_ic(x, label_name="missing_label")
+    with pytest.raises(ValueError):
+        engine.eval("(")
+    with pytest.raises(ValueError):
+        factorlib_core.Engine({"close": x.astype(np.float32)}, mask)
+    with pytest.raises(ValueError):
+        factorlib_core.calc_ic(x, x, mask[:-1])

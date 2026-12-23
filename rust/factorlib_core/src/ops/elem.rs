@@ -16,10 +16,9 @@ where
     F: Fn(f64) -> f64,
 {
     let (t, n) = x.dim();
-    if let Some(xs) = x.as_slice_memory_order() {
-        if !x.is_standard_layout() || t <= 1 || n <= 1 {
-            let mut out = Array2::<f64>::zeros((t, n).f());
-            let os = out.as_slice_memory_order_mut().unwrap();
+    let mut out = Array2::<f64>::zeros((t, n).f());
+    if x.t().is_standard_layout() {
+        if let (Some(xs), Some(os)) = (x.as_slice_memory_order(), out.as_slice_memory_order_mut()) {
             for (o, &v) in os.iter_mut().zip(xs.iter()) {
                 *o = if v.is_finite() {
                     clean_f64(f(v))
@@ -30,7 +29,6 @@ where
             return out;
         }
     }
-    let mut out = alloc_nan_matrix(t, n);
     for ((r, c), &v) in x.indexed_iter() {
         out[[r, c]] = if v.is_finite() {
             clean_f64(f(v))
@@ -48,10 +46,13 @@ where
 {
     let (t, n) = x.dim();
     debug_assert_eq!((t, n), y.dim());
-    if let (Some(xs), Some(ys)) = (x.as_slice_memory_order(), y.as_slice_memory_order()) {
-        if (!x.is_standard_layout() && !y.is_standard_layout()) || t <= 1 || n <= 1 {
-            let mut out = Array2::<f64>::zeros((t, n).f());
-            let os = out.as_slice_memory_order_mut().unwrap();
+    let mut out = Array2::<f64>::zeros((t, n).f());
+    if x.t().is_standard_layout() && y.t().is_standard_layout() {
+        if let (Some(xs), Some(ys), Some(os)) = (
+            x.as_slice_memory_order(),
+            y.as_slice_memory_order(),
+            out.as_slice_memory_order_mut(),
+        ) {
             for (o, (&vx, &vy)) in os.iter_mut().zip(xs.iter().zip(ys.iter())) {
                 *o = if vx.is_finite() && vy.is_finite() {
                     clean_f64(f(vx, vy))
@@ -62,7 +63,6 @@ where
             return out;
         }
     }
-    let mut out = alloc_nan_matrix(t, n);
     for col in 0..n {
         let xc = x.column(col);
         let yc = y.column(col);
@@ -627,6 +627,14 @@ mod tests {
         assert_eq!(rd[[0, 2]], 2.0);
         assert_eq!(rd[[0, 3]], -0.0);
         assert_eq!(rd[[0, 4]], -2.0);
+    }
+
+    #[test]
+    fn reversed_rows_use_logical_indices() {
+        let x = array![[1.0, 2.0], [3.0, 4.0]].slice_move(ndarray::s![..;-1, ..]);
+        let y = array![[10.0, 20.0], [30.0, 40.0]].reversed_axes();
+        assert_eq!(op_neg(&x), array![[-3.0, -4.0], [-1.0, -2.0]]);
+        assert_eq!(op_add(&x, &y), array![[13.0, 34.0], [21.0, 42.0]]);
     }
 
     #[test]

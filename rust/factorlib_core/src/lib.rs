@@ -8,8 +8,10 @@
 //! - `py`：PyO3 导出类 `Engine` 与工具函数
 
 #![allow(clippy::useless_conversion)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod backtest;
+pub mod error;
 pub mod expr;
 pub mod labels;
 pub mod metrics;

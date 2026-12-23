@@ -6,6 +6,8 @@ from datetime import date
 from pathlib import Path
 
 import pytest
+from factorlib import core
+from factorlib.core import config, errors
 from factorlib.core.config import (
     CapitalConfig,
     ConfigError,
@@ -30,6 +32,15 @@ from factorlib.core.config import (
     load_universe_config,
     validate_profile_configs,
 )
+
+
+def test_config_error_compatibility() -> None:
+    assert config.ConfigError is errors.ConfigError is core.ConfigError
+    assert issubclass(ConfigError, ValueError)
+    assert issubclass(ConfigError, core.FactorLibError)
+    with pytest.raises(ValueError) as caught:
+        DominantConfig(rule=4)
+    assert type(caught.value) is ConfigError
 
 
 def test_dominant_config_validation():
@@ -365,6 +376,8 @@ def test_stocks_dual_dataset_data_yaml(tmp_path: Path):
     assert barra_cfg.entry_window == "vwap_open_30m"
     assert barra_cfg.exec_price_mode == "vwap_open_30m_adj"
     assert barra_cfg.include_idiosyncratic_labels is True
+    assert rq_cfg.label_horizons == barra_cfg.label_horizons == (1, 2, 5, 10, 20)
+    assert load_data_config(Path("configs/futures/data.yaml")).label_horizons == (1, 3, 5, 10, 20)
     assert barra_cfg.universe_filters.use_source_base_univ_mask is True
     assert barra_cfg.universe_filters.exclude_bjse is True
 
@@ -478,3 +491,25 @@ def test_execution_config_m2_fields_and_backtest_yaml():
         ExecutionConfig(flat_fee_rate=-1e-4)
     with pytest.raises(ConfigError):
         ExecutionConfig(slip_bps=-0.5)
+
+
+@pytest.mark.parametrize(
+    ("label", "horizon"), [("y_1", 1), ("y_20", 20), ("y_idio_20", 20), ("r_exec_next", 1)]
+)
+def test_label_horizon_and_strict_freeze(label: str, horizon: int) -> None:
+    from factorlib.core.labels import assert_label_maturity, label_maturity_idx, parse_label_horizon
+
+    assert parse_label_horizon(label) == horizon
+    freeze = label_maturity_idx(3, horizon)
+    assert freeze == 4 + horizon
+    assert_label_maturity(3, freeze + 1, horizon)
+    with pytest.raises(errors.LookaheadViolationError):
+        assert_label_maturity(3, freeze, horizon)
+
+
+@pytest.mark.parametrize("label", ["y_0", "y_5d", "foo_5", "y_01", "y_idio_0", "y_5\n", " y_5"])
+def test_invalid_label_rejected(label: str) -> None:
+    from factorlib.core.labels import parse_label_horizon
+
+    with pytest.raises(ConfigError):
+        parse_label_horizon(label)

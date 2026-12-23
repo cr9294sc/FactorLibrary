@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
+import pytest
 from factorlib.core.evaluate import (
     calc_long_excess_metrics,
     evaluate_factor_v4_stats,
@@ -326,3 +327,72 @@ def test_evaluate_v4_stats_excludes_post_warmup_inactive_days() -> None:
                 rel_tol=1e-12,
                 abs_tol=1e-12,
             )
+
+
+def test_active_performance_initial_peaks_and_year_boundary() -> None:
+    from factorlib.core.evaluate import calc_active_performance_metrics
+
+    dates = ["20211231", "20221229", "20221230", "20230103"]
+    r = np.array([np.nan, -0.02, 0.03, 0.0])
+    b = np.array([np.nan, 0.01, 0.01, 0.005])
+    m = calc_active_performance_metrics(r, b, dates=dates, stat_start=1)
+    assert m["n_active_days"] == 3
+    assert math.isclose(m["annualized_active_return"], 252 * (-0.015 / 3))
+    assert math.isclose(
+        m["annualized_relative_return"], (0.98 * 1.03 / (1.01**2 * 1.005)) ** 84 - 1
+    )
+    te = math.sqrt(252 * (0.025**2 + 0.025**2) / 2)
+    assert math.isclose(m["tracking_error"], te)
+    assert math.isclose(m["information_ratio"], -1.26 / te)
+    assert math.isclose(m["active_max_drawdown"], 1.0 - 0.98 / 1.01)
+    assert math.isclose(m["additive_max_drawdown"], 0.03)
+    years = m["annual_breakdown"]
+    assert set(years) == {"2022", "2023"}
+    assert math.isclose(years["2022"]["annualized_active_return"], -1.26)
+    assert math.isnan(years["2023"]["tracking_error"])
+    assert math.isnan(years["2023"]["information_ratio"])
+    assert math.isnan(calc_active_performance_metrics(r, r, stat_start=1)["information_ratio"])
+    legacy = calc_long_excess_metrics(r, b)
+    assert legacy["legacy_factorlab_annual_excess_return"] == legacy["annual_excess_return"]
+
+
+@pytest.mark.parametrize("width", [12, 201])
+def test_ex_ante_top_is_fixed_when_best_return_is_missing(width: int) -> None:
+    # 用池外列触发 Rust 路径，两条路径均只有同样的 12 只股票。
+    factor = np.tile(np.arange(width, dtype=float), (5, 1))
+    mask = factor < 12
+    returns = np.full_like(factor, 0.01)
+    returns[:, :8] = 0.0
+
+    def evaluate(ret: np.ndarray) -> dict:
+        panel = Panel(
+            dates=np.array([f"2024-01-0{d}" for d in range(1, 6)]),
+            symbols=[f"S{i}" for i in range(width)],
+            fields={"close": np.ones_like(factor)},
+            mask=mask,
+            labels={"y_1": ret},
+        )
+        return evaluate_factor_v4_stats(factor, panel, n_quantiles=3)
+
+    baseline = evaluate(returns)
+    changed = returns.copy()
+    changed[2, 11] = np.nan
+    result = evaluate(changed)
+    for stats in (baseline, result):
+        groups = stats["group_analysis"]
+        assert groups["top_indices"] == [[8, 9, 10, 11]] * 5
+        assert groups["top_turnover_series"][1:] == [0.0] * 4
+        assert stats["long_analysis"]["summary"]["daily_turnover"] == 0
+        assert stats["ic_analysis"]["summary"]["coverage"] == 1
+    groups = result["group_analysis"]
+    assert groups["daily_returns"] == baseline["group_analysis"]["daily_returns"]
+    assert groups["group_coverage"]["G3"] == [1, 1, 0.75, 1, 1]
+    assert groups["return_missing_ratio"] == [0, 0, 1 / 12, 0, 0]
+
+    changed[2, 8:12] = [np.nan, np.inf, -np.inf, np.nan]
+    empty_top = evaluate(changed)["group_analysis"]
+    assert np.isnan(empty_top["daily_returns"]["G3"][2])
+    assert empty_top["group_coverage"]["G3"][2] == 0
+    assert empty_top["nav_series"]["G3"][2] == empty_top["nav_series"]["G3"][1]
+    assert empty_top["summary"]["G3"]["daily_mean"] == pytest.approx(0.01)
+    assert empty_top["top_turnover_series"][1:] == [0.0] * 4

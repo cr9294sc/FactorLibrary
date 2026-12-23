@@ -287,10 +287,18 @@ def test_backtest_dual_fee_mode_divergence() -> None:
     )
 
     res_asym = run_stock_backtest_pipeline(
-        panel=panel, weights=weights, config=_exec_cfg(), fees=_fees("asymmetric")
+        panel=panel,
+        weights=weights,
+        config=_exec_cfg(),
+        fees=_fees("asymmetric"),
+        benchmark_mode="absolute",
     )
     res_flat = run_stock_backtest_pipeline(
-        panel=panel, weights=weights, config=_exec_cfg(), fees=_fees("flat", 0.003)
+        panel=panel,
+        weights=weights,
+        config=_exec_cfg(),
+        fees=_fees("flat", 0.003),
+        benchmark_mode="absolute",
     )
     assert res_asym.extras["fee_mode"] == "asymmetric"
     assert res_flat.extras["fee_mode"] == "flat"

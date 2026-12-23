@@ -26,6 +26,7 @@ from factorlib.core.config import (
     MigrationConfig,
     TreeLimitsConfig,
 )
+from factorlib.core.errors import ConfigError
 from factorlib.core.panel import Panel
 from factorlib.core.registry import FactorRegistry
 from factorlib.core.runs import RunTracker
@@ -438,8 +439,8 @@ def test_gp_1000_pop_50_gen_throughput_benchmark(synthetic_gp_panel: Panel):
     assert len(admitted) >= 1
 
 
-def test_gp_splits_purge_and_non_overlapping_fallback_p0_05(synthetic_gp_panel: Panel):
-    """验证 P0-05: GP 切分边界强制扣除 horizon 作为 Purge 隔离带，且短样本回退三段完全互斥。"""
+def test_gp_splits_purge_and_non_overlapping_fallback_p0_05(synthetic_gp_panel: Panel) -> None:
+    """下一段首日才成熟的标签不能参与冻结。"""
     cfg = GPConfig(
         seed=42,
         mode="cs",
@@ -454,9 +455,9 @@ def test_gp_splits_purge_and_non_overlapping_fallback_p0_05(synthetic_gp_panel: 
         islands=2,
     )
     eng = GPEngine(cfg=cfg, panel=synthetic_gp_panel, registry=None)
-    # train 与 valid、valid 与 test 交界处必须留出 >= horizon (5) 的 Purge 间隔
-    assert eng.train_slice[1] + eng.horizon <= eng.valid_slice[0]
-    assert eng.valid_slice[1] + eng.horizon <= eng.test_slice[0]
+    assert eng.train_slice == (0, 74)
+    assert eng.valid_slice == (80, 124)
+    assert eng.test_slice == (130, 174)
 
     # 短样本回退场景 (日期不匹配默认配置)
     cfg_short = GPConfig(
@@ -473,5 +474,87 @@ def test_gp_splits_purge_and_non_overlapping_fallback_p0_05(synthetic_gp_panel: 
         islands=2,
     )
     eng_short = GPEngine(cfg=cfg_short, panel=synthetic_gp_panel, registry=None)
-    assert eng_short.train_slice[1] + eng_short.horizon <= eng_short.valid_slice[0]
-    assert eng_short.valid_slice[1] + eng_short.horizon <= eng_short.test_slice[0]
+    assert eng_short.train_slice[1] + eng_short.horizon < eng_short.valid_slice[0]
+    assert eng_short.valid_slice[1] + eng_short.horizon < eng_short.test_slice[0]
+
+    # 留出段标签缺失不得改变切分日期。
+    synthetic_gp_panel.labels["y_5"][-15:] = np.nan
+    changed = GPEngine(cfg_short, synthetic_gp_panel)
+    assert changed.effective_splits == eng_short.effective_splits
+
+
+def test_gp_requires_requested_label(synthetic_gp_panel: Panel) -> None:
+    with pytest.raises(ConfigError, match="y_idio_20"):
+        GPEngine(GPConfig(label="y_idio_20"), synthetic_gp_panel)
+
+
+def test_gp_idio_maturity_across_calendar_gaps(synthetic_gp_panel: Panel) -> None:
+    synthetic_gp_panel.labels["y_idio_20"] = synthetic_gp_panel.labels["y_20"]
+    eng = GPEngine(GPConfig(label="y_idio_20"), synthetic_gp_panel)
+    assert eng.horizon == 20
+    assert eng.train_slice == (0, 59)
+    assert eng.valid_slice == (80, 109)
+    assert eng.test_slice == (130, 159)
+    assert eng.effective_splits["train"][1] == synthetic_gp_panel.dates[58]
+
+
+def test_gp_alias_and_missing_test_period(synthetic_gp_panel: Panel) -> None:
+    cfg = GPConfig(
+        label="r_exec_next",
+        splits={"valid": ("2020-01-01", "2023-12-31"), "test": ("2024-01-01", "2024-12-31")},
+    )
+    engine = GPEngine(cfg, synthetic_gp_panel)
+    assert engine.horizon == 1
+    assert engine.train_slice == (0, 78)
+    assert engine.valid_slice == (80, 128)
+    assert engine.test_slice == (130, 178)
+
+
+def test_gp_does_not_replace_short_match_when_valid_is_missing(synthetic_gp_panel: Panel) -> None:
+    cfg = GPConfig(
+        splits={"train": ("2015-01-01", "2015-01-02"), "valid": ("2016-01-01", "2016-12-31")},
+    )
+    with pytest.raises(ValueError, match="train"):
+        GPEngine(cfg, synthetic_gp_panel)
+
+
+def test_gp_rejects_too_short_configured_fold(
+    synthetic_gp_panel: Panel, caplog: pytest.LogCaptureFixture
+) -> None:
+    splits = {
+        "train": ("2015-01-01", "2015-01-08"),
+        "valid": ("2015-01-09", "2020-12-31"),
+        "test": ("2023-01-01", "2023-12-31"),
+    }
+    with pytest.raises(ValueError, match="train"):
+        GPEngine(GPConfig(label="y_5", splits=splits), synthetic_gp_panel)
+    assert "train" in caplog.text
+
+
+@pytest.mark.parametrize("size", [26, 27])
+def test_gp_never_shrinks_purge_on_short_panel(synthetic_gp_panel: Panel, size: int) -> None:
+    panel = synthetic_gp_panel
+    short = Panel(
+        dates=panel.dates[:size],
+        symbols=panel.symbols,
+        fields={"close": panel.fields["close"][:size]},
+        mask=panel.mask[:size],
+        labels={"y_5": panel.labels["y_5"][:size]},
+    )
+    if size < 27:
+        with pytest.raises(ValueError, match="purge"):
+            GPEngine(GPConfig(label="y_5"), short)
+        return
+    engine = GPEngine(GPConfig(label="y_5"), short)
+    assert engine.train_slice == (0, 3)
+    assert engine.valid_slice == (9, 12)
+    assert engine.test_slice == (18, 21)
+
+
+def test_gp_compact_dates_and_invalid_calendar(synthetic_gp_panel: Panel) -> None:
+    panel = synthetic_gp_panel
+    panel.dates = np.array([d.replace("-", "") for d in panel.dates])
+    assert GPEngine(GPConfig(label="y_20"), panel).train_slice == (0, 59)
+    panel.dates[1] = panel.dates[0]
+    with pytest.raises(ConfigError, match="交易日"):
+        GPEngine(GPConfig(label="y_20"), panel)

@@ -2,7 +2,7 @@
 //!
 //! 严格遵循白皮书 8.2 节规范：
 //! - 每日将有效标的按因子值从小到大均分为 $K$ 组（默认 $K=5$）；
-//! - 组内等权收益 $R_k(t) = \frac{1}{|\mathcal{G}_{k,t}|}\sum_{i \in \mathcal{G}_{k,t}} r_{i, t \to t+1}$；
+//! - 分组只使用当日掩码与有限因子值，随后对各组可观测的有限收益取等权均值；
 //! - 多空对冲收益：若因子正向（sign=1）则多最高组、空最低组；若反向（sign=-1）则多最低组、空最高组；
 //! - 年化收益率 $\text{Ret}_{\text{LS}} = 252 \times \mu_{\text{LS}}$；
 //! - 多空夏普比率 $\text{Sharpe}_{\text{LS}} = \sqrt{252} \times \mu_{\text{LS}} / \sigma_{\text{LS}}$；
@@ -10,7 +10,6 @@
 //! - 单调性得分 $\text{Monotonicity}$：各组累计年化收益率与分位序号的 Spearman 秩相关系数。
 
 use crate::metrics::ic::{compute_fractional_ranks, pearson_correlation};
-use crate::nan::cmp_f64;
 use ndarray::{ArrayBase, Data, Ix2};
 use rayon::prelude::*;
 
@@ -39,7 +38,7 @@ pub struct QuantileMetrics {
     pub ls_max_dd: f64,
     /// 各组收益率关于分位序号的单调性等级相关系数 (-1.0 ~ 1.0)
     pub monotonicity: f64,
-    /// 满足分组条件的有效交易日数
+    /// 多空两端均有可观测收益的有效交易日数
     pub valid_days: usize,
     /// 多头 Top 分位日度单边持仓权重换手率时序 (长度 T, 首日与无效跃迁日填充 NaN)
     pub top_turnover_series: Vec<f64>,
@@ -87,6 +86,51 @@ pub struct TopQuantileTurnoverMetrics {
     pub valid_days: usize,
 }
 
+fn ranked_names(factor: &[f64], mask: &[bool], groups: usize, min_names: usize) -> Vec<usize> {
+    let mut indices: Vec<_> = (0..factor.len())
+        .filter(|&i| mask[i] && factor[i].is_finite())
+        .collect();
+    if groups < 2 || indices.len() < min_names.max(groups) {
+        return Vec::new();
+    }
+    // 稳定排序保留下标顺序，+0.0 与 -0.0 同秩。
+    indices.sort_by(|&a, &b| {
+        factor[a]
+            .partial_cmp(&factor[b])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    indices
+}
+
+fn quantile_group(indices: &[usize], q: usize, groups: usize) -> &[usize] {
+    let boundary = |i: usize| (i as f64 * indices.len() as f64 / groups as f64).round() as usize;
+    &indices[boundary(q)..boundary(q + 1)]
+}
+
+fn sorted_top(indices: &[usize], groups: usize, sign: i32) -> Vec<usize> {
+    if indices.is_empty() {
+        return Vec::new();
+    }
+    let q = if sign >= 0 { groups - 1 } else { 0 };
+    let mut top = quantile_group(indices, q, groups).to_vec();
+    top.sort_unstable();
+    top
+}
+
+fn finite_mean(values: impl Iterator<Item = f64>) -> f64 {
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for value in values.filter(|v| v.is_finite()) {
+        sum += value;
+        count += 1;
+    }
+    if count > 0 {
+        sum / count as f64
+    } else {
+        f64::NAN
+    }
+}
+
 /// 计算单个交易日截面上的分位数分组收益与多空利差，并返回多头 Top 组标的下标列表。
 pub fn calc_daily_quantile_returns(
     factor_row: &[f64],
@@ -96,49 +140,18 @@ pub fn calc_daily_quantile_returns(
     min_names: usize,
     sign: i32,
 ) -> (Vec<f64>, f64, Vec<usize>) {
-    let n = factor_row.len();
-    let mut pairs: Vec<(usize, f64, f64)> = Vec::with_capacity(n);
-
-    for i in 0..n {
-        if mask_row[i] {
-            let f = factor_row[i];
-            let r = ret_row[i];
-            if f.is_finite() && r.is_finite() {
-                pairs.push((i, f, r));
-            }
-        }
-    }
-
-    let k_names = pairs.len();
-    if k_names < min_names || k_names < n_quantiles || n_quantiles < 2 {
+    let indices = ranked_names(factor_row, mask_row, n_quantiles, min_names);
+    if indices.is_empty() {
         return (vec![f64::NAN; n_quantiles], f64::NAN, Vec::new());
     }
 
-    // 稳定排序：因子值升序，相同按标的下标排序
-    pairs.sort_unstable_by(|a, b| match cmp_f64(a.1, b.1) {
-        std::cmp::Ordering::Equal => a.0.cmp(&b.0),
-        other => other,
-    });
-
-    let mut g_rets = vec![f64::NAN; n_quantiles];
-    let k_float = k_names as f64;
-    let nq_float = n_quantiles as f64;
-
-    for (q, ret_val) in g_rets.iter_mut().enumerate() {
-        let i_start = ((q as f64) * k_float / nq_float).round() as usize;
-        let i_end = (((q + 1) as f64) * k_float / nq_float).round() as usize;
-        let i_end = i_end.min(k_names);
-        let count = i_end.saturating_sub(i_start);
-        if count == 0 {
-            *ret_val = f64::NAN;
-            continue;
-        }
-        let mut sum_r = 0.0_f64;
-        for item in &pairs[i_start..i_end] {
-            sum_r += item.2;
-        }
-        *ret_val = sum_r / (count as f64);
-    }
+    let top_indices = sorted_top(&indices, n_quantiles, sign);
+    let g_rets: Vec<_> = (0..n_quantiles)
+        .map(|q| {
+            let group = quantile_group(&indices, q, n_quantiles);
+            finite_mean(group.iter().map(|&i| ret_row[i]))
+        })
+        .collect();
 
     // 多空收益计算
     let r_bottom = g_rets[0];
@@ -151,21 +164,6 @@ pub fn calc_daily_quantile_returns(
         }
     } else {
         f64::NAN
-    };
-
-    // 提取多头 Top 分位标的索引集合 (升序排列)
-    let top_q = if sign >= 0 { n_quantiles - 1 } else { 0 };
-    let top_start = ((top_q as f64) * k_float / nq_float).round() as usize;
-    let top_end = ((((top_q + 1) as f64) * k_float / nq_float).round() as usize).min(k_names);
-    let top_indices: Vec<usize> = if top_end > top_start {
-        let mut idxs: Vec<usize> = pairs[top_start..top_end]
-            .iter()
-            .map(|item| item.0)
-            .collect();
-        idxs.sort_unstable();
-        idxs
-    } else {
-        Vec::new()
     };
 
     (g_rets, ls, top_indices)
@@ -255,45 +253,15 @@ where
         .collect();
     let m = valid_indices.len();
 
-    if m == 0 {
-        return QuantileMetrics {
-            n_quantiles,
-            group_daily_returns,
-            group_returns: vec![0.0; n_quantiles],
-            group_annual_returns: vec![0.0; n_quantiles],
-            ls_daily_returns,
-            ls_mean: 0.0,
-            ls_std: 0.0,
-            ls_annual_ret: 0.0,
-            ls_sharpe: 0.0,
-            ls_max_dd: 0.0,
-            monotonicity: 0.0,
-            valid_days: 0,
-            top_turnover_series,
-            mean_top_turnover,
-            top_turnover_valid_days,
-        };
-    }
+    // 各组的可观测日期不同，不依赖多空两端是否同时有收益。
+    let group_returns: Vec<_> = group_daily_returns
+        .iter()
+        .map(|row| finite_mean(row.iter().copied()))
+        .collect();
+    let group_annual_returns: Vec<_> = group_returns.iter().map(|r| r * 252.0).collect();
 
-    let mf = m as f64;
-
-    // 计算各组平均收益
-    let mut group_returns = vec![0.0_f64; n_quantiles];
-    let mut group_annual_returns = vec![0.0_f64; n_quantiles];
-
-    for q in 0..n_quantiles {
-        let sum_q: f64 = valid_indices
-            .iter()
-            .map(|&row| group_daily_returns[q][row])
-            .sum();
-        let mean_q = sum_q / mf;
-        group_returns[q] = mean_q;
-        group_annual_returns[q] = mean_q * 252.0;
-    }
-
-    // 多空均值与样本标准差
     let ls_sum: f64 = valid_indices.iter().map(|&row| ls_daily_returns[row]).sum();
-    let ls_mean = ls_sum / mf;
+    let ls_mean = if m > 0 { ls_sum / m as f64 } else { 0.0 };
 
     let ls_std = if m > 1 {
         let var_sum: f64 = valid_indices
@@ -331,24 +299,23 @@ where
         }
     }
 
-    // 单调性计算：根据 sign 对齐方向计算等级相关系数
-    let mut expected_order_returns = vec![0.0_f64; n_quantiles];
-    for q in 0..n_quantiles {
-        expected_order_returns[q] = if sign >= 0 {
-            group_annual_returns[q]
+    let monotonicity = if group_annual_returns.iter().all(|r| r.is_finite()) {
+        let q_indices: Vec<f64> = (0..n_quantiles).map(|i| i as f64).collect();
+        let mut r_ranks = vec![0.0_f64; n_quantiles];
+        let mut buf = Vec::with_capacity(n_quantiles);
+        compute_fractional_ranks(&group_annual_returns, &mut r_ranks, &mut buf);
+        if sign < 0 {
+            r_ranks.reverse();
+        }
+        let mono = pearson_correlation(&q_indices, &r_ranks);
+        if mono.is_finite() {
+            mono
         } else {
-            group_annual_returns[n_quantiles - 1 - q]
-        };
-    }
-
-    let q_indices: Vec<f64> = (0..n_quantiles).map(|i| i as f64).collect();
-    let mut q_ranks = vec![0.0_f64; n_quantiles];
-    let mut r_ranks = vec![0.0_f64; n_quantiles];
-    let mut buf = Vec::with_capacity(n_quantiles);
-    compute_fractional_ranks(&q_indices, &mut q_ranks, &mut buf);
-    compute_fractional_ranks(&expected_order_returns, &mut r_ranks, &mut buf);
-    let mono = pearson_correlation(&q_ranks, &r_ranks);
-    let monotonicity = if mono.is_finite() { mono } else { 0.0 };
+            0.0
+        }
+    } else {
+        f64::NAN
+    };
 
     QuantileMetrics {
         n_quantiles,
@@ -377,39 +344,8 @@ pub fn extract_daily_top_indices(
     min_names: usize,
     sign: i32,
 ) -> Vec<usize> {
-    let n = factor_row.len();
-    let mut pairs: Vec<(usize, f64)> = Vec::with_capacity(n);
-    for i in 0..n {
-        if mask_row[i] {
-            let f = factor_row[i];
-            if f.is_finite() {
-                pairs.push((i, f));
-            }
-        }
-    }
-    let k_names = pairs.len();
-    if k_names < min_names || k_names < n_quantiles || n_quantiles < 2 {
-        return Vec::new();
-    }
-    pairs.sort_unstable_by(|a, b| match cmp_f64(a.1, b.1) {
-        std::cmp::Ordering::Equal => a.0.cmp(&b.0),
-        other => other,
-    });
-    let k_float = k_names as f64;
-    let nq_float = n_quantiles as f64;
-    let top_q = if sign >= 0 { n_quantiles - 1 } else { 0 };
-    let top_start = ((top_q as f64) * k_float / nq_float).round() as usize;
-    let top_end = ((((top_q + 1) as f64) * k_float / nq_float).round() as usize).min(k_names);
-    if top_end > top_start {
-        let mut idxs: Vec<usize> = pairs[top_start..top_end]
-            .iter()
-            .map(|item| item.0)
-            .collect();
-        idxs.sort_unstable();
-        idxs
-    } else {
-        Vec::new()
-    }
+    let indices = ranked_names(factor_row, mask_row, n_quantiles, min_names);
+    sorted_top(&indices, n_quantiles, sign)
 }
 
 /// 全量面板多日 Top 分位组合单边换手率计算。

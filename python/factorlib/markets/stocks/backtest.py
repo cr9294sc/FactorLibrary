@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from datetime import datetime
+from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import factorlib_core
 import numpy as np
@@ -11,10 +14,12 @@ import numpy as np
 from factorlib.core.backtest import BacktestResult
 from factorlib.core.config import (
     StockBacktestConfig,
+    StockExecutionConfig,
     StockFeesConfig,
     load_stock_backtest_config,
     load_stock_fees_config,
 )
+from factorlib.core.errors import DataAlignmentError
 from factorlib.core.panel import Panel
 
 
@@ -32,12 +37,10 @@ def _resolve_exec_and_close_prices(
         if entry_window == "vwap_open_30m":
             if panel.has_any_field("vwap_open_30m_raw"):
                 exec_p = panel.get_any_field("vwap_open_30m_raw")
-            elif panel.has_any_field("exec_vwap"):
-                exec_p = panel.get_any_field("exec_vwap")
             else:
                 raise ValueError(
                     "entry_window='vwap_open_30m' (price_basis='raw') 需要 'vwap_open_30m_raw' "
-                    "或 'exec_vwap' 字段；拒绝静默回退至全天均价或开盘/收盘价以防前视偏差"
+                    "字段；拒绝静默回退至全天均价或开盘/收盘价以防前视偏差"
                 )
         elif panel.has_any_field("open_raw"):
             exec_p = panel.get_any_field("open_raw")
@@ -85,6 +88,45 @@ def _resolve_exec_and_close_prices(
     return exec_p, close_p
 
 
+def _resolve_benchmark(
+    panel: Panel,
+    returns: np.ndarray | None,
+    dates: Sequence[Any] | np.ndarray | None,
+    benchmark_id: str | None,
+    mode: Literal["excess", "absolute"],
+) -> np.ndarray | None:
+    if mode not in ("excess", "absolute"):
+        raise ValueError("benchmark_mode 必须为 excess 或 absolute")
+    if dates is not None:
+        try:
+            supplied = [datetime.fromisoformat(str(d)).date() for d in dates]
+            expected = [datetime.fromisoformat(str(d)).date() for d in panel.dates]
+        except (TypeError, ValueError) as exc:
+            raise DataAlignmentError("benchmark_dates 必须为交易日期序列") from exc
+        if supplied != expected or any(a >= b for a, b in pairwise(supplied)):
+            raise DataAlignmentError("benchmark_dates 必须与面板逐日一致且严格递增")
+    expected_id = panel.meta.get("benchmark_id") or panel.meta.get("config", {}).get("benchmark_id")
+    if benchmark_id is not None and (not benchmark_id or benchmark_id != expected_id):
+        raise DataAlignmentError("benchmark_id 与面板指数代码不一致")
+    if returns is None:
+        if mode == "absolute":
+            return None
+        if "bench_c2c" not in panel.aux_fields or panel.N == 0:
+            raise DataAlignmentError("超额模式需要 bench_c2c 或显式 benchmark_returns")
+        daily = panel.aux_fields["bench_c2c"]
+        if daily.shape != panel.shape:
+            raise DataAlignmentError("bench_c2c 与面板形状不一致")
+        returns = daily[:, 0]
+    try:
+        values = np.asarray(returns, dtype=np.float64)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise DataAlignmentError("benchmark_returns 必须为数值序列") from exc
+    if values.shape != (panel.T,) or not np.isfinite(values).any():
+        raise DataAlignmentError(f"benchmark_returns 必须为长度 {panel.T} 的一维序列且不能全空")
+    # 只有撮合后才能确定首个实际持仓或成交日，窗口内连续性由 Rust 校验。
+    return values.copy()
+
+
 def run_stock_backtest_pipeline(
     panel: Panel,
     weights: np.ndarray,
@@ -92,11 +134,20 @@ def run_stock_backtest_pipeline(
     fees: StockFeesConfig | None = None,
     benchmark_returns: np.ndarray | None = None,
     *,
+    benchmark_dates: Sequence[Any] | np.ndarray | None = None,
+    benchmark_id: str | None = None,
+    benchmark_mode: Literal["excess", "absolute"] = "excess",
     respect_lot_size: bool = True,
     block_suspended: bool = True,
     block_limit: bool = True,
 ) -> BacktestResult:
-    """执行 A 股 T+1 整手持仓级回测并返回统一 `BacktestResult`。"""
+    """按 T+1 撮合。超额模式只用显式日收益或 bench_c2c，绝对模式不输出主动绩效。"""
+    if config is None:
+        clock = panel.meta.get("capabilities", {}).get("return_clock")
+        if clock in ("vwap_open_30m", "vwap_open_30m_adj"):
+            config = StockBacktestConfig(
+                execution=StockExecutionConfig(entry_window="vwap_open_30m")
+            )
     bt_cfg = config if config is not None else StockBacktestConfig()
     fee_cfg = fees if fees is not None else StockFeesConfig()
 
@@ -114,6 +165,12 @@ def run_stock_backtest_pipeline(
         is_susp = panel.get_any_field("is_suspended") > 0.5
     else:
         is_susp = np.zeros((T, N), dtype=bool, order="F")
+
+    if bt_cfg.execution.entry_window == "vwap_open_30m":
+        valid = np.isfinite(exec_p) & (exec_p > 0.0)
+        missing = (~valid) & panel.mask & (~is_susp)
+        if missing.any() or not valid.any():
+            raise ValueError("vwap_open_30m 缺少有效早盘价格")
 
     if not block_limit:
         can_buy = np.ones((T, N), dtype=bool, order="F")
@@ -133,37 +190,38 @@ def run_stock_backtest_pipeline(
         else:
             can_sell = np.ones((T, N), dtype=bool, order="F")
 
-    bench_arr = benchmark_returns
-    if bench_arr is None and panel.has_any_field("bench_ret"):
-        cand = panel.get_any_field("bench_ret")[:, 0]
-        if np.any(np.isfinite(cand)):
-            bench_arr = np.ascontiguousarray(cand, dtype=np.float64)
+    bench_arr = _resolve_benchmark(
+        panel, benchmark_returns, benchmark_dates, benchmark_id, benchmark_mode
+    )
 
     eff_lot_size = int(bt_cfg.execution.lot_size) if respect_lot_size else 1
 
-    raw_res = factorlib_core.run_stock_backtest(
-        target_weights=np.asfortranarray(weights, dtype=np.float64),
-        exec_price=np.asfortranarray(exec_p, dtype=np.float64),
-        close_price=np.asfortranarray(close_p, dtype=np.float64),
-        can_buy_mask=np.asfortranarray(can_buy, dtype=bool),
-        can_sell_mask=np.asfortranarray(can_sell, dtype=bool),
-        is_suspended=np.asfortranarray(is_susp, dtype=bool),
-        benchmark_returns=np.ascontiguousarray(bench_arr, dtype=np.float64)
-        if bench_arr is not None
-        else None,
-        init_cash=float(bt_cfg.capital.init_cash),
-        lot_size=eff_lot_size,
-        t_plus_one=bool(bt_cfg.execution.t_plus_one),
-        allow_short=bool(bt_cfg.execution.allow_short),
-        commission_rate=float(fee_cfg.commission_rate),
-        min_commission=float(fee_cfg.min_commission),
-        stamp_duty_rate=float(fee_cfg.stamp_duty_rate),
-        transfer_fee_rate=float(fee_cfg.transfer_fee_rate),
-        slip_ticks=float(fee_cfg.slip_ticks),
-        tick_size=float(fee_cfg.tick_size),
-        slip_bps=float(fee_cfg.slip_bps),
-        flat_fee_rate=float(fee_cfg.effective_flat_fee_rate),
-    )
+    try:
+        raw_res = factorlib_core.run_stock_backtest(
+            target_weights=np.asfortranarray(weights, dtype=np.float64),
+            exec_price=np.asfortranarray(exec_p, dtype=np.float64),
+            close_price=np.asfortranarray(close_p, dtype=np.float64),
+            can_buy_mask=np.asfortranarray(can_buy, dtype=bool),
+            can_sell_mask=np.asfortranarray(can_sell, dtype=bool),
+            is_suspended=np.asfortranarray(is_susp, dtype=bool),
+            benchmark_returns=bench_arr if benchmark_mode == "excess" else None,
+            init_cash=float(bt_cfg.capital.init_cash),
+            lot_size=eff_lot_size,
+            t_plus_one=bool(bt_cfg.execution.t_plus_one),
+            allow_short=bool(bt_cfg.execution.allow_short),
+            commission_rate=float(fee_cfg.commission_rate),
+            min_commission=float(fee_cfg.min_commission),
+            stamp_duty_rate=float(fee_cfg.stamp_duty_rate),
+            transfer_fee_rate=float(fee_cfg.transfer_fee_rate),
+            slip_ticks=float(fee_cfg.slip_ticks),
+            tick_size=float(fee_cfg.tick_size),
+            slip_bps=float(fee_cfg.slip_bps),
+            flat_fee_rate=float(fee_cfg.effective_flat_fee_rate),
+        )
+    except ValueError as exc:
+        if str(exc).startswith("benchmark_returns"):
+            raise DataAlignmentError(str(exc)) from exc
+        raise
 
     caps = panel.meta.get("capabilities")
     limit_mode = (
@@ -186,10 +244,18 @@ def run_stock_backtest_pipeline(
         "fee_rate": float(fee_cfg.effective_flat_fee_rate),
         "reserve_cash": float(getattr(bt_cfg.execution, "reserve_cash", 1.0)),
     }
+    extras["benchmark_mode"] = benchmark_mode
     if bench_arr is not None:
-        clean_b = np.where(np.isfinite(bench_arr), bench_arr, 0.0)
-        extras["benchmark_returns"] = clean_b
-        extras["benchmark_nav"] = np.cumprod(1.0 + clean_b)
+        start = raw_res["metrics"]["stat_start"]
+        window = bench_arr[start:]
+        if benchmark_mode == "absolute":
+            if not np.isfinite(window).all() or np.any(window <= -1.0):
+                raise DataAlignmentError("显式 benchmark_returns 在统计窗口内无效")
+        else:
+            nav = np.full(T, np.nan)
+            nav[start:] = np.cumprod(1.0 + window)
+            extras["benchmark_returns"] = bench_arr
+            extras["benchmark_nav"] = nav
 
     return BacktestResult(
         dates=panel.dates,
@@ -242,17 +308,6 @@ class StocksBacktester:
                 if self.backtest_config_path.exists()
                 else StockBacktestConfig()
             )
-            # 未显式传 config 时，按传入 panel 实际持有的执行时钟字段自动对齐（保持对显式 config 的严格拦截）
-            from dataclasses import replace
-
-            has_vwap30 = panel.has_any_field("vwap_open_30m_adj") or panel.has_any_field(
-                "vwap_open_30m_raw"
-            )
-            if not has_vwap30 and bt_cfg.execution.entry_window == "vwap_open_30m":
-                bt_cfg = replace(
-                    bt_cfg,
-                    execution=replace(bt_cfg.execution, entry_window="open"),
-                )
 
         return run_stock_backtest_pipeline(
             panel=panel,
@@ -260,4 +315,7 @@ class StocksBacktester:
             config=bt_cfg,
             fees=fees_cfg,
             benchmark_returns=kwargs.get("benchmark_returns"),
+            benchmark_dates=kwargs.get("benchmark_dates"),
+            benchmark_id=kwargs.get("benchmark_id"),
+            benchmark_mode=kwargs.get("benchmark_mode", "excess"),
         )

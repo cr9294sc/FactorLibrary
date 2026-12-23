@@ -35,6 +35,7 @@ from factorlib.markets.stocks.barra import (
     estimate_dynamic_specific_variance,
 )
 from factorlib.markets.stocks.bridge import RiskView, SignalBridge
+from factorlib.markets.stocks.panel_loader import build_stock_panel
 from factorlib.markets.stocks.profile import StocksProfile
 from factorlib.ml.dataset import MLDatasetBuilder, parse_label_horizon
 from factorlib.ml.pipeline import WalkForwardPipeline
@@ -175,6 +176,7 @@ def test_barra_risk_store_and_dynamic_specific_variance(tmp_path: Path) -> None:
         panel_version="barra",
         dataset_id="barra",
         source="barra",
+        benchmark_id="000905.SH",
         benchmark_csv=fx["bench_csv"],
         entry_window="vwap_open_30m",
         exec_price_mode="vwap_open_30m_adj",
@@ -256,6 +258,7 @@ def test_signal_bridge_alignment_and_parquet_shift(tmp_path: Path) -> None:
         panel_version="barra",
         dataset_id="barra",
         source="barra",
+        benchmark_id="000905.SH",
         benchmark_csv=fx["bench_csv"],
         entry_window="vwap_open_30m",
         exec_price_mode="vwap_open_30m_adj",
@@ -320,6 +323,7 @@ def test_risk_view_adaptive_styles_and_ml_dl_y_idio(tmp_path: Path) -> None:
         panel_version="barra",
         dataset_id="barra",
         source="barra",
+        benchmark_id="000905.SH",
         benchmark_csv=fx["bench_csv"],
         entry_window="vwap_open_30m",
         exec_price_mode="vwap_open_30m_adj",
@@ -353,6 +357,7 @@ def test_risk_view_adaptive_styles_and_ml_dl_y_idio(tmp_path: Path) -> None:
     assert "y_idio_1" in rq_panel.labels and "y_idio_5" in rq_panel.labels
     assert rq_panel.fields["barra_beta"].flags.writeable is False
     assert rq_panel.labels["y_idio_5"].flags.writeable is False
+    assert rq_panel.meta["label_clocks"]["y_idio_5"] == "open_adj"
     with pytest.raises(ValueError):
         rq_panel.fields["barra_beta"][0, 0] = 999.0
 
@@ -476,6 +481,7 @@ def test_rq_auto_attaches_barra_risk_view_and_cli_backtest(tmp_path: Path) -> No
         panel_version="barra",
         dataset_id="barra",
         source="barra",
+        benchmark_id="000905.SH",
         benchmark_csv=fx["bench_csv"],
         entry_window="vwap_open_30m",
         exec_price_mode="vwap_open_30m_adj",
@@ -505,56 +511,46 @@ def test_rq_auto_attaches_barra_risk_view_and_cli_backtest(tmp_path: Path) -> No
     )
     sym_col = pl.Series("symbol", np.tile(np.array(rq_syms), T), dtype=pl.String)
     close_adj = lb_panel.fields["close_adj"]
-    rq_dir = derived_dir / "rq"
-    rq_dir.mkdir(parents=True, exist_ok=True)
+    rq_raw = tmp_path / "data" / "raw" / "stocks" / "rq"
+    (rq_raw / "bar_1d").mkdir(parents=True)
+    px = close_adj.reshape(-1, order="C")
     pl.DataFrame(
         {
             "trading_date": date_col,
-            "symbol": sym_col,
-            "in_universe": lb_panel.mask.reshape(-1, order="C"),
-            "close_hfq": close_adj.reshape(-1, order="C"),
-            "open_adj": close_adj.reshape(-1, order="C"),
-            "c2c_ret": lb_panel.fields["c2c_ret"].reshape(-1, order="C"),
-            "volume": np.full(T * N, 1e6, dtype=np.float64),
-            "amount": np.full(T * N, 1e7, dtype=np.float64),
-            "sector": lb_panel.fields["barra_industry"].reshape(-1, order="C"),
-            "listed_days": np.full(T * N, 500.0, dtype=np.float64),
+            "order_book_id": sym_col,
+            "open": px,
+            "high": px,
+            "low": px,
+            "close": px,
+            "volume": 1e6,
+            "total_turnover": 1e7,
+            "limit_up": px * 1.1,
+            "limit_down": px * 0.9,
         }
-    ).write_parquet(rq_dir / "panel_daily.parquet")
-    pl.DataFrame(
-        {
-            "trading_date": date_col,
-            "symbol": sym_col,
-            "y_1": np.zeros(T * N, dtype=np.float64),
-            "y_5": np.zeros(T * N, dtype=np.float64),
-        }
-    ).write_parquet(rq_dir / "labels.parquet")
-    (rq_dir / "meta.json").write_text(
-        json.dumps(
-            {
-                "market": "stocks",
-                "panel_version": "rq",
-                "dataset_id": "rq",
-                "source": "ricequant",
-                "capabilities": {
-                    "dataset_id": "rq",
-                    "source": "ricequant",
-                    "symbol_format": "rq",
-                    "return_clock": "open_adj",
-                    "has_ohlcv": True,
-                    "has_volume_amount": True,
-                    "has_directional_limit": True,
-                    "has_listed_days": True,
-                },
-            }
-        ),
-        encoding="utf-8",
+    ).write_parquet(rq_raw / "bar_1d/bar_1d_test.parquet")
+    build_stock_panel(StockDataConfig(raw_dir=rq_raw, derived_dir=derived_dir, dataset_id="rq"))
+    pure = prof.load_panel(PanelSpec(version="rq", extra={"attach_risk_view": False}))
+    assert "risk_view" not in pure.meta
+    assert not any(k.startswith("barra_") for k in pure.fields)
+    assert not any(k.startswith("y_idio_") for k in pure.labels)
+    assert set(pure.meta["label_clocks"].values()) == {"open_adj"}
+    assert np.isnan(pure.labels["y_20"][-21:]).all()
+    np.testing.assert_allclose(
+        pure.labels["y_20"][0], pure.fields["open_adj"][21] / pure.fields["open_adj"][1] - 1
     )
 
     # 加载 rq 时自动通过 RiskView 挂载 barra 的 vwap_open_30m 标签与风格暴露
     rq_loaded = prof.load_panel(PanelSpec(version="rq"))
     assert rq_loaded.meta.get("labels_clock") == "vwap_open_30m"
     assert "y_idio_1" in rq_loaded.labels
+    assert "y_idio_20" in rq_loaded.labels
+    assert rq_loaded.meta["label_clocks"] == dict.fromkeys(rq_loaded.labels, "vwap_open_30m")
+    assert np.isnan(lb_panel.labels["y_idio_20"][-21:]).all()
+    assert np.isnan(lb_panel.labels["y_20"][-21:]).all()
+    price = lb_panel.fields["vwap_open_30m_adj"]
+    np.testing.assert_allclose(lb_panel.labels["y_20"][0, 0], price[21, 0] / price[1, 0] - 1)
+    spec = lb_panel.fields["spec_ret_vwap30"]
+    np.testing.assert_allclose(lb_panel.labels["y_idio_20"][0, 0], np.prod(1 + spec[2:22, 0]) - 1)
     assert "barra_beta" in rq_loaded.fields
     np.testing.assert_allclose(
         rq_loaded.labels["y_1"][5, 0],

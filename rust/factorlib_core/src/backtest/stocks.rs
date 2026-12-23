@@ -1,7 +1,7 @@
 //! A 股持仓级向量化回测状态机 (`backtest/stocks.rs`)。
 //!
 //! 严格遵循 A 股实盘交易语义：
-//! 1. 执行价格：T+1 早盘执行价 (`open_adj` / `open_raw` / `vwap_adj`)；
+//! 1. 执行价格：T+1 早盘执行价，正式 VWAP30 时钟由调用方传入 `vwap_open_30m_adj`；
 //! 2. 整手与零股：买入向下取整到 `lot_size`（默认 100 股）；全额卖出清仓允许零股；
 //! 3. T+1 交收约束：当日买入的股票次日才可卖出；
 //! 4. 涨跌停阻断：`can_buy_mask` / `can_sell_mask` 阻断未成交订单并计入 `blocked_orders`；
@@ -80,10 +80,124 @@ pub struct StockMetrics {
     pub total_blocked_susp: usize,
     pub total_blocked_limit: usize,
     pub max_leverage: f64,
+    pub stat_start: usize,
+    pub n_active_days: usize,
+    pub benchmark_available: bool,
+    pub annualized_active_return: f64,
+    pub annualized_relative_return: f64,
+    pub tracking_error: f64,
+    pub information_ratio: f64,
+    pub active_max_drawdown: f64,
+    pub additive_max_drawdown: f64,
     pub bench_total_return: f64,
     pub bench_annual_return: f64,
+    /// active_v1 兼容别名：annual_excess_return = annualized_active_return，excess_sharpe = information_ratio。
     pub annual_excess_return: f64,
     pub excess_sharpe: f64,
+}
+
+impl Default for StockMetrics {
+    fn default() -> Self {
+        Self {
+            total_return: 0.0,
+            annual_return: 0.0,
+            annual_volatility: 0.0,
+            sharpe: 0.0,
+            sortino: 0.0,
+            calmar: 0.0,
+            max_drawdown: 0.0,
+            max_drawdown_days: 0,
+            win_rate: 0.0,
+            profit_loss_ratio: 0.0,
+            daily_turnover_mean: 0.0,
+            annual_turnover: 0.0,
+            total_fees: 0.0,
+            total_slippage: 0.0,
+            total_tax: 0.0,
+            total_blocked_orders: 0,
+            total_blocked_t1: 0,
+            total_blocked_susp: 0,
+            total_blocked_limit: 0,
+            max_leverage: 0.0,
+            stat_start: 0,
+            n_active_days: 0,
+            benchmark_available: false,
+            annualized_active_return: f64::NAN,
+            annualized_relative_return: f64::NAN,
+            tracking_error: f64::NAN,
+            information_ratio: f64::NAN,
+            active_max_drawdown: f64::NAN,
+            additive_max_drawdown: f64::NAN,
+            bench_total_return: f64::NAN,
+            bench_annual_return: f64::NAN,
+            annual_excess_return: f64::NAN,
+            excess_sharpe: f64::NAN,
+        }
+    }
+}
+
+impl StockMetrics {
+    fn compute_active_metrics(
+        &mut self,
+        returns: &[f64],
+        benchmark: &[f64],
+        excess: &mut [f64],
+    ) -> Result<(), String> {
+        const DAYS: f64 = 252.0;
+        if self.n_active_days == 0 {
+            return Ok(());
+        }
+
+        let mut portfolio_nav = 1.0;
+        let mut bench_nav = 1.0;
+        let mut relative_nav = 1.0;
+        let mut relative_peak = 1.0_f64;
+        let mut additive_nav = 0.0;
+        let mut additive_peak = 0.0_f64;
+        let mut mean = 0.0;
+        let mut m2 = 0.0;
+        self.active_max_drawdown = 0.0;
+        self.additive_max_drawdown = 0.0;
+        for d in self.stat_start..returns.len() {
+            let b = benchmark[d];
+            if !b.is_finite() || b <= -1.0 {
+                return Err(format!(
+                    "benchmark_returns[{d}] 必须有限且大于 -1，实际 {b}"
+                ));
+            }
+            let e = returns[d] - b;
+            excess[d] = e;
+            let delta = e - mean;
+            mean += delta / (d - self.stat_start + 1) as f64;
+            m2 += delta * (e - mean);
+
+            portfolio_nav *= 1.0 + returns[d];
+            bench_nav *= 1.0 + b;
+            relative_nav *= (1.0 + returns[d]) / (1.0 + b);
+            relative_peak = relative_peak.max(relative_nav);
+            self.active_max_drawdown = self
+                .active_max_drawdown
+                .max((relative_peak - relative_nav) / relative_peak);
+            additive_nav += e;
+            additive_peak = additive_peak.max(additive_nav);
+            self.additive_max_drawdown =
+                self.additive_max_drawdown.max(additive_peak - additive_nav);
+        }
+        let exponent = DAYS / self.n_active_days as f64;
+        self.bench_total_return = bench_nav - 1.0;
+        self.bench_annual_return = bench_nav.powf(exponent) - 1.0;
+        self.annualized_active_return = DAYS * mean;
+        self.annualized_relative_return = (portfolio_nav / bench_nav).powf(exponent) - 1.0;
+        if self.n_active_days >= 2 {
+            self.tracking_error = DAYS.sqrt() * (m2 / (self.n_active_days - 1) as f64).sqrt();
+            if self.tracking_error > 1e-12 {
+                self.information_ratio = self.annualized_active_return / self.tracking_error;
+            }
+        }
+        self.annual_excess_return = self.annualized_active_return;
+        self.excess_sharpe = self.information_ratio;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -199,30 +313,8 @@ pub fn run_stock_backtest(
             excess_returns: vec![],
             positions: Array2::zeros((0, n).f()),
             metrics: StockMetrics {
-                total_return: 0.0,
-                annual_return: 0.0,
-                annual_volatility: 0.0,
-                sharpe: 0.0,
-                sortino: 0.0,
-                calmar: 0.0,
-                max_drawdown: 0.0,
-                max_drawdown_days: 0,
-                win_rate: 0.0,
-                profit_loss_ratio: 0.0,
-                daily_turnover_mean: 0.0,
-                annual_turnover: 0.0,
-                total_fees: 0.0,
-                total_slippage: 0.0,
-                total_tax: 0.0,
-                total_blocked_orders: 0,
-                total_blocked_t1: 0,
-                total_blocked_susp: 0,
-                total_blocked_limit: 0,
-                max_leverage: 0.0,
-                bench_total_return: 0.0,
-                bench_annual_return: 0.0,
-                annual_excess_return: 0.0,
-                excess_sharpe: 0.0,
+                benchmark_available: benchmark_returns.is_some(),
+                ..StockMetrics::default()
             },
         });
     }
@@ -241,7 +333,6 @@ pub fn run_stock_backtest(
     let mut blocked_t1 = Vec::with_capacity(t);
     let mut blocked_susp = Vec::with_capacity(t);
     let mut blocked_limit = Vec::with_capacity(t);
-    let mut excess_returns = vec![0.0_f64; t];
     let mut positions = Array2::<i64>::zeros((t, n).f());
 
     let mut shares = vec![0_i64; n];
@@ -491,18 +582,9 @@ pub fn run_stock_backtest(
         let ret = daily_net_pnl / prev_e.max(1.0);
 
         if first_active_day.is_none()
-            && (daily_traded_notional > 0.0
-                || shares.iter().any(|&s| s != 0)
-                || daily_net_pnl != 0.0)
+            && (daily_traded_notional > 0.0 || shares.iter().any(|&s| s != 0))
         {
             first_active_day = Some(d);
-        }
-
-        if let Some(bench) = benchmark_returns {
-            let b_r = if bench[d].is_finite() { bench[d] } else { 0.0 };
-            excess_returns[d] = ret - b_r;
-        } else {
-            excess_returns[d] = ret;
         }
 
         equity.push(curr_e);
@@ -537,49 +619,10 @@ pub fn run_stock_backtest(
     let max_lev_obs = leverage.iter().copied().fold(0.0_f64, f64::max);
 
     let stat_start = first_active_day.unwrap_or(t);
-    let n_active = t.saturating_sub(stat_start);
-    let (bench_total_ret, bench_ann_ret, ann_excess_ret, excess_sharpe) = if let Some(bench) =
-        benchmark_returns
-    {
-        if n_active > 0 {
-            let mut b_nav = 1.0_f64;
-            let mut ex_sum = 0.0_f64;
-            let mut ex_sq = 0.0_f64;
-            for d in stat_start..t {
-                let b_r = if bench[d].is_finite() { bench[d] } else { 0.0 };
-                b_nav *= 1.0 + b_r;
-                let ex = excess_returns[d];
-                ex_sum += ex;
-                ex_sq += ex * ex;
-            }
-            let b_tot = b_nav - 1.0;
-            let b_ann = if 1.0 + b_tot <= 0.0 {
-                -1.0
-            } else {
-                (1.0 + b_tot).powf(252.0 / n_active as f64) - 1.0
-            };
-            let ex_ann = (1.0 + common.annual_return) / (1.0 + b_ann).max(1e-8) - 1.0;
-            let ex_sh = if n_active >= 2 {
-                let mean_ex = ex_sum / n_active as f64;
-                let var_ex = (ex_sq - n_active as f64 * mean_ex * mean_ex) / (n_active - 1) as f64;
-                let ann_ex_vol = var_ex.max(0.0).sqrt() * (252.0_f64).sqrt();
-                if ann_ex_vol > 1e-6 {
-                    (mean_ex * 252.0) / ann_ex_vol
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            };
-            (b_tot, b_ann, ex_ann, ex_sh)
-        } else {
-            (0.0, 0.0, 0.0, 0.0)
-        }
-    } else {
-        (0.0, 0.0, common.annual_return, common.sharpe)
-    };
-
-    let metrics = StockMetrics {
+    let mut metrics = StockMetrics {
+        stat_start,
+        n_active_days: t - stat_start,
+        benchmark_available: benchmark_returns.is_some(),
         total_return: common.total_return,
         annual_return: common.annual_return,
         annual_volatility: common.annual_volatility,
@@ -600,11 +643,12 @@ pub fn run_stock_backtest(
         total_blocked_susp: blocked_susp.iter().sum::<i64>().max(0) as usize,
         total_blocked_limit: blocked_limit.iter().sum::<i64>().max(0) as usize,
         max_leverage: max_lev_obs,
-        bench_total_return: bench_total_ret,
-        bench_annual_return: bench_ann_ret,
-        annual_excess_return: ann_excess_ret,
-        excess_sharpe,
+        ..StockMetrics::default()
     };
+    let mut excess_returns = vec![f64::NAN; t];
+    if let Some(bench) = benchmark_returns {
+        metrics.compute_active_metrics(&returns, bench, &mut excess_returns)?;
+    }
 
     Ok(StockBacktestResult {
         equity,
@@ -631,6 +675,82 @@ pub fn run_stock_backtest(
 mod tests {
     use super::*;
     use ndarray::array;
+
+    fn flat_portfolio(
+        benchmark: &[f64],
+        first_trade: usize,
+    ) -> Result<StockBacktestResult, String> {
+        let shape = (benchmark.len(), 1);
+        let weights = Array2::from_elem(shape, 0.5);
+        let prices = Array2::from_elem(shape, 10.0);
+        let tradable = Array2::from_shape_fn(shape, |(day, _)| day >= first_trade);
+        let suspended = Array2::from_elem(shape, false);
+        let cfg = StockBacktestConfig {
+            commission_rate: 0.0,
+            min_commission: 0.0,
+            transfer_fee_rate: 0.0,
+            slip_ticks: 0.0,
+            ..Default::default()
+        };
+        run_stock_backtest(
+            &weights,
+            &prices,
+            &prices,
+            &tradable,
+            &tradable,
+            &suspended,
+            Some(benchmark),
+            &cfg,
+        )
+    }
+
+    #[test]
+    fn benchmark_gaps_only_allowed_before_first_fill() {
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, -1.01] {
+            let err = flat_portfolio(&[f64::NAN, invalid, 0.01, invalid], 2).unwrap_err();
+            assert!(err.starts_with("benchmark_returns[3]"));
+        }
+    }
+
+    #[test]
+    fn active_metrics_use_same_day_close_after_first_fill() {
+        let res = flat_portfolio(&[f64::NAN, 0.2, 0.03, -0.01, 0.02], 2).unwrap();
+        let m = res.metrics;
+        assert!(m.benchmark_available);
+        assert_eq!((m.stat_start, m.n_active_days), (2, 3));
+        assert!(res.excess_returns[..2].iter().all(|r| r.is_nan()));
+        assert_eq!(&res.excess_returns[2..], &[-0.03, 0.01, -0.02]);
+        let benchmark = 1.03_f64 * 0.99 * 1.02;
+        let active = -0.04 * 84.0;
+        let relative = (1.0 / benchmark).powi(84) - 1.0;
+        let te = (252.0_f64 * 0.0013 / 3.0).sqrt();
+        assert!((m.annualized_active_return - active).abs() < 1e-12);
+        assert!((m.annualized_relative_return - relative).abs() < 1e-12);
+        assert!((m.tracking_error - te).abs() < 1e-12);
+        assert!((m.information_ratio - active / te).abs() < 1e-12);
+        assert!((m.active_max_drawdown - (1.0 - 1.0 / benchmark)).abs() < 1e-12);
+        assert!((m.additive_max_drawdown - 0.04).abs() < 1e-12);
+        assert_eq!(m.annual_excess_return, m.annualized_active_return);
+        assert_eq!(m.excess_sharpe, m.information_ratio);
+    }
+
+    #[test]
+    fn information_ratio_requires_two_days_and_nonzero_tracking_error() {
+        let tiny = flat_portfolio(&[f64::NAN, 0.01, 0.01 + 1e-14], 1).unwrap();
+        assert!(tiny.metrics.information_ratio.is_nan());
+        let bench = [f64::NAN, 0.01, 0.01];
+        for start in 1..=3 {
+            let m = flat_portfolio(&bench, start).unwrap().metrics;
+            assert_eq!((m.stat_start, m.n_active_days), (start, 3 - start));
+            assert!(m.information_ratio.is_nan());
+            if start == 1 {
+                assert_eq!(m.tracking_error, 0.0);
+            } else {
+                assert!(m.tracking_error.is_nan());
+            }
+            assert_eq!(m.annualized_active_return.is_nan(), start == 3);
+        }
+    }
 
     #[test]
     fn test_stock_backtest_t_plus_one_and_lot_rounding() {
@@ -663,6 +783,9 @@ mod tests {
         assert_eq!(res.positions[[2, 0]], 0);
         assert!(res.tax[2] > 0.0);
         assert_eq!(res.tax[1], 0.0);
+        assert!(res.excess_returns.iter().all(|r| r.is_nan()));
+        assert!(res.metrics.excess_sharpe.is_nan());
+        assert!(res.metrics.annual_excess_return.is_nan());
         for d in 1..3 {
             assert!((res.equity[d] - (res.equity[d - 1] + res.net_pnl[d])).abs() < 1e-8);
         }

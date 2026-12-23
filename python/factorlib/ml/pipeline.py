@@ -10,8 +10,9 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -21,11 +22,13 @@ from scipy.stats import spearmanr
 
 from factorlib.core._hooks import resolve_panel_market
 from factorlib.core.config import MLConfig
+from factorlib.core.labels import require_label_horizon
 from factorlib.core.panel import Panel
+from factorlib.core.preprocess import metric_mask
 from factorlib.core.probe import FactorDefinition, evaluate_factor_definition
 from factorlib.core.registry import FactorRecord, FactorRegistry, FeatureSetRecord
 from factorlib.core.runs import RunTracker
-from factorlib.ml.dataset import MLDatasetBuilder, parse_label_horizon
+from factorlib.ml.dataset import MLDatasetBuilder
 from factorlib.ml.models import (
     EqualWeightModel,
     LightGBMModel,
@@ -33,6 +36,8 @@ from factorlib.ml.models import (
     RollingICIRModel,
 )
 from factorlib.ml.splits import PurgedWalkForwardSplitter, WalkForwardFold
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -89,6 +94,13 @@ class WalkForwardResult:
         return "\n".join(lines)
 
 
+def _fold_rank_ic(pred: np.ndarray, target: np.ndarray) -> float:
+    paired = metric_mask(np.isfinite(pred), target)
+    if paired.sum() < 2:
+        return float("nan")
+    return float(spearmanr(pred[paired], target[paired])[0])
+
+
 def _calc_rank_ic(
     pred: np.ndarray,
     target: np.ndarray,
@@ -100,7 +112,7 @@ def _calc_rank_ic(
     daily_ics: list[float] = []
 
     for t in range(T):
-        valid = mask[t, :] & (~np.isnan(pred[t, :])) & (~np.isnan(target[t, :]))
+        valid = metric_mask(mask[t] & np.isfinite(pred[t]), target[t])
         if np.sum(valid) < min_names:
             continue
         corr, _ = spearmanr(pred[t, valid], target[t, valid])
@@ -146,6 +158,7 @@ class WalkForwardPipeline:
         factor_signs: dict[str, int] | None = None,
         feature_names: list[str] | None = None,
     ) -> None:
+        require_label_horizon(panel.labels, config.target_label)
         self.panel = panel
         self.config = config
         self.factor_matrices = factor_matrices
@@ -164,6 +177,7 @@ class WalkForwardPipeline:
         factor_ids: Sequence[int] | None = None,
     ) -> WalkForwardPipeline:
         """从 SQLite 因子库提取指定市场与状态的因子并构建流水线（兼容 `expression`/`code`/`dl_alpha`）。"""
+        require_label_horizon(panel.labels, config.target_label)
         eff_market = (
             str(market).strip().lower()
             if market is not None
@@ -242,6 +256,8 @@ class WalkForwardPipeline:
         self,
         strict_min_years: bool = True,
         tracker: RunTracker | None = None,
+        *,
+        min_feature_coverage: float = 0.5,
     ) -> WalkForwardResult:
         """执行全流程 Purged Walk-Forward 滚动重训与合成。"""
         # 1. 因子特征预处理
@@ -252,24 +268,16 @@ class WalkForwardPipeline:
             target_label=self.config.target_label,
             preprocess=True,
             rank_gauss_target=False,
+            min_feature_coverage=min_feature_coverage,
         )
 
         target_mat = np.asfortranarray(self.panel.get_label(self.config.target_label))
         T, N = self.panel.shape
 
-        # 2. 初始化切分器并生成时序折叠 (P0-05: 强制校验 purge_window >= 标签预测周期 h)
-        lbl_horizon = parse_label_horizon(self.config.target_label, default=1)
-        effective_purge = max(self.config.walk_forward.purge_window, lbl_horizon)
-        wf_cfg = replace(self.config.walk_forward, purge_window=effective_purge)
-
-        splitter = PurgedWalkForwardSplitter.from_config(wf_cfg, strict_min_years=strict_min_years)
+        splitter = PurgedWalkForwardSplitter.from_config(
+            self.config.walk_forward, strict_min_years=strict_min_years, horizon=ds_builder.horizon
+        )
         folds: list[WalkForwardFold] = splitter.split(self.panel.dates)
-        if not folds:
-            raise RuntimeError(
-                f"在面板日期范围内无法生成任何 Walk-Forward 折叠 "
-                f"({self.config.walk_forward.start_predict_year} ~ "
-                f"{self.config.walk_forward.end_predict_year})。请检查年份配置或设置 strict_min_years=False。"
-            )
 
         # 初始化输出矩阵字典 (各模型全样本外预测矩阵)
         pred_matrices: dict[str, np.ndarray] = {
@@ -280,12 +288,20 @@ class WalkForwardPipeline:
         feature_importances: dict[int, dict[str, float]] = {}
 
         # 3. 逐折推进演化与训练
+        evaluated_indices: list[np.ndarray] = []
         total_folds = len(folds)
         for fold in folds:
             pred_year = fold.predict_year
             train_ds, val_ds, test_ds = ds_builder.get_fold_datasets(fold)
 
-            if test_ds.n_samples == 0:
+            if not (train_ds.n_samples and val_ds.n_samples and test_ds.n_samples):
+                logger.warning(
+                    "跳过 %d 年折，样本不足 train=%d val=%d test=%d",
+                    pred_year,
+                    train_ds.n_samples,
+                    val_ds.n_samples,
+                    test_ds.n_samples,
+                )
                 continue
 
             if tracker is not None:
@@ -317,7 +333,7 @@ class WalkForwardPipeline:
                     test_ds.symbol_indices,
                     out_matrix=pred_matrices["equal_weight"],
                 )
-                fold_record["models"]["equal_weight"] = float(spearmanr(pred_ew, test_ds.y)[0])
+                fold_record["models"]["equal_weight"] = _fold_rank_ic(pred_ew, test_ds.y)
 
             # 模型 2: Rolling ICIR
             if "rolling_icir" in self.config.models:
@@ -331,7 +347,7 @@ class WalkForwardPipeline:
                     test_ds.symbol_indices,
                     out_matrix=pred_matrices["rolling_icir"],
                 )
-                fold_record["models"]["rolling_icir"] = float(spearmanr(pred_icir, test_ds.y)[0])
+                fold_record["models"]["rolling_icir"] = _fold_rank_ic(pred_icir, test_ds.y)
 
             # 模型 3: Ridge
             if "ridge" in self.config.models:
@@ -349,7 +365,7 @@ class WalkForwardPipeline:
                     test_ds.symbol_indices,
                     out_matrix=pred_matrices["ridge"],
                 )
-                fold_record["models"]["ridge"] = float(spearmanr(pred_ridge, test_ds.y)[0])
+                fold_record["models"]["ridge"] = _fold_rank_ic(pred_ridge, test_ds.y)
 
             # 模型 4: LightGBM
             if "lightgbm" in self.config.models:
@@ -372,15 +388,19 @@ class WalkForwardPipeline:
                     test_ds.symbol_indices,
                     out_matrix=pred_matrices["lightgbm"],
                 )
-                fold_record["models"]["lightgbm"] = float(spearmanr(pred_lgb, test_ds.y)[0])
+                fold_record["models"]["lightgbm"] = _fold_rank_ic(pred_lgb, test_ds.y)
                 feature_importances[pred_year] = lgbm.get_feature_importances()
 
             fold_records.append(fold_record)
+            evaluated_indices.append(fold.test_indices)
+
+        if not fold_records:
+            raise ValueError("所有 Walk-Forward 折均缺少有效样本")
 
         # 4. 汇总全测试集时段的截面 RankIC 指标
-        all_test_dates = np.concatenate([f.test_indices for f in folds])
+        all_test_dates = np.concatenate(evaluated_indices)
         all_test_mask = np.zeros(self.panel.shape, dtype=bool)
-        all_test_mask[all_test_dates, :] = self.panel.mask[all_test_dates, :]
+        all_test_mask[all_test_dates, :] = ds_builder.signal_mask[all_test_dates, :]
 
         metrics_summary: dict[str, dict[str, float]] = {}
         for m in self.config.models:
@@ -399,7 +419,7 @@ class WalkForwardPipeline:
             feature_names=ds_builder.feature_names,
             dates=self.panel.dates,
             symbols=self.panel.symbols,
-            mask=self.panel.mask,
+            mask=ds_builder.signal_mask,
             target_label=self.config.target_label,
             target_matrix=target_mat,
         )

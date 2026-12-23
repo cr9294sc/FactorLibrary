@@ -12,6 +12,10 @@ use factorlib_core::expr::canon::canonicalize;
 use factorlib_core::expr::eval::{eval_batch_str, eval_expr_str};
 use factorlib_core::expr::parser::parse_expr;
 use factorlib_core::expr::typecheck::typecheck_factor_expr;
+use factorlib_core::metrics::quantile::{
+    calc_daily_quantile_returns, calc_quantile_metrics, calc_top_quantile_turnover,
+    extract_daily_top_indices,
+};
 use factorlib_core::nan::{clean_f64, STD_EPS, VAR_EPS};
 use factorlib_core::ops::{cs, elem, list_all_operators, postprocess, ts, REGISTERED_OP_COUNT};
 use factorlib_core::panel::{alloc_nan_matrix, into_fortran_f64, Panel};
@@ -52,6 +56,74 @@ fn noisy_f64_strategy() -> impl Strategy<Value = f64> {
         2 => Just(f64::NAN),
         1 => prop::sample::select(vec![f64::INFINITY, f64::NEG_INFINITY]),
     ]
+}
+
+proptest! {
+    #[test]
+    fn quantile_members_ignore_missing_returns(
+        data in prop::collection::vec((noisy_f64_strategy(), noisy_f64_strategy(), any::<bool>()), 1..80),
+        groups in 2usize..9,
+        min_names in 1usize..12,
+        sign in prop::sample::select(vec![-1, 1]),
+    ) {
+        let factor: Vec<_> = data.iter().map(|d| d.0).collect();
+        let returns: Vec<_> = data.iter().map(|d| d.1).collect();
+        let mask: Vec<_> = data.iter().map(|d| d.2).collect();
+        let daily = |r: &[f64]| calc_daily_quantile_returns(&factor, r, &mask, groups, min_names, sign);
+        let (means, ls, top) = daily(&returns);
+        let (empty, empty_ls, empty_top) = daily(&vec![f64::NAN; data.len()]);
+        prop_assert_eq!(&top, &empty_top);
+        prop_assert_eq!(&top, &extract_daily_top_indices(&factor, &mask, groups, min_names, sign));
+        prop_assert!(empty_ls.is_nan() && empty.iter().all(|v| v.is_nan()));
+
+        let mut members: Vec<_> = (0..data.len()).filter(|&i| mask[i] && factor[i].is_finite()).collect();
+        members.sort_by(|&a, &b| factor[a].partial_cmp(&factor[b]).unwrap().then(a.cmp(&b)));
+        if members.len() < min_names.max(groups) {
+            prop_assert!(top.is_empty() && ls.is_nan() && means.iter().all(|v| v.is_nan()));
+            return Ok(());
+        }
+
+        // 非负分位边界以整数运算实现四舍五入，独立核对浮点 round。
+        let split = |q: usize| (2 * q * members.len() + groups) / (2 * groups);
+        let mut expected = vec![f64::NAN; groups];
+        let long = if sign > 0 { groups - 1 } else { 0 };
+        for q in 0..groups {
+            let group = &members[split(q)..split(q + 1)];
+            if q == long {
+                let mut ordered = group.to_vec();
+                ordered.sort_unstable();
+                prop_assert_eq!(&top, &ordered);
+            }
+            let observed: Vec<_> = group.iter().map(|&i| returns[i]).filter(|x| x.is_finite()).collect();
+            if observed.is_empty() {
+                prop_assert!(means[q].is_nan());
+            } else {
+                expected[q] = observed.iter().sum::<f64>() / observed.len() as f64;
+                prop_assert!((means[q] - expected[q]).abs() < 1e-9);
+            }
+        }
+        let spread = expected[long] - expected[groups - 1 - long];
+        prop_assert!((ls.is_nan() && spread.is_nan()) || (ls - spread).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn quantile_turnover_uses_signal_dates_even_without_observed_spreads() {
+    let nan = f64::NAN;
+    let inf = f64::INFINITY;
+    let factor = ndarray::array![[0., -0., 0., -0., inf, -inf], [3., 2., 1., 0., inf, -inf]];
+    let mask = Array2::from_elem(factor.dim(), true);
+    let returns = ndarray::array![[1., nan, nan, inf, 8., 8.], [nan, -inf, 3., 5., 8., 8.]];
+    let metrics = calc_quantile_metrics(&factor, &returns, &mask, 2, 4, 1);
+    assert_eq!(metrics.group_returns[0], 2.5);
+    assert!(metrics.group_returns[1].is_nan());
+    assert!(metrics.group_annual_returns[1].is_nan() && metrics.monotonicity.is_nan());
+    assert_eq!(metrics.valid_days, 0);
+    assert!(metrics.ls_daily_returns.iter().all(|v| v.is_nan()));
+    let turnover = calc_top_quantile_turnover(&factor, &mask, 2, 4, 1);
+    assert_eq!(metrics.top_turnover_valid_days, 1);
+    assert_eq!(metrics.mean_top_turnover, 1.0);
+    assert_eq!(metrics.top_turnover_series[1], turnover.daily_turnover[1]);
 }
 
 fn matrix_strategy(t: usize, n: usize) -> impl Strategy<Value = Array2<f64>> {

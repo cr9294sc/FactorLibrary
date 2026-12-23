@@ -15,6 +15,7 @@ from typing import Any
 import numpy as np
 
 from factorlib.core.backtest import BacktestResult
+from factorlib.core.evaluate import calc_active_performance_metrics
 
 
 def summary_dict(
@@ -24,10 +25,12 @@ def summary_dict(
 ) -> dict[str, Any]:
     """生成回测结果的 JSON 序列化评估汇总字典（支持可选挂载 Layer 1 v4 统计归因与探针报告）。"""
     m = result.metrics
+    start = m.get("stat_start", 0)
+    dates = result.dates[start:]
     out: dict[str, Any] = {
-        "start_date": str(result.dates[0]) if len(result.dates) > 0 else "",
-        "end_date": str(result.dates[-1]) if len(result.dates) > 0 else "",
-        "n_trading_days": len(result.dates),
+        "start_date": str(dates[0]) if len(dates) else "",
+        "end_date": str(dates[-1]) if len(dates) else "",
+        "n_trading_days": len(dates),
         "initial_capital": float(result.equity[0]) if len(result.equity) > 0 else 0.0,
         "final_equity": float(result.equity[-1]) if len(result.equity) > 0 else 0.0,
         "total_return": float(m.get("total_return", 0.0)),
@@ -48,11 +51,49 @@ def summary_dict(
         "max_margin_utilization": float(m.get("max_margin_utilization", 0.0)),
         "max_leverage": float(m.get("max_leverage", 0.0)),
     }
+    if "stat_start" in m:
+        out.update(
+            calc_active_performance_metrics(
+                result.returns,
+                result.extras.get("benchmark_returns"),
+                result.dates,
+                stat_start=start,
+            )
+        )
     if probe_report is not None:
         out["probe_report"] = probe_report
     if v4_stats is not None:
         out["v4_stats"] = v4_stats
     return out
+
+
+def _build_active_table(summary: dict[str, Any]) -> str:
+    if "benchmark_available" not in summary:
+        return ""
+    if not summary["benchmark_available"]:
+        return "<p>绝对收益模式，主动绩效不可用</p>"
+    columns = (
+        ("年化主动收益", "annualized_active_return"),
+        ("年化相对收益", "annualized_relative_return"),
+        ("跟踪误差", "tracking_error"),
+        ("信息比率", "information_ratio"),
+        ("相对净值最大回撤", "active_max_drawdown"),
+        ("加法最大回撤", "additive_max_drawdown"),
+    )
+    headers = "".join(f"<th>{title}</th>" for title, _ in columns)
+    rows = []
+    for period, metrics in [*summary["annual_breakdown"].items(), ("全期", summary)]:
+        cells = [f"<td>{period}</td>", f"<td>{metrics['n_active_days']}</td>"]
+        for _, key in columns:
+            value = metrics[key]
+            fmt = ".3f" if key == "information_ratio" else ".2%"
+            cells.append(f"<td>{format(value, fmt) if np.isfinite(value) else '—'}</td>")
+        rows.append("<tr>" + "".join(cells) + "</tr>")
+    return (
+        '<div class="section-title">主动绩效（252 个交易日年化）</div>'
+        f'<table class="extreme-table"><thead><tr><th>年度</th><th>天数</th>{headers}</tr></thead>'
+        f"<tbody>{''.join(rows)}</tbody></table>"
+    )
 
 
 def _build_monthly_table(dates: np.ndarray, returns: np.ndarray) -> str:
@@ -62,16 +103,15 @@ def _build_monthly_table(dates: np.ndarray, returns: np.ndarray) -> str:
 
     # 按照年份和月份统计累计收益
     monthly_map: dict[int, dict[int, float]] = {}
-    for d_str, r in zip(dates, returns, strict=False):
-        d_s = str(d_str)
+    for d_str, r in zip(dates, returns, strict=True):
+        d_s = str(d_str).replace("-", "")
         try:
             year = int(d_s[:4])
-            month = int(d_s[5:7])
-        except Exception:
+            month = int(d_s[4:6])
+        except ValueError:
             continue
-        if year not in monthly_map:
-            monthly_map[year] = dict.fromkeys(range(1, 13), 0.0)
-        monthly_map[year][month] = (1.0 + monthly_map[year][month]) * (1.0 + r) - 1.0
+        months = monthly_map.setdefault(year, {})
+        months[month] = (1.0 + months.get(month, 0.0)) * (1.0 + r) - 1.0
 
     years = sorted(monthly_map.keys())
     if not years:
@@ -89,6 +129,9 @@ def _build_monthly_table(dates: np.ndarray, returns: np.ndarray) -> str:
         row = [f"<tr><td class='year-cell'><b>{y}</b></td>"]
         year_cum = 1.0
         for m in range(1, 13):
+            if m not in monthly_map[y]:
+                row.append("<td>—</td>")
+                continue
             val = monthly_map[y][m]
             year_cum *= 1.0 + val
             if val > 0:
@@ -387,7 +430,7 @@ def _build_svg_quantile_nav_chart(
         lx = pad_l + len(sorted_keys) * 95
         legends_svg.append(
             f'<line x1="{lx}" y1="11" x2="{lx + 14}" y2="11" stroke="#64748b" stroke-width="2" stroke-dasharray="3,2"/>'
-            f'<text x="{lx + 18}" y="15" fill="#475569" font-size="11">等权基准 ({float(bench_nav[-1]):.2f})</text>'
+            f'<text x="{lx + 18}" y="15" fill="#475569" font-size="11">前瞻基准 ({float(bench_nav[-1]):.2f})</text>'
         )
 
     d_start = str(dates[0]) if len(dates) > 0 else ""
@@ -602,7 +645,7 @@ def _build_v4_stats_html(
                 <div class="kpi-sub">5d ICIR: {ic_sum.get("ic_5d_ir", 0.0):.2f} | 5d RankIC: {ic_sum.get("rank_ic_5d_mean", 0.0):+.4f}</div>
               </div>
               <div class="kpi-card">
-                <div class="kpi-label">多头超额年化 (vs 等权池)</div>
+                <div class="kpi-label">FactorLab 前瞻多头几何年化超额</div>
                 <div class="kpi-value">{long_sum.get("annual_excess_return", 0.0) * 100:+.2f}%</div>
                 <div class="kpi-sub">超额夏普: {long_sum.get("excess_sharpe", 0.0):.2f} | 加法回撤: {long_sum.get("additive_max_drawdown", 0.0) * 100:.2f}%</div>
               </div>
@@ -679,15 +722,19 @@ def generate_html_report(
         else "FactorLibrary 期货实盘回测诊断报告"
     )
 
+    summary = summary_dict(result, v4_stats=v4_stats, probe_report=probe_report)
     m = result.metrics
-    eq_chart = _build_svg_equity_chart(result.equity, result.dates)
-    monthly_table = _build_monthly_table(result.dates, result.returns)
+    start = m.get("stat_start", 0)
+    anchor = max(0, start - 1)  # 保留首笔成交前的净值 1，避免漏算首日回撤
+    eq_chart = _build_svg_equity_chart(result.equity[anchor:], result.dates[anchor:])
+    monthly_table = _build_monthly_table(result.dates[start:], result.returns[start:])
+    active_table = _build_active_table(summary)
     waterfall_html = _build_cost_waterfall_html(result, market=eff_market)
     v4_section_html = _build_v4_stats_html(v4_stats, probe_report, market=eff_market)
 
     if eff_market == "stocks":
         avg_pos_pct = (
-            float(np.nanmean(result.leverage)) * 100.0 if len(result.leverage) > 0 else 0.0
+            float(np.mean(result.leverage[start:])) * 100.0 if len(result.leverage) > start else 0.0
         )
         util_card_html = f"""      <div class="kpi-card">
         <div class="kpi-label">平均 / 峰值仓位 (Position)</div>
@@ -709,7 +756,7 @@ def generate_html_report(
 
     # 寻找最佳与最差交易日
     rets = result.returns
-    sorted_idx = np.argsort(rets)
+    sorted_idx = np.argsort(rets[start:]) + start
     worst_days = sorted_idx[:5]
     best_days = sorted_idx[-5:][::-1]
 
@@ -895,7 +942,7 @@ def generate_html_report(
   <div class="container">
     <h1>{eff_title}</h1>
     <div class="sub-meta">
-      回测区间: {result.dates[0]} 至 {result.dates[-1]} | 交易日数: {len(result.dates)} | 标的品种数: {len(result.symbols)}
+      统计区间 {summary["start_date"]} 至 {summary["end_date"]} | 交易日数 {summary["n_trading_days"]} | 标的品种数: {len(result.symbols)}
     </div>
 
     <!-- 顶层关键 KPI 卡片 -->
@@ -937,6 +984,8 @@ def generate_html_report(
       {eq_chart}
     </div>
 
+    {active_table}
+
     <!-- 月度收益热力表 -->
     <div class="section-title">月度收益率热力表现 (Monthly Returns Distribution)</div>
     {monthly_table}
@@ -973,7 +1022,7 @@ def generate_html_report(
     json_path = out_file.with_suffix(".json")
     with json_path.open("w", encoding="utf-8") as fh:
         json.dump(
-            summary_dict(result, v4_stats=v4_stats, probe_report=probe_report),
+            summary,
             fh,
             indent=2,
             ensure_ascii=False,

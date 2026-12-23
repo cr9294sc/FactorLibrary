@@ -23,7 +23,6 @@ from typing import Any
 import factorlib_core
 import numpy as np
 import polars as pl
-import torch
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,6 +31,7 @@ if str(ROOT / "python") not in sys.path:
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
+from factorlib.core.backtest import BacktestResult  # noqa: E402
 from factorlib.core.config import (  # noqa: E402
     AdmissionConfig,
     CapitalConfig,
@@ -44,7 +44,8 @@ from factorlib.core.config import (  # noqa: E402
     StockPortfolioConfig,
     WalkForwardConfig,
 )
-from factorlib.core.evaluate import calc_long_excess_metrics  # noqa: E402
+from factorlib.core.errors import DataAlignmentError  # noqa: E402
+from factorlib.core.evaluate import calc_active_performance_metrics  # noqa: E402
 from factorlib.core.overfitting_audit import compute_dsr, run_overfitting_audit  # noqa: E402
 from factorlib.core.panel import Panel  # noqa: E402
 from factorlib.core.probe import (  # noqa: E402
@@ -52,7 +53,6 @@ from factorlib.core.probe import (  # noqa: E402
     evaluate_factor_definition,
     parse_postprocess_pipeline,
 )
-from factorlib.dl.trainer import DLTrainConfig, train_dl_walk_forward  # noqa: E402
 from factorlib.gp.engine import GPEngine  # noqa: E402
 from factorlib.markets.profile import PanelSpec  # noqa: E402
 from factorlib.markets.stocks.backtest import run_stock_backtest_pipeline  # noqa: E402
@@ -66,6 +66,7 @@ from factorlib.markets.stocks.optimizer import (  # noqa: E402
     BarraOptimizerConfig,
     BarraPortfolioOptimizer,
 )
+from factorlib.markets.stocks.panel_loader import benchmark_returns  # noqa: E402
 from factorlib.markets.stocks.portfolio import build_stocks_portfolio_weights  # noqa: E402
 from factorlib.markets.stocks.profile import StocksProfile  # noqa: E402
 from factorlib.ml.pipeline import WalkForwardPipeline  # noqa: E402
@@ -176,27 +177,16 @@ def _load_official_index_returns(
         .filter(pl.col("order_book_id") == order_book_id)
         .sort("trading_date")
     )
-    ret_map: dict[str, float] = {}
-    prev_c: float | None = None
-    for td, cl, pc in df.select(["trading_date", "close", "prev_close"]).iter_rows():
-        d_s = str(td)[:10]
-        c_val = float(cl) if cl is not None else float("nan")
-        p_val = float(pc) if pc is not None else prev_c
-        if (
-            math.isfinite(c_val)
-            and c_val > 0.0
-            and p_val is not None
-            and math.isfinite(p_val)
-            and p_val > 0.0
-        ):
-            ret_map[d_s] = (c_val / p_val) - 1.0
-        if math.isfinite(c_val) and c_val > 0.0:
-            prev_c = c_val
-
-    out = np.zeros(len(target_dates), dtype=np.float64)
-    for i, d in enumerate(target_dates):
-        out[i] = ret_map.get(str(d)[:10], 0.0)
-    return out
+    # 对齐面板日历后再求相邻日收益，缺行时不能跨过缺口取更早的收盘价。
+    closes: dict[str, float] = {}
+    for td, close in df.select(["trading_date", "close"]).iter_rows():
+        day = str(td)[:10].replace("-", "")
+        if day in closes:
+            raise DataAlignmentError(f"{order_book_id} 重复交易日 {day}")
+        closes[day] = float(close) if close is not None else np.nan
+    prices = np.array([closes.get(str(d)[:10].replace("-", ""), np.nan) for d in target_dates])
+    _, daily = benchmark_returns(prices)
+    return daily
 
 
 def _normalize_constituent_weights(mat: np.ndarray, mask: np.ndarray) -> np.ndarray:
@@ -217,79 +207,43 @@ def _normalize_constituent_weights(mat: np.ndarray, mask: np.ndarray) -> np.ndar
 
 def _summarize_backtest_with_excess(
     name: str,
-    bt_res: Any,
+    bt_res: BacktestResult,
     bench_rets: np.ndarray,
     *,
     solve_seconds: float = 0.0,
 ) -> dict[str, Any]:
     m = bt_res.metrics
-    dates_str = [str(d)[:10] for d in bt_res.dates]
-    ex = calc_long_excess_metrics(
-        bt_res.returns,
-        bench_rets,
-        dates=dates_str,
-        trading_days_per_year=252.0,
-        compute_annual=True,
-    )
-    n_days = max(1, len(dates_str))
-    ann_fac = 252.0 / float(n_days)
-    avg_eq = max(float(np.nanmean(bt_res.equity)), 1.0)
-    tot_fee = float(np.nansum(bt_res.fee))
-    tot_tax = float(np.nansum(bt_res.extras.get("tax", 0.0)))
-    tot_slip = float(np.nansum(bt_res.slippage))
-    cost_drag_ann = ((tot_fee + tot_tax + tot_slip) / avg_eq) * ann_fac
-
-    bench_cum = float(np.prod(1.0 + bench_rets) - 1.0)
-    bench_ann = float(np.expm1(np.sum(np.log1p(bench_rets)) * ann_fac))
-
-    annual_tbl: dict[str, dict[str, float]] = {}
-    for yr, y_ex in ex["annual_breakdown"].items():
-        y_idx = [i for i, d in enumerate(dates_str) if d.startswith(yr)]
-        y_p = bt_res.returns[y_idx]
-        y_b = bench_rets[y_idx]
-        annual_tbl[yr] = {
-            "port_return": float(np.prod(1.0 + y_p) - 1.0),
-            "bench_return": float(np.prod(1.0 + y_b) - 1.0),
-            "excess_return": float(y_ex["annual_excess_return"]),
-            "ir": float(y_ex["excess_sharpe"]),
-            "excess_max_dd": float(y_ex["additive_max_drawdown"]),
-        }
-
+    start = m["stat_start"]
+    ex = calc_active_performance_metrics(bt_res.returns, bench_rets, bt_res.dates, stat_start=start)
+    n_days = ex["n_active_days"]
+    if not n_days:
+        raise DataAlignmentError(f"{name} 无实际成交或持仓，不能参与主动绩效比较")
+    tot_fee = float(np.sum(bt_res.fee[start:]))
+    tot_tax = float(np.sum(bt_res.extras["tax"][start:]))
+    tot_slip = float(np.sum(bt_res.slippage[start:]))
+    cost_drag_ann = float(252.0 * np.mean(_compute_cost_drag_series(bt_res)[start:]))
     return {
+        **ex,
         "name": name,
         "n_days": n_days,
-        "total_return": float(m.get("total_return", 0.0)),
-        "annual_return": float(m.get("annual_return", 0.0)),
-        "bench_total_return": bench_cum,
-        "bench_annual_return": bench_ann,
-        "annual_excess_return": float(ex["annual_excess_return"]),
-        "tracking_error": float(ex["annual_excess_volatility"]),
-        "information_ratio": float(ex["excess_sharpe"]),
-        "excess_max_drawdown": float(ex["additive_max_drawdown"]),
-        "excess_dd_start": str(ex["drawdown_start"]),
-        "excess_dd_end": str(ex["drawdown_end"]),
-        "sharpe": float(m.get("sharpe", 0.0)),
-        "max_drawdown": float(m.get("max_drawdown", 0.0)),
-        "annual_turnover": float(m.get("annual_turnover", 0.0)),
-        "daily_turnover": float(m.get("daily_turnover_mean", 0.0)),
-        "cost_drag_ann": float(cost_drag_ann),
-        "total_fees_and_tax": float(tot_fee + tot_tax),
-        "total_slippage": float(tot_slip),
+        "sharpe": float(m["sharpe"]),
+        "max_drawdown": float(m["max_drawdown"]),
+        "annual_turnover": float(m["annual_turnover"]),
+        "daily_turnover": float(m["daily_turnover_mean"]),
+        "cost_drag_ann": cost_drag_ann,
+        "total_fees_and_tax": tot_fee + tot_tax,
+        "total_slippage": tot_slip,
         "blocked_orders_sum": int(np.sum(bt_res.extras.get("blocked_orders", 0))),
         "solve_seconds": float(solve_seconds),
-        "annual_breakdown": annual_tbl,
     }
 
 
-def _compute_cost_drag_series(bt_res: Any) -> np.ndarray:
+def _compute_cost_drag_series(bt_res: BacktestResult) -> np.ndarray:
     eq = np.asarray(bt_res.equity, dtype=np.float64)
     fee = np.asarray(bt_res.fee, dtype=np.float64)
     tax = np.asarray(bt_res.extras.get("tax", np.zeros_like(eq)), dtype=np.float64)
     slip = np.asarray(bt_res.slippage, dtype=np.float64)
-    prev_eq = np.empty_like(eq)
-    prev_eq[0] = eq[0] if eq.size else 1.0
-    if eq.size > 1:
-        prev_eq[1:] = np.maximum(eq[:-1], 1.0)
+    prev_eq = np.concatenate((eq[:1], eq[:-1]))
     return (fee + tax + slip) / np.maximum(prev_eq, 1.0)
 
 
@@ -680,6 +634,9 @@ def run_stage_a2(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     gc.collect()
 
     if not args.skip_dl:
+        import torch
+        from factorlib.dl.trainer import DLTrainConfig, train_dl_walk_forward
+
         dl_fields = dict(feature_matrices_f32)
         if "sector" in rq_panel.fields:
             dl_fields["sector"] = np.asarray(rq_panel.fields["sector"], dtype=np.float32)
@@ -933,7 +890,7 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     mosek_lic = ROOT / "configs/stocks/mosek.lic"
 
     bt_summaries: dict[str, dict[str, Any]] = {}
-    bt_excess_series: dict[str, np.ndarray] = {}
+    results: dict[str, BacktestResult] = {}
     attr_results: dict[str, BarraAttributionResult] = {}
 
     print("[S-Exp3] 运行 ZZ1000_T1_Top10_EW...", flush=True)
@@ -956,7 +913,7 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     bt_summaries["ZZ1000_T1_Top10_EW"] = _summarize_backtest_with_excess(
         "ZZ1000_T1_Top10_EW", res_t1, bench_1000, solve_seconds=time.perf_counter() - t_s
     )
-    bt_excess_series["ZZ1000_T1_Top10_EW"] = res_t1.returns - bench_1000
+    results["ZZ1000_T1_Top10_EW"] = res_t1
     attr_results["ZZ1000_T1_Top10_EW"] = attribute_barra_portfolio_returns(
         w_t1,
         w_b_1000,
@@ -988,7 +945,7 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     bt_summaries["ZZ1000_T2_IndNeut_Top10"] = _summarize_backtest_with_excess(
         "ZZ1000_T2_IndNeut_Top10", res_t2, bench_1000, solve_seconds=time.perf_counter() - t_s
     )
-    bt_excess_series["ZZ1000_T2_IndNeut_Top10"] = res_t2.returns - bench_1000
+    results["ZZ1000_T2_IndNeut_Top10"] = res_t2
 
     def _make_opt_cfg(*, guard_enabled: bool) -> BarraOptimizerConfig:
         return BarraOptimizerConfig.from_dict(
@@ -1054,7 +1011,7 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     bt_summaries["ZZ1000_T3_Barra_QP"] = _summarize_backtest_with_excess(
         "ZZ1000_T3_Barra_QP", res_t3, bench_1000, solve_seconds=t3_solve_s
     )
-    bt_excess_series["ZZ1000_T3_Barra_QP"] = res_t3.returns - bench_1000
+    results["ZZ1000_T3_Barra_QP"] = res_t3
     attr_results["ZZ1000_T3_Barra_QP"] = attribute_barra_portfolio_returns(
         w_t3,
         w_b_1000,
@@ -1065,7 +1022,7 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         cost_drag=_compute_cost_drag_series(res_t3),
     )
     print(
-        f"  [T3] AnnEx={bt_summaries['ZZ1000_T3_Barra_QP']['annual_excess_return'] * 100:+.2f}% | "
+        f"  [T3] AnnEx={bt_summaries['ZZ1000_T3_Barra_QP']['annualized_active_return'] * 100:+.2f}% | "
         f"IR={bt_summaries['ZZ1000_T3_Barra_QP']['information_ratio']:.2f} | "
         f"TO={bt_summaries['ZZ1000_T3_Barra_QP']['annual_turnover']:.1f}x ({t3_solve_s:.1f}s)",
         flush=True,
@@ -1088,7 +1045,7 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     bt_summaries["ZZ1000_T4_Barra_QP_Guard"] = _summarize_backtest_with_excess(
         "ZZ1000_T4_Barra_QP_Guard", res_t4, bench_1000, solve_seconds=t4_solve_s
     )
-    bt_excess_series["ZZ1000_T4_Barra_QP_Guard"] = res_t4.returns - bench_1000
+    results["ZZ1000_T4_Barra_QP_Guard"] = res_t4
     attr_results["ZZ1000_T4_Barra_QP_Guard"] = attribute_barra_portfolio_returns(
         w_t4,
         w_b_1000,
@@ -1099,7 +1056,7 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         cost_drag=_compute_cost_drag_series(res_t4),
     )
     print(
-        f"  [T4] AnnEx={bt_summaries['ZZ1000_T4_Barra_QP_Guard']['annual_excess_return'] * 100:+.2f}% | "
+        f"  [T4] AnnEx={bt_summaries['ZZ1000_T4_Barra_QP_Guard']['annualized_active_return'] * 100:+.2f}% | "
         f"IR={bt_summaries['ZZ1000_T4_Barra_QP_Guard']['information_ratio']:.2f} | "
         f"TO={bt_summaries['ZZ1000_T4_Barra_QP_Guard']['annual_turnover']:.1f}x ({t4_solve_s:.1f}s)",
         flush=True,
@@ -1129,7 +1086,7 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     bt_summaries["ZZ500_Barra_QP_Guard"] = _summarize_backtest_with_excess(
         "ZZ500_Barra_QP_Guard", res_500, bench_500, solve_seconds=t500_solve_s
     )
-    bt_excess_series["ZZ500_Barra_QP_Guard"] = res_500.returns - bench_500
+    results["ZZ500_Barra_QP_Guard"] = res_500
     attr_results["ZZ500_Barra_QP_Guard"] = attribute_barra_portfolio_returns(
         w_500,
         w_b_500,
@@ -1140,22 +1097,52 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         cost_drag=_compute_cost_drag_series(res_500),
     )
     print(
-        f"  [ZZ500] AnnEx={bt_summaries['ZZ500_Barra_QP_Guard']['annual_excess_return'] * 100:+.2f}% | "
+        f"  [ZZ500] AnnEx={bt_summaries['ZZ500_Barra_QP_Guard']['annualized_active_return'] * 100:+.2f}% | "
         f"IR={bt_summaries['ZZ500_Barra_QP_Guard']['information_ratio']:.2f} ({t500_solve_s:.1f}s)",
         flush=True,
     )
 
+    audit_names = list(results)
+    results["ZZ1000_T4_Stress_2x"] = res_t4_2x
+    common_start = max(m["stat_start"] for m in bt_summaries.values())
+    dates = oos_panel.dates
+    comparison = {}
+    for key, result in results.items():
+        perf = calc_active_performance_metrics(
+            result.returns, result.extras["benchmark_returns"], dates, stat_start=common_start
+        )
+        perf["annual_turnover"] = float(252.0 * np.mean(result.turnover[common_start:]))
+        perf["cost_drag_ann"] = float(
+            252.0 * np.mean(_compute_cost_drag_series(result)[common_start:])
+        )
+        comparison[key] = perf
+
     crisis_attr: dict[str, dict[str, Any]] = {}
     full_attr: dict[str, dict[str, Any]] = {}
     for k, att in attr_results.items():
+        period = att.slice_period(str(dates[common_start]), str(dates[-1]))
         full_attr[k] = {
-            "summary_cum": att.summary_cum,
-            "mean_active_style_exposure": att.mean_active_style_exposure,
+            "summary_cum": {
+                "active_return": period["active_return_sum"],
+                **{
+                    field: period[field]
+                    for field in (
+                        "style_total",
+                        "industry_total",
+                        "country",
+                        "transaction_cost",
+                        "specific_alpha",
+                    )
+                },
+                **{f"style_{style}": value for style, value in period["style_details"].items()},
+            },
+            "mean_active_style_exposure": period["mean_active_style_exposure"],
         }
-        crisis_attr[k] = att.slice_period("2024-01-02", "2024-02-29")
+        crisis_attr[k] = att.slice_period(max(period["start_date"], "2024-01-02"), "2024-02-29")
 
-    audit_names = list(bt_excess_series.keys())
-    audit_mat = np.column_stack([bt_excess_series[k] for k in audit_names])
+    audit_mat = np.column_stack(
+        [results[k].extras["excess_returns"][common_start:] for k in audit_names]
+    )
     audit_rep = run_overfitting_audit(
         audit_mat,
         trial_names=audit_names,
@@ -1177,6 +1164,9 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         "oos_n_days": int(oos_panel.T),
         "bridge_audit": bridge_rep.to_dict(),
         "backtests": bt_summaries,
+        "comparison": comparison,
+        "comparison_date_range": [str(dates[common_start]), str(dates[-1])],
+        "comparison_n_days": len(dates) - common_start,
         "full_attribution": full_attr,
         "crisis_2024_attribution": crisis_attr,
         "overfitting_audit": audit_rep.to_dict(include_series=False),
@@ -1275,26 +1265,36 @@ def _write_research_report(
             "",
             "## 3. S-Exp3：Barra CNE5 组合优化消融与实盘撮合表现 (2022–2026 OOS)",
             "",
-            "| 策略档位 | 年化收益 | 基准年化 | 费后年化超额 | 信息比率 (IR) | 跟踪误差 | 超额最大回撤 | 年化换手 | 年化成本拖累 |",
-            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+            f"共同比较区间 {sb['comparison_date_range'][0]} 至 {sb['comparison_date_range'][1]}，共 {sb['comparison_n_days']} 个交易日。",
+            "",
+            "| 策略档位 | 年化收益 | 基准年化 | 年化主动收益 | 年化相对收益 | IR | 跟踪误差 | 相对净值最大回撤 | 加法最大回撤 | 年化换手 | 年化成本拖累 |",
+            "| :--- |" + " :---: |" * 10,
         ]
     )
-    for b_key, b in sb["backtests"].items():
+
+    def active_cells(metrics: dict[str, Any]) -> str:
+        return (
+            f"{metrics['annualized_active_return']:+.2%} | {metrics['annualized_relative_return']:+.2%} | "
+            f"{metrics['information_ratio']:.2f} | {metrics['tracking_error']:.2%} | "
+            f"{metrics['active_max_drawdown']:.2%} | {metrics['additive_max_drawdown']:.2%}"
+        )
+
+    for b_key, b in sb["comparison"].items():
         lines.append(
-            f"| `{b_key}` | `{b['annual_return'] * 100:+.2f}%` | `{b['bench_annual_return'] * 100:+.2f}%` | "
-            f"`{b['annual_excess_return'] * 100:+.2f}%` | `{b['information_ratio']:.2f}` | "
-            f"`{b['tracking_error'] * 100:.2f}%` | `{b['excess_max_drawdown'] * 100:.2f}%` | "
-            f"`{b['annual_turnover']:.1f}x` | `{b['cost_drag_ann'] * 100:.2f}%` |"
+            f"| `{b_key}` | {b['annual_return']:+.2%} | {b['bench_annual_return']:+.2%} | "
+            f"{active_cells(b)} | {b['annual_turnover']:.1f}x | {b['cost_drag_ann']:.2%} |"
         )
 
     lines.extend(["", "### 3.1 `ZZ1000_T4_Barra_QP_Guard` 分年度超额表现", ""])
-    t4_yr = sb["backtests"]["ZZ1000_T4_Barra_QP_Guard"]["annual_breakdown"]
-    lines.append("| 年份 | 组合收益 | 基准收益 | 年化超额 | 信息比率 (IR) | 超额最大回撤 |")
-    lines.append("| :---: | :---: | :---: | :---: | :---: | :---: |")
+    t4_yr = sb["comparison"]["ZZ1000_T4_Barra_QP_Guard"]["annual_breakdown"]
+    lines.append(
+        "| 年份 | 天数 | 组合收益 | 基准收益 | 年化主动收益 | 年化相对收益 | IR | 跟踪误差 | 相对净值最大回撤 | 加法最大回撤 |"
+    )
+    lines.append("|" + " :---: |" * 10)
     for yr, yv in sorted(t4_yr.items()):
         lines.append(
-            f"| {yr} | `{yv['port_return'] * 100:+.2f}%` | `{yv['bench_return'] * 100:+.2f}%` | "
-            f"`{yv['excess_return'] * 100:+.2f}%` | `{yv['ir']:.2f}` | `{yv['excess_max_dd'] * 100:.2f}%` |"
+            f"| {yr} | {yv['n_active_days']} | {yv['total_return']:+.2%} | {yv['bench_total_return']:+.2%} | "
+            f"{active_cells(yv)} |"
         )
 
     lines.extend(

@@ -13,6 +13,8 @@ from typing import Any
 
 import numpy as np
 
+from factorlib.core.preprocess import build_ex_ante_mask, metric_mask, quantile_members
+
 EPS: float = 1e-15
 STD_EPS: float = 1e-12
 VAR_EPS: float = 1e-24
@@ -1312,42 +1314,20 @@ def ref_quantile_returns(
     daily_top_list: list[list[int]] = []
     top_q = (n_quantiles - 1) if sign >= 0 else 0
 
+    signal = build_ex_ante_mask(mask, factor)
+    observed = metric_mask(signal, forward_ret)
     for t in range(T):
-        m_row = mask[t]
-        f_row = factor[t]
-        r_row = forward_ret[t]
+        groups = quantile_members(factor[t], signal[t], n_quantiles, min_names)
+        daily_top_list.append(sorted(groups[top_q].tolist()) if groups else [])
+        for q, members in enumerate(groups):
+            paired = members[observed[t, members]]
+            if paired.size:
+                group_daily_returns[q][t] = np.mean(forward_ret[t, paired])
 
-        valid_idx = np.where(m_row & np.isfinite(f_row) & np.isfinite(r_row))[0]
-        k_names = len(valid_idx)
-        if k_names < min_names or k_names < n_quantiles or n_quantiles < 2:
-            daily_top_list.append([])
-            continue
-
-        # 稳定排序: 因子值升序，相同时按标的下标排序
-        sub_f = f_row[valid_idx]
-        sorted_pos = np.argsort(sub_f, kind="mergesort")
-        sorted_idx = valid_idx[sorted_pos]
-
-        g_rets = []
-        top_indices = []
-        for q in range(n_quantiles):
-            i_start = int(np.round(q * k_names / n_quantiles))
-            i_end = int(np.round((q + 1) * k_names / n_quantiles))
-            i_end = min(i_end, k_names)
-            q_idx = sorted_idx[i_start:i_end]
-            if len(q_idx) == 0:
-                g_rets.append(np.nan)
-            else:
-                g_rets.append(float(np.mean(r_row[q_idx])))
-            group_daily_returns[q][t] = g_rets[-1]
-            if q == top_q:
-                top_indices = sorted(q_idx.tolist())
-        daily_top_list.append(top_indices)
-
-        r_bottom = g_rets[0]
-        r_top = g_rets[-1]
-        if np.isfinite(r_bottom) and np.isfinite(r_top):
-            ls_daily_returns[t] = (r_top - r_bottom) if sign >= 0 else (r_bottom - r_top)
+        bottom = group_daily_returns[0][t]
+        top = group_daily_returns[-1][t]
+        if np.isfinite(bottom) and np.isfinite(top):
+            ls_daily_returns[t] = top - bottom if sign >= 0 else bottom - top
 
     top_turnover_series = np.full(T, np.nan, dtype=np.float64)
     for t in range(1, T):
@@ -1362,31 +1342,14 @@ def ref_quantile_returns(
     valid_mask = np.isfinite(ls_daily_returns)
     m = int(np.sum(valid_mask))
 
-    if m == 0:
-        return {
-            "n_quantiles": n_quantiles,
-            "group_returns": [0.0] * n_quantiles,
-            "group_annual_returns": [0.0] * n_quantiles,
-            "ls_daily_returns": ls_daily_returns,
-            "ls_mean": 0.0,
-            "ls_std": 0.0,
-            "ls_annual_ret": 0.0,
-            "ls_sharpe": 0.0,
-            "ls_max_dd": 0.0,
-            "monotonicity": 0.0,
-            "valid_days": 0,
-            "group_daily_returns": group_daily_returns,
-            "top_turnover": mean_top_turnover,
-            "mean_top_turnover": mean_top_turnover,
-            "top_turnover_series": top_turnover_series,
-            "top_turnover_valid_days": int(len(valid_to)),
-        }
-
-    group_returns = [float(np.mean(g[valid_mask])) for g in group_daily_returns]
+    group_returns = [
+        float(np.mean(g[np.isfinite(g)])) if np.isfinite(g).any() else np.nan
+        for g in group_daily_returns
+    ]
     group_annual_returns = [r * 252.0 for r in group_returns]
 
     valid_ls = ls_daily_returns[valid_mask]
-    ls_mean = float(np.mean(valid_ls))
+    ls_mean = float(np.mean(valid_ls)) if m else 0.0
     ls_std = float(np.std(valid_ls, ddof=1)) if m > 1 else 0.0
     ls_annual_ret = ls_mean * 252.0
     ls_sharpe = float(np.sqrt(252.0) * ls_mean / ls_std) if ls_std > 1e-12 else 0.0
@@ -1406,11 +1369,12 @@ def ref_quantile_returns(
 
     # 单调性得分
     expected_order = group_annual_returns if sign >= 0 else list(reversed(group_annual_returns))
-    q_indices = np.arange(n_quantiles, dtype=np.float64)
-    rq = ref_fractional_ranks(q_indices)
-    rr = ref_fractional_ranks(np.array(expected_order, dtype=np.float64))
-    mono = ref_pearson_correlation(rq, rr)
-    monotonicity = float(mono) if np.isfinite(mono) else 0.0
+    monotonicity = np.nan
+    if np.isfinite(expected_order).all():
+        q_indices = np.arange(n_quantiles, dtype=np.float64)
+        rr = ref_fractional_ranks(np.asarray(expected_order, dtype=np.float64))
+        mono = ref_pearson_correlation(q_indices, rr)
+        monotonicity = float(mono) if np.isfinite(mono) else 0.0
 
     return {
         "n_quantiles": n_quantiles,
@@ -1428,6 +1392,7 @@ def ref_quantile_returns(
         "top_turnover": mean_top_turnover,
         "mean_top_turnover": mean_top_turnover,
         "top_turnover_series": top_turnover_series,
+        "top_indices": daily_top_list,
         "top_turnover_valid_days": int(len(valid_to)),
     }
 
@@ -1506,23 +1471,10 @@ def ref_top_quantile_turnover(
     daily_top_list: list[list[int]] = []
     top_q = (n_quantiles - 1) if sign >= 0 else 0
 
+    signal = build_ex_ante_mask(mask, factor)
     for t in range(T):
-        m_row = mask[t]
-        f_row = factor[t]
-        valid_idx = np.where(m_row & np.isfinite(f_row))[0]
-        k_names = len(valid_idx)
-        if k_names < min_names or k_names < n_quantiles or n_quantiles < 2:
-            daily_top_list.append([])
-            continue
-
-        sub_f = f_row[valid_idx]
-        sorted_pos = np.argsort(sub_f, kind="mergesort")
-        sorted_idx = valid_idx[sorted_pos]
-
-        top_start = int(np.round(top_q * k_names / n_quantiles))
-        top_end = min(int(np.round((top_q + 1) * k_names / n_quantiles)), k_names)
-        top_idx = sorted(sorted_idx[top_start:top_end].tolist())
-        daily_top_list.append(top_idx)
+        groups = quantile_members(factor[t], signal[t], n_quantiles, min_names)
+        daily_top_list.append(sorted(groups[top_q].tolist()) if groups else [])
 
     daily_turnover = np.full(T, np.nan, dtype=np.float64)
     for t in range(1, T):

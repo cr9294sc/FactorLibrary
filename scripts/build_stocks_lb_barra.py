@@ -70,6 +70,10 @@ def parse_args() -> argparse.Namespace:
         help="覆盖结束日期 (YYYY-MM-DD)",
     )
     parser.add_argument(
+        "--output-version",
+        help="股票面板的新版本目录名，校验通过后发布，已有版本保持只读",
+    )
+    parser.add_argument(
         "--quick",
         action="store_true",
         help="快速构建模式 (仅构建 2024-02-01 ~ 2024-03-31 窗口)",
@@ -105,6 +109,8 @@ def main() -> int:
 
     cfg = load_stock_data_config(cfg_path, root=root_dir, dataset=args.dataset)
     overrides: dict[str, object] = {}
+    if args.output_version:
+        overrides["panel_version"] = args.output_version
     if args.raw_dir is not None:
         overrides["raw_dir"] = (
             args.raw_dir if args.raw_dir.is_absolute() else (root_dir / args.raw_dir)
@@ -138,6 +144,12 @@ def main() -> int:
             show_progress=True,
         )
         risk = meta.get("risk_store", {})
+        logging.info(
+            "发布股票面板 schema=%s config_hash=%s 标签=%s",
+            meta["schema_version"],
+            meta["config_hash"],
+            meta["label_columns"],
+        )
         print("\n" + "=" * 64)
         print("  FactorLibrary A 股 Barra 独立数据源构建摘要 (lb_barra_v1)")
         print("=" * 64)

@@ -1022,3 +1022,37 @@ def test_factorlab_operator_registry_completeness():
     missing_in_rust = required - names
     assert not missing_in_rust, f"Rust 内核缺失算子: {sorted(missing_in_rust)}"
     assert len(names) >= 106, f"注册算子数 {len(names)} 少于 FactorLab 目录的 106 项"
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_quantile_returns_finite_pairs_and_half_up_boundaries(sign: int) -> None:
+    rng = np.random.default_rng(104)
+    factor = np.round(_make_noisy_matrix(rng, 25, 211))
+    ret = _make_noisy_matrix(rng, 25, 211) / 10000
+    mask = np.asfortranarray(rng.random(factor.shape) > 0.12)
+    factor[0] = 0
+    mask[0] = True
+    ret[1] = np.nan
+    mask[2] = False
+    factor[3] = np.nan
+    factor[3, 0] = 1
+    actual = factorlib_core.calc_quantile_returns(factor, ret, mask, n_quantiles=4, sign=sign)
+    expected = ops_ref.ref_quantile_returns(factor, ret, mask, n_quantiles=4, sign=sign)
+    for key in (
+        "group_daily_returns",
+        "group_returns",
+        "group_annual_returns",
+        "ls_daily_returns",
+        "ls_mean",
+        "ls_std",
+        "ls_sharpe",
+        "ls_max_dd",
+        "top_turnover_series",
+        "mean_top_turnover",
+    ):
+        a, b = np.asarray(actual[key]), np.asarray(expected[key])
+        np.testing.assert_array_equal(np.isnan(a), np.isnan(b))
+        valid = np.isfinite(b)
+        assert np.all(np.abs(a[valid] - b[valid]) < 1e-9), key
+    standalone = factorlib_core.calc_top_quantile_turnover(factor, mask, n_quantiles=4, sign=sign)
+    np.testing.assert_array_equal(actual["top_turnover_series"], standalone["daily_turnover"])

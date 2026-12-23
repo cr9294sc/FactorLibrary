@@ -21,12 +21,15 @@ from typing import Any
 import numpy as np
 import pyarrow.parquet as pq
 
+from factorlib.core.errors import DataAlignmentError
+from factorlib.core.labels import STOCK_LABEL_HORIZONS, parse_label_horizon, validate_label_clocks
 from factorlib.core.panel import Panel
 from factorlib.markets.stocks.ares_bridge import (
     BARRA_STYLE_FACTORS,
     compute_idiosyncratic_forward_labels,
 )
 from factorlib.markets.stocks.barra import compute_constrained_wls_idiosyncratic_returns
+from factorlib.markets.stocks.panel_loader import benchmark_metadata
 
 _LOG = logging.getLogger(__name__)
 
@@ -301,6 +304,85 @@ _DEFAULT_RISK_FIELDS: tuple[str, ...] = (
     "mkt_cap",
 )
 
+_BENCHMARK_FIELDS = ("bench_ret", "bench_fwd_close_1", "bench_fwd_open_1", "bench_c2c")
+
+
+def _attach_label_benchmark(target: Panel, source: Panel) -> None:
+    """指数只按日期对齐，不应因目标面板首只股票未匹配而丢失。"""
+    benchmark_id = source.meta.get("benchmark_id") or source.meta.get("config", {}).get(
+        "benchmark_id"
+    )
+    clock = source.meta.get("labels_clock") or source.meta.get("capabilities", {}).get(
+        "return_clock", "vwap_open_30m"
+    )
+    meta = benchmark_metadata(benchmark_id, clock)
+    if not benchmark_id and any(name in source.aux_fields for name in _BENCHMARK_FIELDS):
+        raise DataAlignmentError("RiskView 基准缺少 benchmark_id")
+    if source.meta.get("bench_ret_clock", meta["bench_ret_clock"]) != meta["bench_ret_clock"]:
+        raise DataAlignmentError("RiskView 的 bench_ret 时钟与标签不一致")
+    positions = {_to_iso_date(d): i for i, d in enumerate(source.dates)}
+    if len(positions) != source.T:
+        raise DataAlignmentError("RiskView 基准存在重复交易日")
+    forward = "bench_fwd_open_1" if clock == "open_adj" else "bench_fwd_close_1"
+    if forward in source.aux_fields and "bench_ret" in source.aux_fields and source.N:
+        if not np.array_equal(
+            source.aux_fields["bench_ret"][:, 0], source.aux_fields[forward][:, 0], equal_nan=True
+        ):
+            raise DataAlignmentError(f"RiskView 的 bench_ret 与 {forward} 时钟不一致")
+
+    aligned: dict[str, np.ndarray] = {}
+    rows = [positions.get(_to_iso_date(day)) for day in target.dates]
+    for name in _BENCHMARK_FIELDS:
+        if name not in source.aux_fields or not source.N:
+            continue
+        if name == "bench_ret" and forward in source.aux_fields:
+            continue
+        values = source.aux_fields[name][:, 0]
+        vec = np.array([values[i] if i is not None else np.nan for i in rows])
+        mat = np.broadcast_to(vec[:, None], target.shape).copy(order="F")
+        mat.flags.writeable = False
+        aligned[name] = mat
+
+    if forward in aligned:
+        aligned["bench_ret"] = aligned[forward]
+
+    if not hasattr(target, "_risk_view_benchmark"):
+        target._risk_view_benchmark = (
+            {k: target.aux_fields[k] for k in _BENCHMARK_FIELDS if k in target.aux_fields},
+            {k: target.meta[k] for k in meta if k in target.meta},
+            tuple(meta),
+        )
+    for name in _BENCHMARK_FIELDS:
+        target.aux_fields.pop(name, None)
+    target.aux_fields.update(aligned)
+    target.meta.update(meta)
+
+
+def _label_clocks(panel: Panel, default_clock: str) -> dict[str, str]:
+    clock = panel.meta.get("labels_clock") or panel.meta.get("capabilities", {}).get(
+        "return_clock", default_clock
+    )
+    clocks = panel.meta.get("label_clocks", dict.fromkeys(panel.labels, clock))
+    validate_label_clocks(panel.labels, clocks)
+    for name, value in clocks.items():
+        if not name.startswith("y_idio_") and value != clock:
+            raise DataAlignmentError(f"{name} 时钟与面板总收益时钟不一致")
+    return dict(clocks)
+
+
+def _align_label_calendar(values: np.ndarray, source: Panel, target: Panel, horizon: int) -> None:
+    """只保留两源入场和成熟交易日都一致的样本，切片末尾不可实现。"""
+    source_idx = {_to_iso_date(day): i for i, day in enumerate(source.dates)}
+    rows = np.array([source_idx.get(_to_iso_date(day), -1) for day in target.dates])
+    lag = horizon + 1
+    valid = np.zeros(target.T, dtype=bool)
+    valid[:-lag] = (
+        (rows[:-lag] >= 0)
+        & (rows[1:-horizon] == rows[:-lag] + 1)
+        & (rows[lag:] == rows[:-lag] + lag)
+    )
+    values[~valid] = np.nan
+
 
 class RiskView:
     """只读风险视图：将 ``barra`` 的 Barra 暴露与/或特质标签投影至 ``rq`` 面板。
@@ -316,7 +398,7 @@ class RiskView:
         fields: Sequence[str] | None = None,
         labels: Sequence[str] | None = None,
         compute_dynamic_idio: bool = False,
-        dynamic_horizons: Sequence[int] = (1, 2, 5, 10),
+        dynamic_horizons: Sequence[int] = STOCK_LABEL_HORIZONS,
         exposure_lag_days: int = 2,
         return_field: str | None = None,
         overwrite: bool = False,
@@ -327,10 +409,36 @@ class RiskView:
             if fields is not None
             else [f for f in _DEFAULT_RISK_FIELDS if f in risk_panel.fields]
         )
-        attached_fields: list[str] = []
         for fname in req_fields:
             if fname not in risk_panel.fields:
                 raise KeyError(f"risk_panel 中未找到字段: {fname!r}")
+        for lname in labels or ():
+            if lname not in risk_panel.labels:
+                raise KeyError(f"risk_panel 中未找到标签: {lname!r}")
+        projected = [name for name in labels or () if overwrite or name not in target_panel.labels]
+        clocks = _label_clocks(target_panel, "open_adj")
+        if projected:
+            source_clocks = _label_clocks(risk_panel, "vwap_open_30m")
+            clocks.update({name: source_clocks[name] for name in projected})
+        if compute_dynamic_idio:
+            dynamic_clock = return_field or (
+                "open_adj" if "open_adj" in target_panel.fields else "c2c_ret"
+            )
+            for h in dynamic_horizons:
+                name = f"y_idio_{h}"
+                if overwrite or name not in clocks:
+                    clocks[name] = dynamic_clock
+        validate_label_clocks(clocks, clocks)
+        if any(not name.startswith("y_idio_") for name in projected):
+            _attach_label_benchmark(target_panel, risk_panel)
+        if not hasattr(target_panel, "_risk_view_original"):
+            target_panel._risk_view_original = (
+                dict(target_panel.fields),
+                dict(target_panel.labels),
+                target_panel.meta.get("label_clocks"),
+            )
+        attached_fields: list[str] = []
+        for fname in req_fields:
             if fname in target_panel.fields and not overwrite:
                 continue
             proj, _, _ = _project_matrix_to_target(
@@ -345,22 +453,18 @@ class RiskView:
             attached_fields.append(fname)
 
         attached_labels: list[str] = []
-        if labels:
-            for lname in labels:
-                if lname not in risk_panel.labels:
-                    raise KeyError(f"risk_panel 中未找到标签: {lname!r}")
-                if lname in target_panel.labels and not overwrite:
-                    continue
-                proj_l, _, _ = _project_matrix_to_target(
-                    risk_panel.labels[lname],
-                    risk_panel.dates,
-                    risk_panel.symbols,
-                    target_panel.dates,
-                    target_panel.symbols,
-                )
-                proj_l.flags.writeable = False
-                target_panel.labels[lname] = proj_l
-                attached_labels.append(lname)
+        for lname in projected:
+            proj_l, _, _ = _project_matrix_to_target(
+                risk_panel.labels[lname],
+                risk_panel.dates,
+                risk_panel.symbols,
+                target_panel.dates,
+                target_panel.symbols,
+            )
+            _align_label_calendar(proj_l, risk_panel, target_panel, parse_label_horizon(lname))
+            proj_l.flags.writeable = False
+            target_panel.labels[lname] = proj_l
+            attached_labels.append(lname)
 
         if compute_dynamic_idio:
             # 在目标面板自己的执行时钟上运行因果 Constrained WLS 生成纯特质标签 y_idio_h
@@ -425,6 +529,9 @@ class RiskView:
                 target_panel.labels[lname] = lmat
                 attached_labels.append(lname)
 
+        validate_label_clocks(target_panel.labels, clocks)
+        target_panel.meta["label_clocks"] = clocks
+
         # 触发 styles / engine 缓存失效
         for attr in ("_cached_stocks_styles", "_cached_engine_pair"):
             if hasattr(target_panel, attr):
@@ -447,6 +554,15 @@ class RiskView:
     def detach(target_panel: Panel) -> dict[str, list[str]]:
         """卸载通过 ``RiskView.attach`` 挂载的只读字段与标签。"""
         info = target_panel.meta.pop("risk_view", None)
+        if hasattr(target_panel, "_risk_view_benchmark"):
+            fields, meta, meta_names = target_panel._risk_view_benchmark
+            for name in _BENCHMARK_FIELDS:
+                target_panel.aux_fields.pop(name, None)
+            for name in meta_names:
+                target_panel.meta.pop(name, None)
+            target_panel.aux_fields.update(fields)
+            target_panel.meta.update(meta)
+            del target_panel._risk_view_benchmark
         removed_fields: list[str] = []
         removed_labels: list[str] = []
         if isinstance(info, dict):
@@ -458,6 +574,19 @@ class RiskView:
                 if lname in target_panel.labels:
                     del target_panel.labels[lname]
                     removed_labels.append(lname)
+        if hasattr(target_panel, "_risk_view_original"):
+            original_fields, original_labels, clocks = target_panel._risk_view_original
+            target_panel.fields.update(
+                {k: original_fields[k] for k in removed_fields if k in original_fields}
+            )
+            target_panel.labels.update(
+                {k: original_labels[k] for k in removed_labels if k in original_labels}
+            )
+            if clocks is None:
+                target_panel.meta.pop("label_clocks", None)
+            else:
+                target_panel.meta["label_clocks"] = clocks
+            del target_panel._risk_view_original
         for attr in ("_cached_stocks_styles", "_cached_engine_pair"):
             if hasattr(target_panel, attr):
                 delattr(target_panel, attr)

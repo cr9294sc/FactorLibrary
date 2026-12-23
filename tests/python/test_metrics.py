@@ -255,3 +255,60 @@ def test_metrics_extreme_edge_cases():
         eng.top_quantile_turnover(all_zero, n_quantiles=1)
     with pytest.raises(ValueError, match="n_quantiles"):
         eng.factor_metrics(all_zero, n_quantiles=1)
+
+
+def test_stock_active_metrics_rust_parity() -> None:
+    from factorlib.core.evaluate import calc_active_performance_metrics
+
+    close = np.array([10, 10, 11, 10.7, 10.8, 11.2, 10.6])[:, None]
+    weights = np.full_like(close, 0.5)
+    allowed = np.ones_like(close, dtype=bool)
+    allowed[1:3] = False  # 两次委托均未成交
+    inputs = (weights, np.full_like(close, 10.0), close, allowed, allowed, ~allowed)
+    benchmark = np.array([np.nan, 0.24, np.nan, 0.021, -0.012, 0.008, -0.036])
+    res = factorlib_core.run_stock_backtest(*inputs, benchmark_returns=benchmark)
+    metrics = res["metrics"]
+    assert metrics["stat_start"] == 3 and metrics["n_active_days"] == 4
+    assert metrics["benchmark_available"] is True
+    assert np.isnan(res["excess_returns"][:3]).all()
+    np.testing.assert_array_equal(res["excess_returns"][3:], res["returns"][3:] - benchmark[3:])
+    expected = calc_active_performance_metrics(res["returns"], benchmark, stat_start=3)
+    for key in (
+        "annualized_active_return",
+        "annualized_relative_return",
+        "tracking_error",
+        "information_ratio",
+        "active_max_drawdown",
+        "additive_max_drawdown",
+    ):
+        assert abs(metrics[key] - expected[key]) < 1e-10
+    zero = factorlib_core.run_stock_backtest(*inputs, benchmark_returns=res["returns"])
+    assert zero["metrics"]["tracking_error"] == 0.0
+    assert np.isnan(zero["metrics"]["information_ratio"])
+    benchmark[4] = np.nan
+    with pytest.raises(ValueError, match="benchmark_returns"):
+        factorlib_core.run_stock_backtest(*inputs, benchmark_returns=benchmark)
+
+
+def test_quantiles_ties_delisting_and_empty_cross_section() -> None:
+    factor = np.zeros((5, 10), order="F")
+    factor[:, 8:] = [np.inf, -np.inf]
+    mask = np.ones_like(factor, dtype=bool)
+    mask[2:, 7] = False
+    mask[3] = False
+    returns = np.tile(np.arange(10, dtype=float), (5, 1))
+    returns[1, 4:8] = [np.inf, -np.inf, np.nan, np.nan]
+    returns[2, :4] = np.nan
+    result = factorlib_core.calc_quantile_returns(factor, returns, mask, n_quantiles=2)
+    ref = ops_ref.ref_quantile_returns(factor, returns, mask, n_quantiles=2)
+    assert ref["top_indices"] == [[4, 5, 6, 7], [4, 5, 6, 7], [4, 5, 6], [], [4, 5, 6]]
+    np.testing.assert_allclose(result["top_turnover_series"], [np.nan, 0, 0.25, np.nan, np.nan])
+    np.testing.assert_allclose(result["group_daily_returns"][1], [5.5, np.nan, 5, np.nan, 5])
+    np.testing.assert_allclose(result["ls_daily_returns"], [4, np.nan, np.nan, np.nan, 3.5])
+    np.testing.assert_allclose(result["group_returns"], [1.5, 15.5 / 3])
+
+    returns[:, :4] = np.nan
+    unpaired = factorlib_core.calc_quantile_returns(factor, returns, mask, n_quantiles=2)
+    assert unpaired["valid_days"] == 0
+    assert np.isnan(unpaired["group_returns"][0])
+    assert unpaired["group_returns"][1] == pytest.approx(15.5 / 3)

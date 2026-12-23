@@ -12,8 +12,11 @@ from __future__ import annotations
 
 import glob
 import json
+import os
+import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -23,7 +26,10 @@ import factorlib_core
 import numpy as np
 import polars as pl
 
-from factorlib.core.config import StockDataConfig
+from factorlib.core.config import StockDataConfig, stock_config_hash
+from factorlib.core.errors import DataAlignmentError
+from factorlib.core.io import write_json_atomic, write_parquet_atomic
+from factorlib.core.labels import STOCK_LABEL_HORIZONS, validate_label_clocks
 from factorlib.core.panel import Panel
 
 STOCK_AUX_BACKTEST_FIELDS: frozenset[str] = frozenset(
@@ -56,6 +62,30 @@ _RAW_TO_AUX_ALIAS: dict[str, str] = {
 }
 
 
+def benchmark_returns(prices: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """同一价格序列分别按信号日 [T+1,T+2] 和实际盯市日 [d-1,d] 对齐。"""
+    daily = np.full(len(prices), np.nan)
+    valid = np.isfinite(prices) & (prices > 0)
+    np.divide(prices[1:], prices[:-1], out=daily[1:], where=valid[1:] & valid[:-1])
+    daily[1:] -= 1.0
+    forward = np.full_like(daily, np.nan)
+    forward[:-2] = daily[2:]
+    return forward, daily
+
+
+def benchmark_metadata(benchmark_id: str, labels_clock: str) -> dict[str, Any]:
+    """早盘 VWAP 标签只能使用显式标注的收盘价代理作前瞻对照。"""
+    use_open = labels_clock == "open_adj"
+    return {
+        "benchmark_id": benchmark_id,
+        "labels_clock": labels_clock,
+        "bench_ret_clock": "open" if use_open else "close",
+        "bench_ret_source": "bench_fwd_open_1" if use_open else "bench_fwd_close_1",
+        "bench_ret_is_proxy": not use_open,
+        "bench_c2c_clock": "close_to_close",
+    }
+
+
 @dataclass
 class StockPanelData:
     """A 股截面研究面板数据容器。
@@ -72,7 +102,8 @@ class StockPanelData:
         industry_code: 申万一级行业编码数值矩阵 (T x N)
         bench_fwd_open_1: 基准指数 [T+1, T+2] 远期开盘价收益率向量 (T,)
         bench_fwd_close_1: 基准指数 [T+1, T+2] 远期收盘价收益率向量 (T,)
-        bench_ret: 当前回测价格时钟对齐的基准远期收益率向量 (T,)
+        bench_ret: 信号日前瞻评价基准收益率向量 (T,)
+        bench_c2c: 盯市当日收盘相对前收收益率 (T,)，无前收时缺失
         meta: 加载与环境元数据字典
     """
 
@@ -91,6 +122,7 @@ class StockPanelData:
     can_buy_mask: np.ndarray | None = None
     can_sell_mask: np.ndarray | None = None
     meta: dict[str, Any] = field(default_factory=dict)
+    bench_c2c: np.ndarray | None = None
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -105,7 +137,7 @@ class StockPanelData:
     def N(self) -> int:
         return len(self.symbols)
 
-    def to_panel(self, horizons: Sequence[int] = (1, 2, 5, 10)) -> Panel:
+    def to_panel(self, horizons: Sequence[int] = STOCK_LABEL_HORIZONS) -> Panel:
         """导出为统一的 core.Panel 标准内存容器（含 Rust labels 与物理隔离 aux_fields）。"""
         T, N = self.shape
         panel_fields: dict[str, np.ndarray] = {}
@@ -150,13 +182,20 @@ class StockPanelData:
             ("bench_fwd_open_1", self.bench_fwd_open_1),
             ("bench_fwd_close_1", self.bench_fwd_close_1),
             ("bench_ret", self.bench_ret),
+            ("bench_c2c", self.bench_c2c),
         ):
-            vec = np.asarray(b_vec, dtype=np.float64).reshape(T, 1)
-            aux_fields[b_name] = np.asfortranarray(np.broadcast_to(vec, (T, N)).copy())
+            if b_vec is None:
+                continue
+            vec = np.asarray(b_vec, dtype=np.float64)
+            if vec.shape != (T,):
+                raise DataAlignmentError(f"{b_name} 形状 {vec.shape} 与交易日轴 ({T},) 不匹配")
+            aux_fields[b_name] = np.broadcast_to(vec[:, None], (T, N)).copy(order="F")
 
         # 调用 Rust 统一标签引擎构造预测标签
         labels: dict[str, np.ndarray] = {}
         pref_mode = str(self.meta.get("exec_price_mode", "open_adj"))
+        if horizons and pref_mode.startswith("vwap_open_30m") and pref_mode not in self.fields:
+            raise ValueError(f"缺少早盘 VWAP30 价格字段 {pref_mode}")
         price_mode = next(
             (
                 m
@@ -177,6 +216,9 @@ class StockPanelData:
         dates_arr = np.array(self.dates)
         meta = dict(self.meta)
         meta["market"] = "stocks"
+        if labels:
+            meta["labels_clock"] = price_mode
+            meta["label_clocks"] = dict.fromkeys(labels, price_mode)
 
         return Panel(
             dates=dates_arr,
@@ -190,7 +232,7 @@ class StockPanelData:
 
     def compute_forward_returns(
         self,
-        horizons: list[int] | tuple[int, ...] = (1, 2, 5, 10),
+        horizons: list[int] | tuple[int, ...] = STOCK_LABEL_HORIZONS,
         exec_price_mode: str = "open_adj",
         execution_simulation: bool = False,
     ) -> dict[int, np.ndarray]:
@@ -272,6 +314,7 @@ class StockPanelData:
             "bench_fwd_open_1",
             "bench_fwd_close_1",
             "bench_ret",
+            "bench_c2c",
         ]
         return list(set(base_keys + list(self.fields.keys())))
 
@@ -823,10 +866,11 @@ class StockPanelLoader:
                 N=N,
             )
 
-        # 12. 读取基准指数收益率 (000985.XSHG)
+        # 12. 分开对齐信号日前瞻评价与实际盯市收益
         bench_file = self.raw_dir / "benchmark" / "index_bar_1d.parquet"
         bench_fwd_open_1 = np.full(T, np.nan, dtype=np.float64)
         bench_fwd_close_1 = np.full(T, np.nan, dtype=np.float64)
+        bench_c2c = np.full(T, np.nan, dtype=np.float64)
 
         if bench_file.exists():
             df_bench = (
@@ -841,15 +885,16 @@ class StockPanelLoader:
             bench_open_dict: dict[Any, float] = {}
             bench_close_dict: dict[Any, float] = {}
             for td, op, cl in df_bench.select(["trading_date", "open", "close"]).iter_rows():
+                if td in bench_close_dict:
+                    raise DataAlignmentError(f"基准 {benchmark_id} 交易日重复 {td}")
                 bench_open_dict[td] = op
                 bench_close_dict[td] = cl
 
             b_open = np.array([bench_open_dict.get(d, np.nan) for d in dates], dtype=np.float64)
             b_close = np.array([bench_close_dict.get(d, np.nan) for d in dates], dtype=np.float64)
 
-            # 对齐信号日 t 对应的 [T+1, T+2] 远期持仓窗口
-            bench_fwd_open_1[:-2] = (b_open[2:] / b_open[1:-1]) - 1.0
-            bench_fwd_close_1[:-2] = (b_close[2:] / b_close[1:-1]) - 1.0
+            bench_fwd_open_1, _ = benchmark_returns(b_open)
+            bench_fwd_close_1, bench_c2c = benchmark_returns(b_close)
 
         bench_ret = bench_fwd_open_1 if exec_price_mode == "open_adj" else bench_fwd_close_1
 
@@ -880,7 +925,7 @@ class StockPanelLoader:
         meta = {
             "start_date": start_d.strftime("%Y-%m-%d"),
             "end_date": end_d.strftime("%Y-%m-%d"),
-            "benchmark_id": benchmark_id,
+            **benchmark_metadata(benchmark_id, exec_price_mode),
             "exec_price_mode": exec_price_mode,
             "n_days": T,
             "n_symbols": N,
@@ -900,10 +945,117 @@ class StockPanelLoader:
             bench_fwd_open_1=bench_fwd_open_1,
             bench_fwd_close_1=bench_fwd_close_1,
             bench_ret=bench_ret,
+            bench_c2c=bench_c2c,
             can_buy_mask=can_buy_mask,
             can_sell_mask=can_sell_mask,
             meta=meta,
         )
+
+
+STOCK_PANEL_SCHEMA_VERSION = 2
+_PANEL_KEYS = {"trading_date", "symbol"}
+
+
+def validate_stock_panel(
+    directory: Path, cfg: StockDataConfig | None = None, *, allow_custom_horizons: bool = False
+) -> None:
+    """只读 Parquet 页脚，校验当前配置、写盘配置和实际列三者一致。"""
+    try:
+        meta = json.loads((directory / "meta.json").read_bytes())
+        if not isinstance(meta, dict) or meta.get("schema_version") != STOCK_PANEL_SCHEMA_VERSION:
+            raise ValueError("schema_version 过期")
+        saved = meta["config"]
+        if not isinstance(saved, dict) or meta["config_hash"] != stock_config_hash(saved):
+            raise ValueError("config_hash 与保存的配置不一致")
+        if cfg is not None and cfg.hash() != meta["config_hash"]:
+            raise ValueError("config_hash 与当前配置不一致")
+        for key in ("source", "panel_version", "benchmark_id", "label_horizons"):
+            if meta[key] != saved[key]:
+                raise ValueError(f"{key} 与保存的配置不一致")
+        horizons = meta["label_horizons"]
+        if (
+            not isinstance(horizons, list)
+            or not horizons
+            or any(type(h) is not int or h <= 0 for h in horizons)
+        ):
+            raise ValueError("非法 label_horizons")
+        if cfg is None and not allow_custom_horizons and tuple(horizons) != STOCK_LABEL_HORIZONS:
+            raise ValueError("label_horizons 与股票默认期限不一致")
+        is_barra = saved["source"] in ("barra", "local_backtest")
+        clock = "vwap_open_30m" if is_barra else saved["exec_price_mode"]
+        if meta["labels_clock"] != clock:
+            raise ValueError("labels_clock 与源时钟不一致")
+        fields = pl.read_parquet_schema(directory / "panel_daily.parquet")
+        if not (_PANEL_KEYS | {"in_universe", saved["exec_price_mode"]}) <= fields.keys():
+            raise ValueError("缺少面板主键、股票池或执行价")
+        if meta["fields"] != [k for k in fields if k not in _PANEL_KEYS]:
+            raise ValueError("fields 与 panel_daily.parquet 不一致")
+        field_doc = json.loads((directory / "fields.json").read_bytes())
+        if {f["name"] for f in field_doc["fields"]} != set(meta["fields"]) - {"in_universe"}:
+            raise ValueError("fields.json 与实际字段不一致")
+        labels = pl.read_parquet_schema(directory / "labels.parquet")
+        expected = {f"y_{h}" for h in horizons}
+        if 1 in horizons:
+            expected.add("r_exec_next")
+        if is_barra and saved["include_idiosyncratic_labels"]:
+            expected.update(f"y_idio_{h}" for h in horizons)
+        if set(labels) != expected | _PANEL_KEYS or meta["label_columns"] != [
+            k for k in labels if k not in _PANEL_KEYS
+        ]:
+            raise ValueError(
+                f"labels.parquet 标签列不一致，缺少 {sorted(expected - labels.keys())}"
+            )
+        validate_label_clocks(expected, meta["label_clocks"])
+        if set(meta["label_clocks"].values()) != {clock}:
+            raise ValueError("label_clocks 与数据源时钟不一致")
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        pl.exceptions.PolarsError,
+        DataAlignmentError,
+    ) as exc:
+        raise DataAlignmentError(f"股票面板 {directory} 校验失败，请按新版本重建。{exc}") from exc
+
+
+@contextmanager
+def stage_stock_panel(cfg: StockDataConfig) -> Iterator[Path]:
+    """同一文件系统内一次发布整个版本，已发布的非空目录永远只读。"""
+    target = cfg.panel_dir
+    if target.is_symlink() or (target.exists() and (not target.is_dir() or any(target.iterdir()))):
+        raise DataAlignmentError(f"{target} 已存在，请指定新的 panel_version 重建")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=f".{target.name}-") as tmp:
+        staged = Path(tmp) / "panel"
+        staged.mkdir()
+        yield staged
+        validate_stock_panel(staged, cfg)
+        os.replace(staged, target)
+
+
+def write_stock_panel(
+    staged: Path,
+    cfg: StockDataConfig,
+    panel: pl.DataFrame,
+    labels: pl.DataFrame,
+    fields_doc: dict[str, Any],
+    meta: dict[str, Any],
+) -> None:
+    label_columns = [name for name in labels.columns if name not in _PANEL_KEYS]
+    meta.update(
+        schema_version=STOCK_PANEL_SCHEMA_VERSION,
+        config_hash=cfg.hash(),
+        config=cfg.to_dict(),
+        fields=[name for name in panel.columns if name not in _PANEL_KEYS],
+        label_horizons=list(cfg.label_horizons),
+        label_columns=label_columns,
+        label_clocks=dict.fromkeys(label_columns, meta["labels_clock"]),
+    )
+    write_parquet_atomic(staged / "panel_daily.parquet", panel)
+    write_parquet_atomic(staged / "labels.parquet", labels)
+    write_json_atomic(staged / "fields.json", fields_doc)
+    write_json_atomic(staged / "meta.json", meta)
 
 
 def build_stock_panel(
@@ -912,10 +1064,14 @@ def build_stock_panel(
 ) -> tuple[pl.DataFrame, pl.DataFrame, dict[str, Any]]:
     """构建 A 股标准研究面板并持久化至 `cfg.panel_dir`（panel_daily.parquet / labels.parquet / meta.json）。"""
     del show_progress
-    t0 = time.time()
-    output_dir = cfg.panel_dir
-    output_dir.mkdir(parents=True, exist_ok=True)
+    with stage_stock_panel(cfg) as staged:
+        return _build_stock_panel(cfg, staged)
 
+
+def _build_stock_panel(
+    cfg: StockDataConfig, staged: Path
+) -> tuple[pl.DataFrame, pl.DataFrame, dict[str, Any]]:
+    t0 = time.time()
     loader = StockPanelLoader(cfg.raw_dir)
     sdata = loader.load(
         start_date=cfg.start_date,
@@ -928,10 +1084,6 @@ def build_stock_panel(
     # 基础股票池掩码 (BaseUnivMask) 保持与 StockPanelLoader.load 一致（剔除停牌、ST 与存续期外）；
     # 新股过滤阈值 (min_listed_days, 如 120 / 60) 交由后处理算子 dropNewStock 在滚动窗口求值后按需执行，
     # 避免在 AST 时序算子 (ts_corr / ts_std) 预热阶段提前屏蔽早期有效行情。
-    uf = cfg.universe_filters
-    if not uf.exclude_st:
-        pass
-
     panel = sdata.to_panel(horizons=cfg.label_horizons)
     T, N = panel.shape
     parsed_dates = [datetime.strptime(str(d), "%Y%m%d").date() for d in panel.dates]
@@ -965,14 +1117,6 @@ def build_stock_panel(
         label_cols[lname] = mat.reshape(-1, order="C")
     labels_df = pl.DataFrame(label_cols).sort(["trading_date", "symbol"])
 
-    panel_path = output_dir / "panel_daily.parquet"
-    labels_path = output_dir / "labels.parquet"
-    fields_path = output_dir / "fields.json"
-    meta_path = output_dir / "meta.json"
-
-    panel_df.write_parquet(panel_path, compression="zstd")
-    labels_df.write_parquet(labels_path, compression="zstd")
-
     fields_doc = {
         "market": "stocks",
         "panel_version": cfg.panel_version,
@@ -980,21 +1124,18 @@ def build_stock_panel(
         "fields": [
             {"name": k, "role": "dsl"}
             for k in panel.fields
-            if k not in ("sector", "listed_days", "in_universe_mask", "limit_mask")
+            if k not in ("in_universe_mask", "limit_mask")
         ]
         + [{"name": k, "role": "aux"} for k in panel.aux_fields],
     }
-    with fields_path.open("w", encoding="utf-8") as fh:
-        json.dump(fields_doc, fh, indent=2, ensure_ascii=False)
-
     meta_doc: dict[str, Any] = {
+        **benchmark_metadata(cfg.benchmark_id, cfg.exec_price_mode),
         "market": "stocks",
         "panel_version": cfg.panel_version,
         "dataset_id": cfg.dataset_id or f"rq_{cfg.panel_version}",
         "source": cfg.source,
         "generated_at": datetime.now().isoformat(),
         "build_duration_seconds": round(time.time() - t0, 2),
-        "config_hash": cfg.hash(),
         "date_range": [str(cfg.start_date), str(cfg.end_date)],
         "total_trading_days": T,
         "total_symbols": N,
@@ -1017,9 +1158,6 @@ def build_stock_panel(
             "has_num_trades": bool(getattr(cfg, "extended_fields", False)),
             "extended_fields": bool(getattr(cfg, "extended_fields", False)),
         },
-        "config": cfg.to_dict(),
     }
-    with meta_path.open("w", encoding="utf-8") as fh:
-        json.dump(meta_doc, fh, indent=2, ensure_ascii=False)
-
+    write_stock_panel(staged, cfg, panel_df, labels_df, fields_doc, meta_doc)
     return panel_df, labels_df, meta_doc

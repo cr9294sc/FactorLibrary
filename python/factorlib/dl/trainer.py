@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import math
 import random
 from collections.abc import Callable, Sequence
@@ -22,12 +23,13 @@ import factorlib_core
 import numpy as np
 import torch
 
+from factorlib.core.labels import label_maturity_idx, parse_label_horizon
 from factorlib.core.panel import Panel
+from factorlib.core.preprocess import metric_mask
 from factorlib.dl.dataset import (
     DLPreparedData,
-    FoldScaler,
     build_dl_folds,
-    gather_day_windows,
+    gather_feature_windows,
     prepare_dl_panel_data,
     resolve_sector_ids_causal,
 )
@@ -38,8 +40,9 @@ from factorlib.dl.models import (
     normalize_model_arch,
 )
 from factorlib.dl.stitch import bag_seed_predictions, stitch_oos_folds
-from factorlib.ml.dataset import parse_label_horizon
 from factorlib.ml.splits import WalkForwardFold
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -77,16 +80,17 @@ class DLTrainConfig:
     min_names: int = 4
     min_hist_steps: int = 1
     deterministic: bool = True
+    min_feature_coverage: float = 0.5
 
     def resolved(self) -> dict[str, Any]:
         arch_key = normalize_model_arch(self.arch, market=self.market)
         defaults = default_model_hparams(market=self.market, arch=arch_key)
-        horizon = parse_label_horizon(self.target_label, default=5)
+        horizon = parse_label_horizon(self.target_label)
         return {
             "market": str(self.market).strip().lower(),
             "arch": arch_key,
             "horizon": horizon,
-            "purge_window": max(horizon, int(self.purge_window)),
+            "purge_window": max(label_maturity_idx(0, horizon), int(self.purge_window)),
             "hidden_dim": int(
                 self.hidden_dim if self.hidden_dim is not None else defaults["hidden_dim"]
             ),
@@ -150,7 +154,7 @@ def _eval_rankicir_rust(
     """调用 Rust `calc_ic` 对子窗口预测评估 RankICIR、RankIC Mean 与有效天数。"""
     p_f = np.asfortranarray(pred_sub, dtype=np.float64)
     l_f = np.asfortranarray(label_sub, dtype=np.float64)
-    m_f = np.asfortranarray(mask_sub, dtype=bool)
+    m_f = np.asfortranarray(metric_mask(mask_sub, label_sub), dtype=bool)
     res = factorlib_core.calc_ic(
         p_f, l_f, m_f, min_names=max(3, int(min_names)), rank=True, horizon=max(1, int(horizon))
     )
@@ -165,20 +169,17 @@ def _eval_rankicir_rust(
 
 
 @torch.no_grad()
-def _predict_day_indices(
+def _predict_panel_only(
     model: torch.nn.Module,
     *,
     x_scaled: np.ndarray,
-    y_mat: np.ndarray,
-    panel_mask: np.ndarray,
-    raw_valid_mask: np.ndarray,
+    signal_mask: np.ndarray,
     day_indices: np.ndarray,
     seq_len: int,
     batch_days: int,
     symbol_ids_t: torch.Tensor,
     sector_ids_t: torch.Tensor,
     device: torch.device,
-    min_hist_steps: int,
 ) -> np.ndarray:
     model.eval()
     n_days = len(day_indices)
@@ -187,16 +188,8 @@ def _predict_day_indices(
 
     for s in range(0, n_days, max(1, batch_days)):
         sub_idx = day_indices[s : s + batch_days]
-        xw, _, mw = gather_day_windows(
-            x_scaled,
-            y_mat,
-            panel_mask,
-            sub_idx,
-            seq_len,
-            raw_valid_mask=raw_valid_mask,
-            min_hist_steps=min_hist_steps,
-        )
-        # 推理时仅要求特征侧 mask（允许最后 horizon 天无真实标签仍产成样本外预测因子）
+        xw = gather_feature_windows(x_scaled, sub_idx, seq_len)
+        mw = signal_mask[sub_idx]
         x_t = torch.from_numpy(np.ascontiguousarray(xw)).to(device)
         m_t = torch.from_numpy(np.ascontiguousarray(mw)).to(device)
         out_t = model(x_t, symbol_ids=symbol_ids_t, sector_ids=sector_ids_t, valid_mask=m_t)
@@ -204,38 +197,6 @@ def _predict_day_indices(
         out_np[~mw] = np.nan
         preds[s : s + len(sub_idx)] = out_np
     return preds
-
-
-def _predict_panel_only(
-    model: torch.nn.Module,
-    *,
-    x_scaled: np.ndarray,
-    panel_mask: np.ndarray,
-    raw_valid_mask: np.ndarray,
-    day_indices: np.ndarray,
-    seq_len: int,
-    batch_days: int,
-    symbol_ids_t: torch.Tensor,
-    sector_ids_t: torch.Tensor,
-    device: torch.device,
-    min_hist_steps: int,
-) -> np.ndarray:
-    """严格仅使用面板有效特征掩码做推理（不读取任何测试期 `y_mat`，彻底杜绝标签依赖）。"""
-    dummy_y = np.zeros(panel_mask.shape, dtype=np.float64)
-    return _predict_day_indices(
-        model,
-        x_scaled=x_scaled,
-        y_mat=dummy_y,
-        panel_mask=panel_mask,
-        raw_valid_mask=raw_valid_mask,
-        day_indices=day_indices,
-        seq_len=seq_len,
-        batch_days=batch_days,
-        symbol_ids_t=symbol_ids_t,
-        sector_ids_t=sector_ids_t,
-        device=device,
-        min_hist_steps=min_hist_steps,
-    )
 
 
 def _train_single_fold(
@@ -257,8 +218,9 @@ def _train_single_fold(
     batch_days = max(1, int(resolved["batch_days"]))
     horizon = int(resolved["horizon"])
 
+    fold.assert_maturity(horizon)
     # 1. 严格因果 FoldScaler：仅使用当前折 train_indices
-    scaler = FoldScaler().fit(prepared.x_raw_norm, prepared.valid_mask, fold.train_indices)
+    scaler = prepared.fit_scaler(fold.train_indices)
     x_scaled = scaler.transform(prepared.x_raw_norm)
 
     train_end_max = int(np.max(fold.train_indices))
@@ -267,7 +229,7 @@ def _train_single_fold(
     sector_ids_t = torch.from_numpy(np.ascontiguousarray(sector_ids_np)).to(device)
 
     raw_val_label = prepared.y_mat[fold.val_indices]
-    val_label_mask = prepared.valid_mask[fold.val_indices]
+    val_signal_mask = prepared.signal_mask[fold.val_indices]
 
     n_seeds = max(1, int(cfg.n_seeds))
     seed_val_preds: list[np.ndarray] = []
@@ -277,16 +239,14 @@ def _train_single_fold(
     loss_fn = CompositeAlphaLoss(
         ic_weight=cfg.ic_weight,
         huber_weight=cfg.huber_weight,
-        turnover_weight=cfg.turnover_weight,
+        turnover_weight=0.0,  # 换手按相邻信号池单算，不能使用监督掩码。
         min_names=cfg.min_names,
     )
 
     # 筛选具有足够有效截面标的的训练交易日
     tr_days_all = fold.train_indices[
-        np.sum(prepared.valid_mask[fold.train_indices], axis=1) >= max(3, cfg.min_names)
+        np.sum(prepared.signal_mask[fold.train_indices], axis=1) >= max(3, cfg.min_names)
     ]
-    if len(tr_days_all) == 0:
-        tr_days_all = fold.train_indices
 
     for s_idx in range(n_seeds):
         run_seed = int(cfg.base_seed) + fold_display_idx * 100 + s_idx
@@ -328,63 +288,39 @@ def _train_single_fold(
 
             for b_start in range(0, len(shuffled), batch_days):
                 day_b = shuffled[b_start : b_start + batch_days]
-                xw, yw, mw = gather_day_windows(
-                    x_scaled,
-                    prepared.y_mat,
-                    prepared.valid_mask,
-                    day_b,
-                    seq_len,
-                    raw_valid_mask=prepared.raw_valid_mask,
-                    min_hist_steps=cfg.min_hist_steps,
-                )
-                if int(np.sum(mw)) < cfg.min_names:
-                    continue
+                xw = gather_feature_windows(x_scaled, day_b, seq_len)
+                signal = prepared.signal_mask[day_b]
+                x_t = torch.from_numpy(xw).to(device)
+                signal_t = torch.from_numpy(signal).to(device)
+                y_t = torch.from_numpy(prepared.y_mat[day_b]).to(device, dtype=torch.float32)
+                loss_mask_t = torch.from_numpy(prepared.loss_mask[day_b]).to(device)
 
-                x_t = torch.from_numpy(np.ascontiguousarray(xw)).to(device)
-                y_t = torch.from_numpy(np.ascontiguousarray(yw)).to(device)
-                m_t = torch.from_numpy(np.ascontiguousarray(mw)).to(device)
-
-                # 若需要换手差分惩罚且允许读取前一日 t-1 <= train_end（不越界！），构造严格因果 t-1 对齐输入
                 prev_pred_t: torch.Tensor | None = None
-                prev_mask_t: torch.Tensor | None = None
                 if cfg.turnover_weight > 0.0:
                     prev_days = np.maximum(day_b - 1, 0)
-                    same_mask = day_b > 0
-                    pxw, _, pmw = gather_day_windows(
-                        x_scaled,
-                        prepared.y_mat,
-                        prepared.panel_mask,
-                        prev_days,
-                        seq_len,
-                        raw_valid_mask=prepared.raw_valid_mask,
-                        min_hist_steps=cfg.min_hist_steps,
-                    )
-                    pmw[~same_mask, :] = False
-                    if int(np.sum(pmw & mw)) > 0:
-                        px_t = torch.from_numpy(np.ascontiguousarray(pxw)).to(device)
-                        pm_t = torch.from_numpy(np.ascontiguousarray(pmw)).to(device)
+                    prev_signal = prepared.signal_mask[prev_days] & (day_b[:, None] > 0)
+                    both = signal & prev_signal
+                    if both.any():
+                        prev_x = gather_feature_windows(x_scaled, prev_days, seq_len)
                         prev_pred_t = model(
-                            px_t,
+                            torch.from_numpy(prev_x).to(device),
                             symbol_ids=symbol_ids_t,
                             sector_ids=sector_ids_t,
-                            valid_mask=pm_t,
+                            valid_mask=torch.from_numpy(prev_signal).to(device),
                         )
-                        prev_mask_t = pm_t
 
                 optimizer.zero_grad(set_to_none=True)
                 pred_t = model(
                     x_t,
                     symbol_ids=symbol_ids_t,
                     sector_ids=sector_ids_t,
-                    valid_mask=m_t,
+                    valid_mask=signal_t,
                 )
-                loss, _ = loss_fn(
-                    pred_t,
-                    y_t,
-                    m_t,
-                    prev_pred=prev_pred_t,
-                    prev_mask=prev_mask_t,
-                )
+                loss, _ = loss_fn(pred_t, y_t, loss_mask_t)
+                if prev_pred_t is not None:
+                    both_t = torch.from_numpy(both).to(device)
+                    diff = pred_t[both_t] - prev_pred_t[both_t]
+                    loss = loss + cfg.turnover_weight * (diff * diff).mean()
                 if torch.isfinite(loss):
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
@@ -397,18 +333,16 @@ def _train_single_fold(
             val_pred = _predict_panel_only(
                 model,
                 x_scaled=x_scaled,
-                panel_mask=prepared.panel_mask,
-                raw_valid_mask=prepared.raw_valid_mask,
+                signal_mask=prepared.signal_mask,
                 day_indices=fold.val_indices,
                 seq_len=seq_len,
                 batch_days=infer_batch,
                 symbol_ids_t=symbol_ids_t,
                 sector_ids_t=sector_ids_t,
                 device=device,
-                min_hist_steps=cfg.min_hist_steps,
             )
             val_icir, val_ic_mean, val_days = _eval_rankicir_rust(
-                val_pred, raw_val_label, val_label_mask, cfg.min_names, horizon
+                val_pred, raw_val_label, val_signal_mask, cfg.min_names, horizon
             )
             # 有效覆盖率检查（要求验证期至少命中 2 天以上有效日，超短夹具回退到 IC Mean）
             score = val_icir if val_days >= 2 else val_ic_mean - 10.0
@@ -427,28 +361,24 @@ def _train_single_fold(
         final_val_pred = _predict_panel_only(
             model,
             x_scaled=x_scaled,
-            panel_mask=prepared.panel_mask,
-            raw_valid_mask=prepared.raw_valid_mask,
+            signal_mask=prepared.signal_mask,
             day_indices=fold.val_indices,
             seq_len=seq_len,
             batch_days=infer_batch,
             symbol_ids_t=symbol_ids_t,
             sector_ids_t=sector_ids_t,
             device=device,
-            min_hist_steps=cfg.min_hist_steps,
         )
         final_test_pred = _predict_panel_only(
             model,
             x_scaled=x_scaled,
-            panel_mask=prepared.panel_mask,
-            raw_valid_mask=prepared.raw_valid_mask,
+            signal_mask=prepared.signal_mask,
             day_indices=fold.test_indices,
             seq_len=seq_len,
             batch_days=infer_batch,
             symbol_ids_t=symbol_ids_t,
             sector_ids_t=sector_ids_t,
             device=device,
-            min_hist_steps=cfg.min_hist_steps,
         )
 
         seed_val_preds.append(final_val_pred)
@@ -480,16 +410,16 @@ def _train_single_fold(
                 msg,
             )
 
-    fused_val = bag_seed_predictions(seed_val_preds, prepared.panel_mask[fold.val_indices])
-    fused_test = bag_seed_predictions(seed_test_preds, prepared.panel_mask[fold.test_indices])
+    fused_val = bag_seed_predictions(seed_val_preds, prepared.signal_mask[fold.val_indices])
+    fused_test = bag_seed_predictions(seed_test_preds, prepared.signal_mask[fold.test_indices])
 
     fused_val_icir, _, _ = _eval_rankicir_rust(
-        fused_val, raw_val_label, val_label_mask, cfg.min_names, horizon
+        fused_val, raw_val_label, val_signal_mask, cfg.min_names, horizon
     )
     te_icir, te_ic_mean, te_valid_days = _eval_rankicir_rust(
         fused_test,
         prepared.y_mat[fold.test_indices],
-        prepared.valid_mask[fold.test_indices],
+        prepared.signal_mask[fold.test_indices],
         cfg.min_names,
         horizon,
     )
@@ -522,7 +452,6 @@ def train_dl_walk_forward(
 ) -> DLTrainResult:
     """执行双市场统一 `1d` DL Alpha Purged Walk-Forward 多种子滚动训练。"""
     resolved = config.resolved()
-    device = _select_device(config.device)
 
     prepared = prepare_dl_panel_data(
         panel,
@@ -532,6 +461,9 @@ def train_dl_walk_forward(
         feature_norm=config.feature_norm,
         label_neutralize=config.label_neutralize,
         causal_ts_window=config.causal_ts_window,
+        seq_len=config.seq_len,
+        min_hist_steps=config.min_hist_steps,
+        min_feature_coverage=config.min_feature_coverage,
         min_names=max(3, int(config.min_names)),
     )
 
@@ -547,6 +479,20 @@ def train_dl_walk_forward(
         prefer_yearly=config.prefer_yearly_folds,
     )
 
+    eligible = np.sum(prepared.loss_mask, axis=1) >= max(3, config.min_names)
+
+    def has_supervision(fold: WalkForwardFold) -> bool:
+        if eligible[fold.train_indices].any() and eligible[fold.val_indices].any():
+            return True
+        logger.warning("跳过 DL 第 %d 折，训练或验证期无有效监督样本", fold.fold_idx)
+        return False
+
+    folds = [fold for fold in folds if has_supervision(fold)]
+    if not folds:
+        raise ValueError("所有 DL Walk-Forward 折均缺少有效监督样本")
+    if lockbox_fold is not None and not has_supervision(lockbox_fold):
+        lockbox_fold = None
+    device = _select_device(config.device)
     total_folds = len(folds) + (1 if lockbox_fold is not None else 0)
     t_len, n_syms, _ = prepared.shape
     selection_parts: list[tuple[np.ndarray, np.ndarray]] = []
@@ -584,7 +530,7 @@ def train_dl_walk_forward(
     sel_icir, _, _ = _eval_rankicir_rust(
         selection_mat,
         prepared.y_mat,
-        prepared.valid_mask & np.isfinite(selection_mat),
+        prepared.signal_mask & np.isfinite(selection_mat),
         config.min_names,
         resolved["horizon"],
     )
@@ -610,7 +556,7 @@ def train_dl_walk_forward(
         lb_val, _, _ = _eval_rankicir_rust(
             lockbox_mat,
             prepared.y_mat,
-            prepared.valid_mask & np.isfinite(lockbox_mat),
+            prepared.signal_mask & np.isfinite(lockbox_mat),
             config.min_names,
             resolved["horizon"],
         )

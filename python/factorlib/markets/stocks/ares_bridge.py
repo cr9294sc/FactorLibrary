@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-import json
 import time
 from datetime import date, datetime
 from pathlib import Path
@@ -26,6 +25,15 @@ import polars as pl
 import pyarrow.parquet as pq
 
 from factorlib.core.config import StockDataConfig
+from factorlib.core.errors import DataAlignmentError
+from factorlib.core.io import write_json_atomic, write_parquet_atomic
+from factorlib.core.labels import STOCK_LABEL_HORIZONS
+from factorlib.markets.stocks.panel_loader import (
+    benchmark_metadata,
+    benchmark_returns,
+    stage_stock_panel,
+    write_stock_panel,
+)
 
 BARRA_STYLE_FACTORS: tuple[str, ...] = (
     "BETA",
@@ -262,7 +270,7 @@ def compute_idiosyncratic_forward_labels(
     spec_ret: np.ndarray,
     entry_ok: np.ndarray,
     exit_ok: np.ndarray,
-    horizons: tuple[int, ...] | list[int],
+    horizons: tuple[int, ...] | list[int] = STOCK_LABEL_HORIZONS,
 ) -> dict[str, np.ndarray]:
     """根据滞后 0 期的 ``CNE5SpecRet`` 严格因果构造纯特质远期收益标签 ``y_idio_h``。
 
@@ -298,15 +306,13 @@ def _load_benchmark_series(
     benchmark_csv: Path | None,
     dates_int: np.ndarray,
     *,
+    benchmark_id: str = "000905.SH",
     fallback_rq_index_parquet: Path | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """从独立基准 CSV (``ts_code,trade_date,close``) 构建 ``bench_fwd_close_1`` 与 ``bench_c2c``。
-    若 CSV 末尾日期早于面板截止日，自动从 ``rq/benchmark/index_bar_1d.parquet`` 的 ``000905.XSHG`` 补齐缺口。
-    """
-    T = len(dates_int)
-    bench_fwd_close_1 = np.full(T, np.nan, dtype=np.float64)
-    bench_c2c = np.full(T, np.nan, dtype=np.float64)
+    """按配置的指数代码筛选收盘序列。前瞻收盘收益是早盘 VWAP 的代理。"""
     close_map: dict[int, float] = {}
+    short_id = benchmark_id.replace(".XSHG", ".SH").replace(".XSHE", ".SZ")
+    rq_id = short_id.replace(".SH", ".XSHG").replace(".SZ", ".XSHE")
 
     if fallback_rq_index_parquet is None and benchmark_csv is not None:
         # 尝试推断同工作区 data/raw/stocks/rq/benchmark/index_bar_1d.parquet
@@ -319,48 +325,29 @@ def _load_benchmark_series(
         if cand_pq.exists():
             fallback_rq_index_parquet = cand_pq
 
-    if fallback_rq_index_parquet is not None and Path(fallback_rq_index_parquet).exists():
-        try:
-            df_pq = pl.read_parquet(fallback_rq_index_parquet).filter(
-                pl.col("order_book_id") == "000905.XSHG"
-            )
-            date_col = "trading_date" if "trading_date" in df_pq.columns else "trade_date"
-            for td, cl in df_pq.select([date_col, "close"]).iter_rows():
-                if td is None or cl is None:
-                    continue
-                close_map[_date_to_yyyymmdd_int(td)] = float(cl)
-        except Exception:
-            pass
-
-    if benchmark_csv is not None and Path(benchmark_csv).exists():
-        df = pl.read_csv(benchmark_csv)
+    for path in (fallback_rq_index_parquet, benchmark_csv):
+        if path is None or not Path(path).exists():
+            continue
+        df = pl.read_csv(path) if path == benchmark_csv else pl.read_parquet(path)
+        code_col = "ts_code" if "ts_code" in df.columns else "order_book_id"
+        if code_col not in df.columns:
+            raise DataAlignmentError(f"基准文件 {path} 缺少指数代码列")
+        df = df.filter(pl.col(code_col).is_in([short_id, rq_id]))
+        if path == benchmark_csv and df.is_empty():
+            raise DataAlignmentError(f"基准文件 {path} 未包含 {benchmark_id}")
         date_col = "trade_date" if "trade_date" in df.columns else "trading_date"
+        seen: set[int] = set()
         for td, cl in df.select([date_col, "close"]).iter_rows():
-            if td is None or cl is None:
-                continue
-            close_map[_date_to_yyyymmdd_int(td)] = float(cl)
-
-    if not close_map:
-        return bench_fwd_close_1, bench_c2c
+            if td is None:
+                raise DataAlignmentError(f"基准 {benchmark_id} 缺少交易日")
+            day = _date_to_yyyymmdd_int(td)
+            if day in seen:
+                raise DataAlignmentError(f"基准 {benchmark_id} 交易日重复 {day}")
+            seen.add(day)
+            close_map[day] = float(cl) if cl is not None else np.nan
 
     b_close = np.array([close_map.get(int(d), np.nan) for d in dates_int], dtype=np.float64)
-    if T >= 2:
-        ok_c2c = (
-            (b_close[1:] > 0.0)
-            & (b_close[:-1] > 0.0)
-            & np.isfinite(b_close[1:])
-            & np.isfinite(b_close[:-1])
-        )
-        bench_c2c[1:] = np.where(ok_c2c, (b_close[1:] / b_close[:-1]) - 1.0, np.nan)
-    if T >= 3:
-        ok_fwd = (
-            (b_close[2:] > 0.0)
-            & (b_close[1:-1] > 0.0)
-            & np.isfinite(b_close[2:])
-            & np.isfinite(b_close[1:-1])
-        )
-        bench_fwd_close_1[:-2] = np.where(ok_fwd, (b_close[2:] / b_close[1:-1]) - 1.0, np.nan)
-    return bench_fwd_close_1, bench_c2c
+    return benchmark_returns(b_close)
 
 
 def _read_spec_ret_parquet(spec_ret_path: Path) -> tuple[np.ndarray, list[str], np.ndarray]:
@@ -420,7 +407,7 @@ def _build_risk_store(
             **{col: fr_sub[:, j] for j, col in enumerate(factor_cols)},
         }
     ).sort("trading_date")
-    fr_df.write_parquet(risk_store_dir / "factor_returns.parquet", compression="zstd")
+    write_parquet_atomic(risk_store_dir / "factor_returns.parquet", fr_df)
 
     # 2. BarraCNE5_COV/*.parquet -> factor_cov.npz
     cov_dir = base_cache / "BarraCNE5_COV"
@@ -473,8 +460,7 @@ def _build_risk_store(
         "factor_cov_count": len(cov_dates),
         "factor_cov_date_range": [cov_dates[0], cov_dates[-1]] if cov_dates else [],
     }
-    with (risk_store_dir / "store.json").open("w", encoding="utf-8") as fh:
-        json.dump(store_meta, fh, indent=2, ensure_ascii=False)
+    write_json_atomic(risk_store_dir / "store.json", store_meta)
     return store_meta
 
 
@@ -534,21 +520,18 @@ def _assemble_lb_barra_data(
     }
     start_int = _date_to_yyyymmdd_int(cfg.start_date)
     end_int = _date_to_yyyymmdd_int(cfg.end_date)
-    vwap_date_set = set(d_vwap.tolist())
 
     target_date_mask = np.array(
-        [
-            (start_int <= int(d) <= end_int)
-            and (int(d) in vwap_date_set)
-            and (int(d) in valid_spec_dates)
-            for d in d_close
-        ],
+        [(start_int <= int(d) <= end_int) and (int(d) in valid_spec_dates) for d in d_close],
         dtype=bool,
     )
     if not np.any(target_date_mask):
         raise ValueError(f"在 [{cfg.start_date}, {cfg.end_date}] 范围内未找到有效对齐交易日")
 
     target_dates_int = d_close[target_date_mask]
+    missing = np.setdiff1d(target_dates_int, d_vwap)
+    if missing.size:
+        raise DataAlignmentError(f"{missing[0]} 缺少 VwapBegin30，无法对齐早盘执行时钟")
     symbols = list(syms_close)
     T = len(target_dates_int)
     N = len(symbols)
@@ -609,8 +592,10 @@ def _assemble_lb_barra_data(
         if np.any(is_bjse):
             in_universe[:, is_bjse] = False
 
-    # 6. 基准指数收益率 (000905.SH CSV)
-    bench_fwd_close_1, bench_c2c = _load_benchmark_series(cfg.benchmark_csv, target_dates_int)
+    # 6. bench_ret 用 T+1 至 T+2 的指数收盘收益代理 VWAP30 前瞻收益。
+    bench_fwd_close_1, bench_c2c = _load_benchmark_series(
+        cfg.benchmark_csv, target_dates_int, benchmark_id=cfg.benchmark_id
+    )
     bench_fwd_mat = np.asfortranarray(
         np.broadcast_to(bench_fwd_close_1.reshape(T, 1), (T, N)).copy()
     )
@@ -709,6 +694,8 @@ def load_lb_barra_panel(cfg: StockDataConfig) -> Any:
         labels=assembled["labels_mats"],
         aux_fields=aux_fields,
         meta={
+            **benchmark_metadata(cfg.benchmark_id, "vwap_open_30m"),
+            "label_clocks": dict.fromkeys(assembled["labels_mats"], "vwap_open_30m"),
             "market": "stocks",
             "panel_version": cfg.panel_version,
             "dataset_id": assembled["dataset_id"],
@@ -726,10 +713,14 @@ def build_lb_barra_panel(
 ) -> tuple[pl.DataFrame, pl.DataFrame, dict[str, Any]]:
     """将 `data/raw/stocks/barra/` 转换为独立标准面板 `data/derived/stocks/barra/`。"""
     del show_progress
-    t0 = time.time()
-    output_dir = cfg.panel_dir
-    output_dir.mkdir(parents=True, exist_ok=True)
+    with stage_stock_panel(cfg) as output_dir:
+        return _build_lb_barra_panel(cfg, output_dir, pack_cov)
 
+
+def _build_lb_barra_panel(
+    cfg: StockDataConfig, output_dir: Path, pack_cov: bool
+) -> tuple[pl.DataFrame, pl.DataFrame, dict[str, Any]]:
+    t0 = time.time()
     assembled = _assemble_lb_barra_data(cfg)
     target_dates_int = assembled["target_dates_int"]
     parsed_dates = assembled["parsed_dates"]
@@ -768,9 +759,6 @@ def build_lb_barra_panel(
         label_cols[lname] = mat.reshape(-1, order="C")
     labels_df = pl.DataFrame(label_cols)
 
-    panel_df.write_parquet(output_dir / "panel_daily.parquet", compression="zstd")
-    labels_df.write_parquet(output_dir / "labels.parquet", compression="zstd")
-
     # 9. 构建旁路 risk_store/
     risk_meta = _build_risk_store(
         Path(cfg.raw_dir),
@@ -790,17 +778,14 @@ def build_lb_barra_panel(
         "fields": [{"name": k, "role": "dsl"} for k in dsl_fields]
         + [{"name": k, "role": "aux"} for k in aux_fields],
     }
-    with (output_dir / "fields.json").open("w", encoding="utf-8") as fh:
-        json.dump(fields_doc, fh, indent=2, ensure_ascii=False)
-
     meta_doc: dict[str, Any] = {
+        **benchmark_metadata(cfg.benchmark_id, "vwap_open_30m"),
         "market": "stocks",
         "panel_version": cfg.panel_version,
         "dataset_id": dataset_id,
         "source": cfg.source,
         "generated_at": datetime.now().isoformat(),
         "build_duration_seconds": round(time.time() - t0, 2),
-        "config_hash": cfg.hash(),
         "date_range": [parsed_dates[0].isoformat(), parsed_dates[-1].isoformat()],
         "total_trading_days": T,
         "total_symbols": N,
@@ -808,9 +793,6 @@ def build_lb_barra_panel(
         "in_universe_records": int(np.sum(in_universe)),
         "capabilities": capabilities,
         "risk_store": risk_meta,
-        "config": cfg.to_dict(),
     }
-    with (output_dir / "meta.json").open("w", encoding="utf-8") as fh:
-        json.dump(meta_doc, fh, indent=2, ensure_ascii=False)
-
+    write_stock_panel(output_dir, cfg, panel_df, labels_df, fields_doc, meta_doc)
     return panel_df, labels_df, meta_doc

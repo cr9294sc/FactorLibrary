@@ -5,7 +5,7 @@ FactorLibrary 多市场标准研究面板构建脚本 (scripts/build_panel.py)
 用法:
     python scripts/build_panel.py
     python scripts/build_panel.py --market futures --quick
-    python scripts/build_panel.py --market stocks --version v1
+    python scripts/build_panel.py --market stocks --version rq --output-version rq_v3
     python scripts/build_panel.py --start-date 2024-01-01 --end-date 2024-03-31
     python scripts/build_panel.py --config configs/futures/data.yaml --universe configs/futures/universe.yaml
 """
@@ -72,6 +72,10 @@ def parse_args() -> argparse.Namespace:
         help="覆盖派生面板版本号 (如 v1)",
     )
     parser.add_argument(
+        "--output-version",
+        help="股票面板的新版本目录名，校验通过后发布，已有版本保持只读",
+    )
+    parser.add_argument(
         "--quick",
         action="store_true",
         help="快速演示模式 (仅构建 2024-02-01 ~ 2024-03-31 两月数据)",
@@ -124,20 +128,13 @@ def main() -> int:
         if args.end_date:
             overrides["end_date"] = date.fromisoformat(args.end_date)
 
-    if args.version:
-        # `--version` 双语义：既可作为逻辑数据集名（如 rq_v2 / lb_barra_v1），
-        # 也可作为物理面板版本号（如 v1）。命中数据集名时保留其声明版本，避免双重改写。
-        known_datasets: set[str] = set()
-        if config_path.exists():
-            try:
-                from factorlib.core.config import load_stock_datasets_config
-
-                _, ds_map = load_stock_datasets_config(config_path, root=root_dir)
-                known_datasets = set(ds_map)
-            except Exception:
-                known_datasets = set()
-        if args.version not in known_datasets:
-            overrides["panel_version"] = args.version
+    if args.version and args.market == "futures":
+        overrides["panel_version"] = args.version
+    if args.output_version:
+        if args.market != "stocks":
+            logging.error("--output-version 仅适用于股票面板")
+            return 1
+        overrides["panel_version"] = args.output_version
 
     try:
         if args.market == "stocks":
@@ -155,6 +152,12 @@ def main() -> int:
                 panel_df, _labels_df, meta = build_stock_panel(cfg=scfg, show_progress=True)
                 title = "FactorLibrary A 股标准研究面板构建摘要"
             panel_dir = scfg.panel_dir
+            logging.info(
+                "发布股票面板 schema=%s config_hash=%s 标签=%s",
+                meta["schema_version"],
+                meta["config_hash"],
+                meta["label_columns"],
+            )
         else:
             cfg = load_data_config(config_path, root=root_dir)
             ucfg = load_universe_config(universe_path) if universe_path.exists() else None

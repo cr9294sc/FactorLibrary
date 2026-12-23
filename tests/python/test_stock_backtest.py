@@ -8,10 +8,13 @@ import factorlib_core
 import numpy as np
 import pytest
 from factorlib.core.backtest import BacktestResult, run_backtest
-from factorlib.core.config import StockDataConfig, StockPortfolioConfig
+from factorlib.core.config import StockBacktestConfig, StockDataConfig, StockPortfolioConfig
+from factorlib.core.errors import DataAlignmentError
 from factorlib.core.evaluate import evaluate_factor, run_factor_workflow
+from factorlib.core.report import generate_html_report, summary_dict
 from factorlib.markets.profile import MarketProfile, PanelSpec
 from factorlib.markets.registry import get_profile, list_profiles
+from factorlib.markets.stocks.backtest import run_stock_backtest_pipeline
 from factorlib.markets.stocks.panel_loader import StockPanelData, build_stock_panel
 from factorlib.markets.stocks.portfolio import build_stocks_portfolio_weights
 from hypothesis import given, settings
@@ -269,7 +272,8 @@ def test_stocks_portfolio_and_dual_profile_workflow() -> None:
 
     # 2. 通过 core.backtest.run_backtest 分发到 StocksProfile
     s_prof = get_profile("stocks")
-    bt_res = run_backtest(panel, w, profile=s_prof)
+    panel.aux_fields["vwap_open_30m_adj"] = panel.fields["open_adj"] * 1.001
+    bt_res = run_backtest(panel, w, profile=s_prof, benchmark_mode="absolute")
     assert isinstance(bt_res, BacktestResult)
     assert np.all(bt_res.margin_used == 0.0)
     assert np.all(bt_res.roll_cost == 0.0)
@@ -296,6 +300,7 @@ def test_stocks_portfolio_and_dual_profile_workflow() -> None:
         profile=s_prof,
     )
     assert wf.backtest_result.metrics["total_return"] is not None
+    assert not wf.backtest_result.metrics["benchmark_available"]
     assert wf.v4_stats["style_exposure"]["styles"]
 
 
@@ -331,10 +336,9 @@ def test_build_stock_panel_and_profile_load_derived(tmp_path: Path) -> None:
 
 def test_stock_backtest_vwap_open_30m_anti_lookahead() -> None:
     """验证 entry_window='vwap_open_30m' 必须使用 vwap_open_30m_adj，严禁静默回退全天 vwap_adj。"""
-    from factorlib.core.config import StockBacktestConfig, StockExecutionConfig
+    from factorlib.core.config import StockExecutionConfig
     from factorlib.markets.stocks.backtest import (
         _resolve_exec_and_close_prices,
-        run_stock_backtest_pipeline,
     )
 
     sdata = _make_synthetic_stock_panel_data(T=10, N=6, seed=11)
@@ -348,10 +352,26 @@ def test_stock_backtest_vwap_open_30m_anti_lookahead() -> None:
             panel_no_30m, price_basis="hfq", entry_window="vwap_open_30m"
         )
 
-    # 2. raw 口径缺少 vwap_open_30m_raw / exec_vwap 时禁止静默回退
+    panel_no_30m.meta["capabilities"] = {"return_clock": "vwap_open_30m"}
+    with pytest.raises(ValueError, match="vwap_open_30m_adj"):
+        get_profile("stocks").build_labels(panel_no_30m, (1,))
+    sdata.meta["exec_price_mode"] = "vwap_open_30m_adj"
+    with pytest.raises(ValueError, match="vwap_open_30m_adj"):
+        sdata.to_panel(horizons=(1,))
+
+    # 2. 未标明时钟的 exec_vwap 不能代替原始 VWAP30
+    panel_no_30m.aux_fields["exec_vwap"] = panel_no_30m.fields["vwap_adj"]
     with pytest.raises(ValueError, match="vwap_open_30m_raw"):
         _resolve_exec_and_close_prices(
             panel_no_30m, price_basis="raw", entry_window="vwap_open_30m"
+        )
+
+    with pytest.raises(ValueError, match="vwap_open_30m_adj"):
+        run_backtest(panel_no_30m, np.zeros(panel_no_30m.shape), benchmark_mode="absolute")
+
+    with pytest.raises(ValueError, match="vwap_open_30m_adj"):
+        run_stock_backtest_pipeline(
+            panel_no_30m, np.zeros(panel_no_30m.shape), benchmark_mode="absolute"
         )
 
     # 3. 显式提供 vwap_open_30m_adj 时正确选取，且标注 bilateral_conservative
@@ -369,6 +389,146 @@ def test_stock_backtest_vwap_open_30m_anti_lookahead() -> None:
     bt_cfg = StockBacktestConfig(
         execution=StockExecutionConfig(entry_window="vwap_open_30m", price_basis="hfq")
     )
-    res = run_stock_backtest_pipeline(panel_no_30m, weights, config=bt_cfg)
+    res = run_stock_backtest_pipeline(
+        panel_no_30m, weights, config=bt_cfg, benchmark_mode="absolute"
+    )
     assert res.extras["limit_mask_mode"] == "bilateral_conservative"
     assert res.extras["entry_window"] == "vwap_open_30m"
+    panel_no_30m.fields["vwap_open_30m_adj"][2, 0] = np.nan
+    with pytest.raises(ValueError, match="vwap_open_30m"):
+        run_stock_backtest_pipeline(panel_no_30m, weights, config=bt_cfg, benchmark_mode="absolute")
+
+
+def test_benchmark_required_and_absolute_mode() -> None:
+    panel = _make_synthetic_stock_panel_data(7, 3).to_panel()
+    weights = np.full(panel.shape, 0.25)
+    assert "bench_ret" in panel.aux_fields
+    with pytest.raises(DataAlignmentError, match="bench_c2c"):
+        run_stock_backtest_pipeline(panel, weights)
+    result = run_stock_backtest_pipeline(panel, weights, benchmark_mode="absolute")
+    assert np.isnan(result.extras["excess_returns"]).all()
+    assert np.isfinite(result.metrics["sharpe"])
+    assert result.metrics["benchmark_available"] is False
+    summary = summary_dict(result)
+    for key in (
+        "bench_total_return",
+        "bench_annual_return",
+        "annual_excess_return",
+        "excess_sharpe",
+        "annualized_active_return",
+        "annualized_relative_return",
+        "tracking_error",
+        "information_ratio",
+        "active_max_drawdown",
+        "additive_max_drawdown",
+    ):
+        assert np.isnan(result.metrics[key])
+        assert np.isnan(summary[key])
+
+
+def test_benchmark_override_window_and_reports(tmp_path: Path) -> None:
+    import json
+
+    from scripts.run_stocks_research_suite import _summarize_backtest_with_excess
+
+    panel = _make_synthetic_stock_panel_data(7, 3).to_panel()
+    panel.dates = np.array(
+        ["20221229", "20221230", "20231227", "20231228", "20231229", "20240102", "20240103"]
+    )
+    panel.meta["benchmark_id"] = "000905.SH"
+    weights = np.full(panel.shape, 0.2)
+    weights[:1] = 0.0
+    prices = np.array([102.0, 109.0, 101.0, 103.0, 105.0, 99.0, 101.0])
+    daily = np.r_[np.nan, prices[1:] / prices[:-1] - 1]
+    panel.aux_fields["bench_c2c"] = np.broadcast_to(daily[:, None], panel.shape).copy()
+    res = run_stock_backtest_pipeline(panel, weights)
+    assert res.metrics["stat_start"] == 2
+    assert res.metrics["n_active_days"] == 5
+    np.testing.assert_array_equal(res.extras["excess_returns"][2:], res.returns[2:] - daily[2:])
+    np.testing.assert_allclose(res.extras["benchmark_nav"][2:], prices[2:] / prices[1])
+    assert np.isnan(res.extras["benchmark_nav"][:2]).all()
+
+    override = np.array([np.nan, np.nan, 0.01, -0.03, 0.007, 0.024, -0.001])
+    panel.aux_fields["bench_c2c"][4] = np.nan
+    with pytest.raises(DataAlignmentError):
+        run_stock_backtest_pipeline(panel, weights)
+    res = run_backtest(
+        panel,
+        weights,
+        config=StockBacktestConfig(),
+        benchmark_returns=override,
+        benchmark_dates=panel.dates,
+        benchmark_id="000905.SH",
+    )
+    np.testing.assert_array_equal(res.extras["excess_returns"][2:], res.returns[2:] - override[2:])
+    assert res.metrics["metrics_schema_version"] == "active_v1"
+    for alias, key in res.metrics["metric_aliases"].items():
+        assert res.metrics[alias] == res.metrics[key]
+    summary = summary_dict(res)
+    suite = _summarize_backtest_with_excess("demo", res, override)
+    assert summary["start_date"] == "20231227"
+    assert summary["n_trading_days"] == suite["n_days"] == 5
+    for key in (
+        "annualized_active_return",
+        "annualized_relative_return",
+        "tracking_error",
+        "information_ratio",
+        "active_max_drawdown",
+        "additive_max_drawdown",
+    ):
+        assert abs(summary[key] - res.metrics[key]) < 1e-10
+        assert summary[key] == suite[key]
+    assert summary["annual_breakdown"] == suite["annual_breakdown"]
+    assert set(summary["annual_breakdown"]) == {"2023", "2024"}
+    assert summary["annual_breakdown"]["2023"]["n_active_days"] == 3
+    report = generate_html_report(res, tmp_path / "test.html")
+    assert "20221229" not in report.read_text()
+    assert (
+        json.loads(report.with_suffix(".json").read_text())["annual_breakdown"]
+        == suite["annual_breakdown"]
+    )
+
+
+def test_invalid_benchmark_axes_and_gaps() -> None:
+    panel = _make_synthetic_stock_panel_data(7, 3).to_panel()
+    panel.meta["benchmark_id"] = "000905.SH"
+    weights = np.full(panel.shape, 0.2)
+    valid = np.arange(7) * 0.001
+    for invalid in (
+        valid[:-1],
+        valid[:, None],
+        np.full(7, np.nan),
+        np.where(valid == 0.003, np.nan, valid),
+        np.where(valid == 0.005, np.inf, valid),
+    ):
+        with pytest.raises(DataAlignmentError):
+            run_stock_backtest_pipeline(panel, weights, benchmark_returns=invalid)
+    with pytest.raises(DataAlignmentError, match="benchmark_dates"):
+        run_stock_backtest_pipeline(
+            panel, weights, benchmark_returns=valid, benchmark_dates=panel.dates[::-1]
+        )
+    with pytest.raises(DataAlignmentError, match="benchmark_id"):
+        run_stock_backtest_pipeline(
+            panel, weights, benchmark_returns=valid, benchmark_id="000852.SH"
+        )
+    panel.aux_fields["bench_c2c"] = np.full(panel.shape, np.nan)
+    with pytest.raises(DataAlignmentError):
+        run_stock_backtest_pipeline(panel, weights)
+
+
+def test_official_benchmark_loader_does_not_fill_gaps(tmp_path: Path) -> None:
+    import polars as pl
+
+    from scripts.run_stocks_research_suite import _load_official_index_returns
+
+    days = np.array(["20231228", "20231229", "20240102", "20240103", "20240104"])
+    path = tmp_path / "benchmark.parquet"
+    pl.DataFrame(
+        {
+            "order_book_id": ["000905.XSHG"] * 4,
+            "trading_date": days[[1, 0, 3, 4]],
+            "close": [105, 100, 101, 102],
+        }
+    ).write_parquet(path)
+    daily = _load_official_index_returns(path, "000905.XSHG", days)
+    np.testing.assert_allclose(daily, [np.nan, 0.05, np.nan, np.nan, 102 / 101 - 1])

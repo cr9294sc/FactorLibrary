@@ -72,6 +72,7 @@ DEFAULT_AUX_BACKTEST_FIELDS: frozenset[str] = frozenset(
         "bench_fwd_open_1",
         "bench_fwd_close_1",
         "bench_ret",
+        "bench_c2c",
     }
 )
 

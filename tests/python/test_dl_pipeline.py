@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import argparse
 import warnings
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 from factorlib.core.admission_audit import audit_candidates
+from factorlib.core.errors import LookaheadViolationError
 from factorlib.core.extensions import ExtensionPack, ExtensionPackMeta
 from factorlib.core.panel import Panel
 from factorlib.core.registry import FactorRegistry, FeatureSetRecord
@@ -128,6 +130,71 @@ def test_dl_dataset_causality_perturbation_and_readonly_safety() -> None:
     )
 
 
+def test_dl_signal_coverage_and_scaler_ignore_missing_targets() -> None:
+    panel = create_synthetic_futures_panel(n_days=60, seed=9)
+    rng = np.random.default_rng(9)
+    fields = {f"x{i}": rng.normal(size=panel.shape) for i in range(4)}
+    fields["x0"][:, 0] = 1e6
+    fields["x1"][:2, 0] = np.inf
+    fields["x2"][:, 0] = fields["x3"][:, 0] = np.nan
+    panel = replace(
+        panel,
+        fields=fields,
+        mask=np.ones(panel.shape, dtype=bool),
+        labels={"y_5": rng.normal(size=panel.shape)},
+    )
+    train = np.arange(30)
+    missing = panel.labels["y_5"].copy()
+    missing[train, 0] = np.nan
+    missing[10] = np.nan
+    full, sparse = [
+        prepare_dl_panel_data(
+            p, feature_names=list(fields), feature_norm="none", seq_len=3, min_hist_steps=2
+        )
+        for p in (panel, replace(panel, labels={"y_5": missing}))
+    ]
+    assert not full.signal_mask[:3, 0].any()
+    assert full.signal_mask[3:, 0].all()
+    assert full.loss_mask[3, 0] and not sparse.loss_mask[3, 0]
+    assert sparse.signal_mask[10].all() and not sparse.loss_mask[10].any()
+    np.testing.assert_array_equal(full.signal_mask, sparse.signal_mask)
+    np.testing.assert_array_equal(full.x_raw_norm, sparse.x_raw_norm)
+    scalers = [full.fit_scaler(train), sparse.fit_scaler(train)]
+    for key in ("q_low", "q_high", "mean", "std"):
+        np.testing.assert_array_equal(getattr(scalers[0], key), getattr(scalers[1], key))
+
+
+def test_dl_unlabeled_test_fold_keeps_predictions() -> None:
+    panel = create_synthetic_futures_panel(n_days=90, seed=17)
+    cfg = DLTrainConfig(
+        arch="gated_mlp",
+        hidden_dim=8,
+        seq_len=4,
+        min_hist_steps=2,
+        epochs=1,
+        n_seeds=1,
+        n_folds=2,
+        device="cpu",
+        prefer_yearly_folds=False,
+    )
+    folds, _ = build_dl_folds(panel.dates, n_folds=2, prefer_yearly=False)
+    test = folds[-1].test_indices
+    missing = panel.labels["y_5"].copy()
+    missing[test] = np.nan
+    feats = ["close", "volume"]
+    full, sparse = [
+        train_dl_walk_forward(p, feature_names=feats, config=cfg)
+        for p in (panel, replace(panel, labels={"y_5": missing}))
+    ]
+    assert full.fold_diagnostics[-1]["test_valid_days"] > 0
+    assert sparse.fold_diagnostics[-1]["test_valid_days"] == 0
+    expected = prepare_dl_panel_data(
+        panel, feature_names=feats, seq_len=cfg.seq_len, min_hist_steps=cfg.min_hist_steps
+    )
+    np.testing.assert_array_equal(np.isfinite(sparse.oos_matrix[test]), expected.signal_mask[test])
+    np.testing.assert_array_equal(full.oos_matrix, sparse.oos_matrix)
+
+
 def test_dl_folds_strict_purge_guard() -> None:
     """验证 purge_window < horizon 时强断言拦截，以及 Lockbox 盲测零重叠。"""
     panel = create_synthetic_stocks_panel(n_days=140, n_symbols=20, seed=5)
@@ -140,9 +207,61 @@ def test_dl_folds_strict_purge_guard() -> None:
     )
     assert lb is not None
     assert len(folds) >= 2
-    assert np.max(folds[-1].test_indices) < np.min(lb.test_indices)
+    assert np.max(folds[-1].test_indices) + 6 < np.min(lb.test_indices)
     with pytest.raises(ValueError, match="purge_window"):
         assert_folds_no_leakage(folds, purge_window=2, horizon=5)
+
+    for fold in [*folds, lb]:
+        assert fold.train_indices[-1] + 6 < fold.val_indices[0]
+        assert fold.val_indices[-1] + 6 < fold.test_indices[0]
+    leaked = replace(
+        lb,
+        val_indices=np.append(lb.val_indices, lb.purge_val_indices[0]),
+        purge_val_indices=lb.purge_val_indices[1:],
+    )
+    with pytest.raises(LookaheadViolationError):
+        assert_folds_no_leakage([leaked], purge_window=6, horizon=5)
+
+
+def test_dl_missing_target_does_not_fall_back() -> None:
+    panel = create_synthetic_stocks_panel(n_days=80, n_symbols=10, seed=10)
+    panel.labels.pop("y_idio_20", None)
+    assert "y_5" in panel.labels
+    with pytest.raises(KeyError, match="y_idio_20"):
+        train_dl_walk_forward(
+            panel, feature_names=["open_adj"], config=DLTrainConfig(target_label="y_idio_20")
+        )
+
+
+def test_dl_long_label_and_short_folds() -> None:
+    resolved = DLTrainConfig(target_label="y_idio_20").resolved()
+    assert resolved["purge_window"] == 21
+    with pytest.raises(ValueError):
+        DLTrainConfig(target_label="other_20").resolved()
+    panel = create_synthetic_stocks_panel(n_days=140, n_symbols=10, seed=5)
+    folds, _ = build_dl_folds(panel.dates, horizon=20, prefer_yearly=False)
+    for fold in folds:
+        assert fold.train_indices[-1] + 21 < fold.val_indices[0]
+        assert fold.val_indices[-1] + 21 < fold.test_indices[0]
+    with pytest.raises(ValueError, match="Walk-Forward"):
+        build_dl_folds(panel.dates[:40], horizon=20)
+    with pytest.raises(ValueError, match="Lockbox"):
+        build_dl_folds(panel.dates, horizon=20, lockbox_start_date=str(panel.dates[35]))
+
+
+def test_dl_yearly_folds_keep_larger_configured_purge() -> None:
+    dates = [
+        f"{year}-{month:02d}-{day:02d}"
+        for year in range(2020, 2024)
+        for month in (1, 4, 10)
+        for day in range(1, 21)
+    ]
+    folds, _ = build_dl_folds(dates, horizon=20, purge_window=25, embargo_window=2)
+    assert [fold.predict_year for fold in folds] == [2022, 2023]
+    for fold in folds:
+        assert fold.n_purge == 50
+        assert fold.train_indices[-1] + 21 < fold.embargo_val_indices[0]
+        assert fold.val_indices[-1] + 21 < fold.embargo_test_indices[0]
 
 
 def test_dl_noise_negative_control_and_determinism() -> None:

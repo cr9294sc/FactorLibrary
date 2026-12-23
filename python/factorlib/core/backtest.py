@@ -9,8 +9,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import factorlib_core
 import numpy as np
@@ -99,6 +100,16 @@ class BacktestResult:
             f" 最大杠杆倍数 (Max Leverage): {m.get('max_leverage', 0.0):.2f}x",
             "==================================================",
         ]
+        if "stat_start" in m:
+            lines.insert(-1, f" 有效交易日数 {m['n_active_days']}")
+            if m["benchmark_available"]:
+                lines[-1:-1] = [
+                    f" 年化主动收益 {m['annualized_active_return']:.2%} | 年化相对收益 {m['annualized_relative_return']:.2%}",
+                    f" 跟踪误差 {m['tracking_error']:.2%} | 信息比率 {m['information_ratio']:.3f}",
+                    f" 相对净值最大回撤 {m['active_max_drawdown']:.2%} | 加法最大回撤 {m['additive_max_drawdown']:.2%}",
+                ]
+            else:
+                lines.insert(-1, " 绝对收益模式，主动绩效不可用")
         return "\n".join(lines)
 
 
@@ -108,6 +119,11 @@ def run_backtest(
     config: Any | None = None,
     adapter: Any | None = None,
     profile: Any | None = None,
+    *,
+    benchmark_returns: np.ndarray | None = None,
+    benchmark_dates: Sequence[Any] | np.ndarray | None = None,
+    benchmark_id: str | None = None,
+    benchmark_mode: Literal["excess", "absolute"] = "excess",
 ) -> BacktestResult:
     """按 `MarketProfile` 分发执行实盘持仓级回测。"""
     resolved_profile = profile
@@ -118,6 +134,13 @@ def run_backtest(
         resolved_profile = resolve_profile(market)
 
     kwargs: dict[str, Any] = {}
+    if resolved_profile.name == "stocks":
+        kwargs.update(
+            benchmark_returns=benchmark_returns,
+            benchmark_dates=benchmark_dates,
+            benchmark_id=benchmark_id,
+            benchmark_mode=benchmark_mode,
+        )
     if adapter is not None:
         kwargs["adapter"] = adapter
     return resolved_profile.backtester().run(panel, weights, config=config, **kwargs)

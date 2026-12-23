@@ -23,7 +23,11 @@ import factorlib_core
 import numpy as np
 
 from factorlib.core._hooks import resolve_panel_market, resolve_profile
+from factorlib.core.errors import DataAlignmentError
+from factorlib.core.labels import STOCK_LABEL_HORIZONS, parse_label_horizon
+from factorlib.core.ops_ref import ref_one_way_weight_turnover
 from factorlib.core.panel import Panel
+from factorlib.core.preprocess import build_ex_ante_mask, metric_mask, quantile_members
 from factorlib.core.probe import (
     FactorDefinition,
     PostprocessSpec,
@@ -117,10 +121,38 @@ def _resolve_engine_and_panel(
     return engine, dates, symbols
 
 
+def _return_label(labels: Sequence[str], horizon: int) -> str:
+    if horizon == 1 and "y_1" not in labels and "r_exec_next" in labels:
+        return "r_exec_next"
+    return f"y_{horizon}"
+
+
+def _evaluation_horizons(
+    labels: Sequence[str], horizons: Sequence[int] | None, *, large: bool = False
+) -> tuple[int, ...]:
+    if horizons is not None:
+        if not len(horizons):
+            raise ValueError("评价期限不能为空")
+        missing = [f"y_{h}" for h in horizons if _return_label(labels, h) not in labels]
+        if missing:
+            raise KeyError(f"缺少请求的评价标签 {missing}")
+        return tuple(horizons)
+    available = {
+        parse_label_horizon(name)
+        for name in labels
+        if name == "r_exec_next" or (name.startswith("y_") and name[2:].isdigit())
+    }
+    if not available:
+        raise KeyError("面板缺少可评价的总收益标签")
+    defaults = STOCK_LABEL_HORIZONS if "y_2" in labels else DEFAULT_HORIZONS
+    preferred = (1, 5) if large else defaults
+    return tuple(h for h in preferred if h in available) or tuple(sorted(available))
+
+
 def evaluate_factor(
     engine_or_panel: factorlib_core.Engine | Panel,
     expr: str | FactorDefinition,
-    horizons: Sequence[int] = DEFAULT_HORIZONS,
+    horizons: Sequence[int] | None = None,
     splits: dict[str, tuple[str, str]] | None = None,
     min_names: int = 5,
     n_quantiles: int = 5,
@@ -178,7 +210,7 @@ def evaluate_factor(
         canon_hash=canon_hash,
         n_nodes=n_nodes,
         depth=depth,
-        horizons=horizons,
+        horizons=_evaluation_horizons(engine.label_names, horizons),
         splits=splits,
         min_names=min_names,
         n_quantiles=n_quantiles,
@@ -231,13 +263,13 @@ def _evaluate_factor_matrix_core(
         s_train = int(train_idx[0])
         e_train = int(train_idx[-1]) + 1
         f_train = np.asfortranarray(factor_mat[s_train:e_train])
-        preferred_label = "y_5" if "y_5" in engine.label_names else engine.label_names[0]
+        preferred_label = _return_label(engine.label_names, 5 if 5 in horizons else horizons[0])
         train_ic_res = engine.rank_ic(
             f_train,
             label_name=preferred_label,
             min_names=min_names,
             rank=True,
-            horizon=5,
+            horizon=parse_label_horizon(preferred_label),
             start_row=s_train,
             end_row=e_train,
         )
@@ -254,14 +286,7 @@ def _evaluate_factor_matrix_core(
         f_sub = np.asfortranarray(factor_mat[s_row:e_row])
 
         for h in horizons:
-            lbl_name = f"y_{h}"
-            if lbl_name not in engine.label_names:
-                lbl_name = (
-                    "y_5"
-                    if "y_5" in engine.label_names
-                    else ("y_1" if "y_1" in engine.label_names else engine.label_names[0])
-                )
-
+            lbl_name = _return_label(engine.label_names, h)
             met = engine.factor_metrics(
                 f_sub,
                 label_name=lbl_name,
@@ -371,6 +396,94 @@ def _summarize_ic_slice(
     }
 
 
+def calc_active_performance_metrics(
+    returns: np.ndarray,
+    benchmark_returns: np.ndarray | None,
+    dates: Sequence[Any] | np.ndarray | None = None,
+    *,
+    stat_start: int = 0,
+) -> dict[str, Any]:
+    """用同日收盘收益计算 active_v1。stat_start 由撮合确定，已切好的窗口从 0 开始。
+
+    annual_excess_return 映射至算术年化主动收益，excess_sharpe 映射至 IR。
+    基准为 None 表示绝对收益模式，所有主动指标均不可用。
+    """
+    portfolio = np.asarray(returns, dtype=np.float64)
+    if portfolio.ndim != 1 or not 0 <= stat_start <= portfolio.size:
+        raise DataAlignmentError("组合收益须为一维，stat_start 须在 [0, T] 内")
+    if dates is not None and len(dates) != portfolio.size:
+        raise DataAlignmentError("日期与组合收益长度不一致")
+    bench = None
+    if benchmark_returns is not None:
+        bench = np.asarray(benchmark_returns, dtype=np.float64)
+        if bench.shape != portfolio.shape:
+            raise DataAlignmentError("基准收益须与组合收益形状一致")
+        bench = bench[stat_start:]
+        if not np.isfinite(bench).all() or np.any(bench <= -1.0):
+            raise DataAlignmentError("统计窗口内基准收益须有限且大于 -1")
+    portfolio = portfolio[stat_start:]
+    if not np.isfinite(portfolio).all():
+        raise DataAlignmentError("统计窗口内组合收益存在断档")
+    metrics = _active_window(portfolio, bench)
+    annual: dict[str, Any] = {}
+    if dates is not None and portfolio.size:
+        labels = [str(d) for d in dates[stat_start:]]
+        metrics.update(start_date=labels[0], end_date=labels[-1])
+        years = np.array([d[:4] for d in labels])
+        for year in np.unique(years):
+            mask = years == year
+            annual[str(year)] = _active_window(
+                portfolio[mask], None if bench is None else bench[mask]
+            )
+    metrics.update(
+        stat_start=stat_start,
+        annual_breakdown=annual,
+        metrics_schema_version="active_v1",
+        metric_aliases={
+            "annual_excess_return": "annualized_active_return",
+            "excess_sharpe": "information_ratio",
+        },
+    )
+    return metrics
+
+
+def _active_window(portfolio: np.ndarray, bench: np.ndarray | None) -> dict[str, Any]:
+    n = portfolio.size
+    nav_p = float(np.prod(1.0 + portfolio)) if n else np.nan
+    scale = 252.0 / n if n else np.nan
+    nav_b = active = relative = te = ir = relative_dd = additive_dd = np.nan
+    if bench is not None and n:
+        nav_b = float(np.prod(1.0 + bench))
+        excess = portfolio - bench
+        active = 252.0 * float(np.mean(excess))
+        relative = (nav_p / nav_b) ** scale - 1.0
+        if n >= 2:
+            te = float(np.sqrt(252.0) * np.std(excess, ddof=1))
+            if te > 1e-12:
+                ir = active / te
+        rel_nav = np.cumprod((1.0 + portfolio) / (1.0 + bench))
+        peaks = np.maximum(1.0, np.maximum.accumulate(rel_nav))
+        relative_dd = float(np.max((peaks - rel_nav) / peaks))
+        cumulative = np.cumsum(excess)
+        additive_dd = float(np.max(np.maximum(0.0, np.maximum.accumulate(cumulative)) - cumulative))
+    return {
+        "n_active_days": n,
+        "benchmark_available": bench is not None,
+        "total_return": nav_p - 1.0,
+        "annual_return": nav_p**scale - 1.0,
+        "bench_total_return": nav_b - 1.0,
+        "bench_annual_return": nav_b**scale - 1.0,
+        "annualized_active_return": active,
+        "annualized_relative_return": relative,
+        "tracking_error": te,
+        "information_ratio": ir,
+        "active_max_drawdown": relative_dd,
+        "additive_max_drawdown": additive_dd,
+        "annual_excess_return": active,
+        "excess_sharpe": ir,
+    }
+
+
 def calc_long_excess_metrics(
     long_rets: np.ndarray,
     bench_rets: np.ndarray,
@@ -378,7 +491,10 @@ def calc_long_excess_metrics(
     trading_days_per_year: float = 250.0,
     compute_annual: bool = True,
 ) -> dict[str, Any]:
-    """计算多头超额收益系列指标（严格对齐 FactorLab 规范：复利几何年化、加法回撤、分年统计）。
+    """复现旧版 FactorLab 前瞻分组统计，独立于 active_v1。
+
+    此处 annual_excess_return 是 legacy_factorlab_annual_excess_return 的历史别名，
+    excess_sharpe 保留旧几何年化除以年化波动的定义，仅供历史复现。
 
     Parameters
     ----------
@@ -406,6 +522,8 @@ def calc_long_excess_metrics(
     n_total = min(len(l_arr), len(b_arr))
     if n_total == 0:
         return {
+            "metrics_schema_version": "legacy_factorlab_v4",
+            "legacy_factorlab_annual_excess_return": 0.0,
             "annual_excess_return": 0.0,
             "annual_excess_return_arithmetic": 0.0,
             "annual_excess_volatility": 0.0,
@@ -493,6 +611,8 @@ def calc_long_excess_metrics(
             annual_breakdown[y] = y_res
 
     return {
+        "metrics_schema_version": "legacy_factorlab_v4",
+        "legacy_factorlab_annual_excess_return": ann_ret,
         "annual_excess_return": ann_ret,
         "annual_excess_return_arithmetic": ann_ret_arith,
         "annual_excess_volatility": ann_vol,
@@ -564,7 +684,7 @@ def evaluate_factor_v4_stats(
         ret_1d = panel.labels["r_exec_next"][eval_idx]
     else:
         first_lbl = (
-            next(iter(panel.labels.values()))[eval_idx] if panel.labels else np.zeros((T, N))
+            next(iter(panel.labels.values()))[eval_idx] if panel.labels else np.full((T, N), np.nan)
         )
         ret_1d = first_lbl
 
@@ -579,25 +699,28 @@ def evaluate_factor_v4_stats(
     ic_5d_series = np.full(T, np.nan, dtype=np.float64)
     rank_ic_5d_series = np.full(T, np.nan, dtype=np.float64)
 
-    group_daily_rets = {f"G{q + 1}": np.zeros(T, dtype=np.float64) for q in range(n_quantiles)}
-    active_days_mask = np.zeros(T, dtype=bool)
+    signal = np.asfortranarray(build_ex_ante_mask(mask, directed))
+    v1_mask = np.asfortranarray(metric_mask(signal, ret_1d))
+    v5_mask = np.asfortranarray(metric_mask(signal, ret_5d))
+    group_daily_rets = {f"G{q + 1}": np.full(T, np.nan) for q in range(n_quantiles)}
+    group_coverage = {key: np.full(T, np.nan) for key in group_daily_rets}
+    missing_ratio = np.full(T, np.nan)
     if benchmark_rets is not None:
         b_full = np.asarray(benchmark_rets, dtype=np.float64)
         bench_daily_rets = b_full[eval_idx] if len(b_full) == raw_T else b_full[:T]
     else:
-        bench_daily_rets = np.full(T, np.nan, dtype=np.float64)
-    top_turnover = np.full(T, np.nan, dtype=np.float64)
-    prev_top_set: set[int] = set()
-    coverage_series = np.full(T, np.nan, dtype=np.float64)
+        bench_daily_rets = np.full(T, np.nan)
+    top_turnover = np.full(T, np.nan)
+    top_indices: list[list[int]] = []
+    univ_counts = mask.sum(axis=1)
+    coverage_series = np.divide(
+        signal.sum(axis=1), univ_counts, out=np.full(T, np.nan), where=univ_counts > 0
+    )
 
     if N > 200:
-        # 大截面（如 A 股 5000+ 标的）直接调用 Rust Rayon 并行算子计算 IC 与分组收益
         dir_f = np.asfortranarray(directed, dtype=np.float64)
         r1_f = np.asfortranarray(ret_1d, dtype=np.float64)
         r5_f = np.asfortranarray(ret_5d, dtype=np.float64)
-        v1_mask = np.asfortranarray(mask & np.isfinite(dir_f) & np.isfinite(r1_f), dtype=bool)
-        v5_mask = np.asfortranarray(mask & np.isfinite(dir_f) & np.isfinite(r5_f), dtype=bool)
-
         ic_res_1 = factorlib_core.calc_ic(
             dir_f, r1_f, v1_mask, min_names=min_names, rank=False, horizon=1
         )
@@ -617,98 +740,55 @@ def evaluate_factor_v4_stats(
         rank_ic_5d_series = np.asarray(ric_res_5["daily_ic"], dtype=np.float64)
 
         q_res = factorlib_core.calc_quantile_returns(
-            dir_f, r1_f, v1_mask, n_quantiles=n_quantiles, min_names=min_names, sign=1
+            dir_f, r1_f, signal, n_quantiles=n_quantiles, min_names=min_names, sign=1
         )
-        g_raw = q_res["group_daily_returns"]
-        ls_raw = np.asarray(q_res["ls_daily_returns"], dtype=np.float64)
-        active_days_mask = np.isfinite(ls_raw)
-        for q in range(n_quantiles):
-            arr_q = np.asarray(g_raw[q], dtype=np.float64)
-            group_daily_rets[f"G{q + 1}"] = np.where(np.isfinite(arr_q), arr_q, 0.0)
+        for key, daily in zip(group_daily_rets, q_res["group_daily_returns"], strict=True):
+            group_daily_rets[key] = np.asarray(daily, dtype=np.float64)
         top_turnover = np.asarray(q_res["top_turnover_series"], dtype=np.float64)
 
-        # 使用 O(N) argpartition 计算首尾 20% PercIC 与覆盖率
-        univ_counts = np.sum(mask, axis=1)
-        valid_counts = np.sum(v1_mask, axis=1)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            coverage_series = np.where(univ_counts > 0, valid_counts / univ_counts, np.nan)
+    for t in range(T):
+        # Rust 绑定只返回收益和换手，覆盖率按相同的事前边界统计。
+        groups = quantile_members(directed[t], signal[t], n_quantiles, min_names)
+        top_indices.append(sorted(groups[-1].tolist()) if groups else [])
+        if N <= 200 and t:
+            top_turnover[t] = ref_one_way_weight_turnover(top_indices[t - 1], top_indices[t])
+        if groups:
+            count = int(signal[t].sum())
+            missing_ratio[t] = (count - v1_mask[t].sum()) / count
+            for q, members in enumerate(groups, start=1):
+                key = f"G{q}"
+                paired = members[v1_mask[t, members]]
+                group_coverage[key][t] = paired.size / members.size
+                if N <= 200 and paired.size:
+                    group_daily_rets[key][t] = np.mean(ret_1d[t, paired])
 
-        for t in range(T):
-            m = int(valid_counts[t])
-            if m < min_names:
-                continue
-            row_m = v1_mask[t, :]
-            fx = directed[t, row_m]
-            ry = ret_1d[t, row_m]
-            if benchmark_rets is None:
-                bench_daily_rets[t] = float(np.mean(ry))
-            tail_k = max(2, int(np.ceil(0.2 * m)))
-            if 2 * tail_k <= m:
-                part_low = np.argpartition(fx, tail_k - 1)[:tail_k]
-                part_high = np.argpartition(fx, m - tail_k)[m - tail_k :]
-                ext_pos = np.concatenate([part_low, part_high])
-                perc_ic_series[t] = _pearson_corr_1d(fx[ext_pos], ry[ext_pos])
+        if N <= 200:
+            for paired_mask, returns, ic, rank_ic in (
+                (v1_mask[t], ret_1d[t], ic_series, rank_ic_series),
+                (v5_mask[t], ret_5d[t], ic_5d_series, rank_ic_5d_series),
+            ):
+                if paired_mask.sum() >= min_names:
+                    fx = directed[t, paired_mask]
+                    ry = returns[paired_mask]
+                    ic[t] = _pearson_corr_1d(fx, ry)
+                    rank_ic[t] = _spearman_corr_1d(fx, ry)
+
+        if signal[t].sum() < min_names or not v1_mask[t].any():
+            continue
+        if benchmark_rets is None:
+            bench_daily_rets[t] = float(np.mean(ret_1d[t, v1_mask[t]]))
+        # 极值组同样先按信号定首尾，再在固定成员内配对。
+        if v1_mask[t].sum() >= min_names:
+            ordered = np.concatenate(groups) if groups else np.flatnonzero(signal[t])
+            tail_k = max(2, int(np.ceil(0.2 * ordered.size)))
+            if 2 * tail_k <= ordered.size:
+                if not groups:
+                    ordered = ordered[np.argsort(directed[t, ordered], kind="stable")]
+                extremes = np.concatenate([ordered[:tail_k], ordered[-tail_k:]])
+                paired = extremes[v1_mask[t, extremes]]
+                perc_ic_series[t] = _pearson_corr_1d(directed[t, paired], ret_1d[t, paired])
             else:
                 perc_ic_series[t] = ic_series[t]
-    else:
-        for t in range(T):
-            f_row = directed[t, :]
-            r1_row = ret_1d[t, :]
-            r5_row = ret_5d[t, :]
-
-            u_cnt = int(np.sum(mask[t, :]))
-            valid_1d = mask[t, :] & np.isfinite(f_row) & np.isfinite(r1_row)
-            idx_1d = np.where(valid_1d)[0]
-            m = len(idx_1d)
-            if u_cnt > 0 and m > 0:
-                coverage_series[t] = float(m / u_cnt)
-
-            if m >= min_names:
-                active_days_mask[t] = True
-                fx = f_row[idx_1d]
-                ry = r1_row[idx_1d]
-                ic_series[t] = _pearson_corr_1d(fx, ry)
-                rank_ic_series[t] = _spearman_corr_1d(fx, ry)
-
-                # PercIC: 首尾 20% 极值品种的截面 Pearson 相关系数
-                order = np.argsort(fx, kind="mergesort")
-                tail_k = max(2, int(np.ceil(0.2 * m)))
-                if 2 * tail_k <= m:
-                    ext_pos = np.concatenate([order[:tail_k], order[m - tail_k :]])
-                else:
-                    ext_pos = order
-                perc_ic_series[t] = _pearson_corr_1d(fx[ext_pos], ry[ext_pos])
-
-                # 等权商品池基准日收益 (Equal-Weight Universe Benchmark: 若未传入外部基准)
-                if benchmark_rets is None:
-                    bench_daily_rets[t] = float(np.mean(ry))
-
-                # 分位数分组收益 G1 (最低) .. G{n_quantiles} (最高/多头组)
-                for q in range(n_quantiles):
-                    s_i = int(round(q * m / n_quantiles))
-                    e_i = int(round((q + 1) * m / n_quantiles))
-                    g_pos = order[s_i:e_i]
-                    if len(g_pos) > 0:
-                        group_daily_rets[f"G{q + 1}"][t] = float(np.mean(ry[g_pos]))
-                    if q == n_quantiles - 1:
-                        curr_top_set = set(idx_1d[g_pos].tolist())
-                        if prev_top_set and curr_top_set:
-                            kp = float(len(prev_top_set))
-                            kc = float(len(curr_top_set))
-                            o = float(len(prev_top_set & curr_top_set))
-                            sum_diff = (
-                                o * abs(1.0 / kc - 1.0 / kp) + (1.0 - o / kc) + (1.0 - o / kp)
-                            )
-                            top_turnover[t] = float(np.clip(0.5 * sum_diff, 0.0, 1.0))
-                        prev_top_set = curr_top_set
-
-            valid_5d = mask[t, :] & np.isfinite(f_row) & np.isfinite(r5_row)
-            idx_5d = np.where(valid_5d)[0]
-            if len(idx_5d) >= min_names:
-                fx5 = f_row[idx_5d]
-                ry5 = r5_row[idx_5d]
-                ic_5d_series[t] = _pearson_corr_1d(fx5, ry5)
-                rank_ic_5d_series[t] = _spearman_corr_1d(fx5, ry5)
 
     # 按年份与全样本汇总 IC
     years = sorted({d[:4] for d in dates if len(d) >= 4})
@@ -734,12 +814,12 @@ def evaluate_factor_v4_stats(
     # 分组复利净值与年化收益（净值序列保持完整 T 长度，统计量从首个有效活跃日开始以免前导 0 稀释波动率与年化指标）
     group_nav_series: dict[str, list[float]] = {}
     group_summary: dict[str, dict[str, float]] = {}
-    first_active_day = int(np.argmax(active_days_mask)) if np.any(active_days_mask) else None
 
     for g_key, g_rets in group_daily_rets.items():
-        nav = np.cumprod(1.0 + g_rets)
+        observed = np.isfinite(g_rets)
+        nav = np.cumprod(1.0 + np.where(observed, g_rets, 0.0))
         group_nav_series[g_key] = [float(x) for x in nav]
-        if first_active_day is None:
+        if not observed.any():
             group_summary[g_key] = {
                 "daily_mean": 0.0,
                 "total_return": 0.0,
@@ -750,7 +830,7 @@ def evaluate_factor_v4_stats(
                 "win_rate": 0.0,
             }
             continue
-        active_rets = g_rets[first_active_day:][active_days_mask[first_active_day:]]
+        active_rets = g_rets[observed]
         active_len = len(active_rets)
         n_years = max(active_len / trading_days_per_year, 1.0 / trading_days_per_year)
         tot_ret = float(nav[-1] - 1.0) if len(nav) > 0 else 0.0
@@ -778,9 +858,10 @@ def evaluate_factor_v4_stats(
     top_key = f"G{n_quantiles}"
     bot_key = "G1"
     ls_daily_arr = group_daily_rets[top_key] - group_daily_rets[bot_key]
-    ls_nav = np.cumprod(1.0 + ls_daily_arr)
-    if first_active_day is not None:
-        ls_act = ls_daily_arr[first_active_day:][active_days_mask[first_active_day:]]
+    active_days_mask = np.isfinite(ls_daily_arr)
+    ls_nav = np.cumprod(1.0 + np.where(active_days_mask, ls_daily_arr, 0.0))
+    if active_days_mask.any():
+        ls_act = ls_daily_arr[active_days_mask]
         ls_mean = float(np.mean(ls_act)) if len(ls_act) > 0 else 0.0
         ls_std = float(np.std(ls_act, ddof=1)) if len(ls_act) > 1 else 0.0
         ls_ir = ls_mean / ls_std if ls_std > 1e-12 else 0.0
@@ -794,9 +875,8 @@ def evaluate_factor_v4_stats(
         ls_mean = ls_ir = ls_ann = ls_vol = ls_sharpe = ls_mdd = ls_win = 0.0
 
     # 多头超额分析 (Long Excess Analysis: Top Group vs Benchmark；未达 min_names 的预热日置 NaN，避免混入 -benchmark)
-    long_rets_for_excess = np.where(active_days_mask, group_daily_rets[top_key], np.nan)
     excess_res = calc_long_excess_metrics(
-        long_rets_for_excess,
+        group_daily_rets[top_key],
         bench_daily_rets,
         dates=dates,
         trading_days_per_year=trading_days_per_year,
@@ -819,7 +899,7 @@ def evaluate_factor_v4_stats(
     style_exp = compute_style_exposures(
         sub_factor,
         styles_dict,
-        mask=mask,
+        mask=signal,
         n_quantiles=n_quantiles,
         sign=sign,
     )
@@ -900,10 +980,19 @@ def evaluate_factor_v4_stats(
             "n_quantiles": n_quantiles,
             "summary": group_summary,
             "nav_series": group_nav_series,
+            "daily_returns": {key: arr.tolist() for key, arr in group_daily_rets.items()},
+            "group_coverage": {key: arr.tolist() for key, arr in group_coverage.items()},
+            "return_missing_ratio": missing_ratio.tolist(),
+            "top_indices": top_indices,
+            "top_turnover_series": top_turnover.tolist(),
             "benchmark_nav": [float(x) for x in np.cumprod(1.0 + clean_bench_rets)],
         },
         "long_analysis": {
             "summary": {
+                "metrics_schema_version": excess_res["metrics_schema_version"],
+                "legacy_factorlab_annual_excess_return": excess_res[
+                    "legacy_factorlab_annual_excess_return"
+                ],
                 "annual_excess_return": excess_res["annual_excess_return"],
                 "annual_excess_return_arithmetic": excess_res["annual_excess_return_arithmetic"],
                 "annual_excess_volatility": excess_res["annual_excess_volatility"],
@@ -956,6 +1045,7 @@ def run_factor_workflow(
     force_sign: int | None = None,
     n_quantiles: int = 5,
     profile: Any | None = None,
+    horizons: Sequence[int] | None = None,
 ) -> DualLayerWorkflowResult:
     """一键运行完整 6 阶段因子工作流：
     Stage 2/3 (定义与静态探针) -> Stage 4 (Rust 求值、后处理与物化) -> Stage 5 (Layer 1 统计评价 + Layer 2 实盘回测)。
@@ -993,13 +1083,7 @@ def run_factor_workflow(
     )
 
     # Stage 5 Layer 1 (Part A): 多样本切分、多预测窗口评价并推断方向 sign
-    avail_horizons = tuple(
-        int(lbl[2:])
-        for lbl in sorted(engine.label_names)
-        if lbl.startswith("y_") and lbl[2:].isdigit()
-    )
-    target_horizons = (1, 5) if panel.N > 200 else DEFAULT_HORIZONS
-    eval_horizons = tuple(h for h in target_horizons if h in avail_horizons) or avail_horizons
+    eval_horizons = _evaluation_horizons(engine.label_names, horizons, large=panel.N > 200)
     eval_res = _evaluate_factor_matrix_core(
         engine=engine,
         dates=np.array([str(d) for d in panel.dates]),
@@ -1056,7 +1140,12 @@ def run_factor_workflow(
         profile=resolved_profile,
         panel=panel,
     )
-    bt_res = run_backtest(panel=panel, weights=weights, config=bt_cfg, profile=resolved_profile)
+    bt_options = {}
+    if resolved_profile.name == "stocks" and "bench_c2c" not in panel.aux_fields:
+        bt_options["benchmark_mode"] = "absolute"
+    bt_res = run_backtest(
+        panel=panel, weights=weights, config=bt_cfg, profile=resolved_profile, **bt_options
+    )
 
     # 可选注册表入库、物化与不可变版本锁定
     fid: int | None = None

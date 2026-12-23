@@ -16,9 +16,8 @@ from typing import Any
 
 import yaml
 
-
-class ConfigError(ValueError):
-    """配置缺失或取值非法。"""
+from factorlib.core.errors import ConfigError
+from factorlib.core.labels import STOCK_LABEL_HORIZONS
 
 
 def _parse_date(value: Any, name: str) -> date:
@@ -745,7 +744,7 @@ class StockDataConfig:
     start_date: date = date(2015, 11, 1)
     end_date: date = date(2026, 11, 6)
     universe_filters: StockUniverseFilterConfig = field(default_factory=StockUniverseFilterConfig)
-    label_horizons: tuple[int, ...] = (1, 2, 5, 10)
+    label_horizons: tuple[int, ...] = STOCK_LABEL_HORIZONS
     source: str = "ricequant"  # ricequant | barra | local_backtest
     benchmark_csv: Path | None = None
     include_idiosyncratic_labels: bool = False
@@ -755,6 +754,12 @@ class StockDataConfig:
     extended_fields: bool = False
 
     def __post_init__(self) -> None:
+        if (
+            not self.panel_version
+            or self.panel_version in (".", "..")
+            or Path(self.panel_version).name != self.panel_version
+        ):
+            raise ConfigError("panel_version 必须为单个版本目录名")
         if self.start_date > self.end_date:
             raise ConfigError("timeline.start_date 不得晚于 end_date")
         if self.source not in ("ricequant", "barra", "local_backtest"):
@@ -776,7 +781,11 @@ class StockDataConfig:
             )
         if not self.benchmark_id:
             raise ConfigError("stocks data.benchmark_id 不能为空")
-        if not self.label_horizons or any(h <= 0 for h in self.label_horizons):
+        if (
+            not self.label_horizons
+            or any(type(h) is not int or h <= 0 for h in self.label_horizons)
+            or len(set(self.label_horizons)) != len(self.label_horizons)
+        ):
             raise ConfigError("labels.horizons 必须为正整数列表")
 
     @property
@@ -794,12 +803,16 @@ class StockDataConfig:
         return out
 
     def hash(self) -> str:
-        payload = self.to_dict()
-        payload.pop("raw_dir", None)
-        payload.pop("derived_dir", None)
-        payload.pop("benchmark_csv", None)
-        blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)
-        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+        return stock_config_hash(self.to_dict())
+
+
+def stock_config_hash(config: dict[str, Any]) -> str:
+    """落盘配置可迁移，目录变化不影响数据语义。"""
+    payload = {
+        k: v for k, v in config.items() if k not in {"raw_dir", "derived_dir", "benchmark_csv"}
+    }
+    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -1046,7 +1059,9 @@ def _parse_single_stock_dataset(
     if "end_date" in tl:
         kwargs["end_date"] = _parse_date(tl["end_date"], "timeline.end_date")
     if "horizons" in lab:
-        kwargs["label_horizons"] = tuple(int(h) for h in lab["horizons"])
+        if not isinstance(lab["horizons"], list):
+            raise ConfigError("labels.horizons 必须为正整数列表")
+        kwargs["label_horizons"] = tuple(lab["horizons"])
     return StockDataConfig(**kwargs)
 
 

@@ -14,14 +14,18 @@ from __future__ import annotations
 import logging
 import math
 import time
+from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
-from typing import Any
+from datetime import date
+from typing import Any, NoReturn
 
 import numpy as np
 
 from factorlib.core._hooks import resolve_panel_market
 from factorlib.core.config import GPConfig
+from factorlib.core.errors import ConfigError
+from factorlib.core.labels import assert_label_maturity, parse_label_horizon, validate_trading_dates
 from factorlib.core.panel import Panel
 from factorlib.core.registry import FactorRegistry, FeatureSetRecord
 from factorlib.core.runs import RunTracker
@@ -59,12 +63,9 @@ class GenerationStats:
         return asdict(self)
 
 
-def _extract_horizon_from_label(label_name: str, default: int = 5) -> int:
-    if label_name.startswith("y_"):
-        tail = label_name[2:]
-        if tail.isdigit():
-            return max(1, int(tail))
-    return default
+def _reject_fold(reason: str) -> NoReturn:
+    logger.warning("跳过 GP 切分，%s", reason)
+    raise ValueError(f"GP 无有效切分，{reason}")
 
 
 class GPEngine:
@@ -93,19 +94,10 @@ class GPEngine:
         )
         self.recipe_id = recipe_id
         self.register_status = register_status
-        self.rust_engine = panel.to_rust_engine()
-
-        # 解析目标预测标签与持有期 h
-        if self.cfg.label in self.rust_engine.label_names:
-            self.label_name = self.cfg.label
-        elif "y_5" in self.rust_engine.label_names:
-            self.label_name = "y_5"
-        elif self.rust_engine.label_names:
-            self.label_name = self.rust_engine.label_names[0]
-        else:
-            raise ValueError("Panel 中未包含任何可用预测标签 (labels)")
-
-        self.horizon = _extract_horizon_from_label(self.label_name, default=5)
+        self.label_name = cfg.label
+        self.horizon = parse_label_horizon(self.label_name)
+        if self.label_name not in panel.labels:
+            raise ConfigError(f"GP 面板缺少请求的预测标签 {self.label_name!r}")
 
         # 解析训练/验证/测试行索引切片
         (
@@ -116,6 +108,7 @@ class GPEngine:
             self.effective_min_names,
             self.train_active_days,
         ) = self._resolve_splits()
+        self.rust_engine = panel.to_rust_engine()
 
         # 根据有效训练集长度自适应确定最大可用窗口（长历史面板保持全部 250，短样本面板避免窗口 > 样本长导致覆盖率归零）
         max_cov_win: int | None = None
@@ -180,120 +173,88 @@ class GPEngine:
         int,
         int,
     ]:
-        """解析面板日期对应的 (train, valid, test) 连续行索引区间，并在短样本面板上优雅回退。"""
-        dates_str = np.array([str(d) for d in self.panel.dates])
-        T = len(dates_str)
+        """按交易日历构造半开区间，下一阶段首日前冻结。"""
+        dates = validate_trading_dates(self.panel.dates)
+        size = len(dates)
+        purge = self.horizon + 1
+        min_days = 3
+        if size < 3 * (min_days + purge):
+            _reject_fold(f"{size} 个交易日不足以隔离三段样本，{purge=}")
 
-        # 计算有效在池标的数以自适应 min_names
-        active_per_day = np.sum(self.panel.mask, axis=1)
-        max_active = int(np.max(active_per_day)) if T > 0 else 0
-        eff_min_names = min(self.cfg.min_names, max(2, max_active))
+        splits = self.cfg.splits
+        has_test = "test" in splits
+        if not {"train", "valid"} <= splits.keys():
+            splits = GPConfig().splits | splits
+            has_test = True
+        elif (
+            self.recipe_id is not None
+            and self.registry is not None
+            and splits.get("test") == GPConfig().splits["test"]
+        ):
+            # gp_config_from_dict 会补齐默认 test，只有配方快照能区分省略和显式指定。
+            recipe = self.registry.get_recipe(self.recipe_id)
+            if recipe is not None and {"train", "valid"} <= recipe.splits.keys():
+                has_test = "test" in recipe.splits
 
-        lbl_mat = self.panel.get_label(self.label_name)
-        valid_lbl_per_day = np.sum(np.isfinite(lbl_mat) & self.panel.mask, axis=1)
+        def bounds(name: str) -> tuple[int, int]:
+            start, end = splits[name]
+            first, stop = (
+                bisect_left(dates, date.fromisoformat(start)),
+                bisect_right(dates, date.fromisoformat(end)),
+            )
+            if first != stop and stop - first < min_days:
+                _reject_fold(f"{name} 配置区间不足 {min_days} 个交易日")
+            return first, stop
 
-        def _find_slice(start_d: str, end_d: str) -> tuple[int, int] | None:
-            idx = np.where((dates_str >= start_d) & (dates_str <= end_d))[0]
-            if len(idx) >= 3:
-                return int(idx[0]), int(idx[-1]) + 1
-            return None
-
-        tr_cfg = self.cfg.splits.get("train", ("2011-01-01", "2018-12-31"))
-        va_cfg = self.cfg.splits.get("valid", ("2019-01-01", "2021-12-31"))
-        te_cfg = self.cfg.splits.get("test", ("2022-01-01", "2026-08-31"))
-
-        tr_s = _find_slice(tr_cfg[0], tr_cfg[1])
-        va_s = _find_slice(va_cfg[0], va_cfg[1])
-        te_s = _find_slice(te_cfg[0], te_cfg[1])
-
-        if tr_s is not None and va_s is not None:
-            # P0-05: 在 train 与 valid、valid 与 test 交界处强制扣除 self.horizon 作为 Purge 隔离带，
-            # 防止边界末尾 h 个交易日的前瞻收益标签跨越切分边界泄露
-            if tr_s[1] > va_s[0] - self.horizon and (tr_s[1] - tr_s[0]) > self.horizon + 3:
-                tr_s = (tr_s[0], max(tr_s[0] + 3, min(tr_s[1], va_s[0] - self.horizon)))
-
-            if te_s is not None:
-                if va_s[1] > te_s[0] - self.horizon and (va_s[1] - va_s[0]) > self.horizon + 3:
-                    va_s = (va_s[0], max(va_s[0] + 3, min(va_s[1], te_s[0] - self.horizon)))
+        train, valid = bounds("train"), bounds("valid")
+        test = bounds("test") if has_test else (0, 0)
+        if train[0] == train[1] or valid[0] == valid[1]:
+            # 日期不匹配时只用日历切分，避免未来标签缺失反向移动训练边界。
+            usable = size - 3 * purge
+            holdout = max(min_days, round(usable * 0.2))
+            test = (size - holdout - purge, size)
+            valid = (test[0] - holdout - purge, test[0])
+            train = (0, valid[0])
+            logger.info("GP 面板未覆盖配置的训练或验证日期，按交易日历比例切分")
+        elif test[0] == test[1]:
+            if size - valid[1] >= min_days + purge:
+                test = (valid[1], size)
             else:
-                # 若面板未覆盖默认 test 日期，优先取 valid 之后的独立区间；否则从 valid 尾部切出独立 test
-                rem_start = min(T, va_s[1] + self.horizon)
-                if T - rem_start >= 3:
-                    te_s = (rem_start, T)
-                elif (va_s[1] - va_s[0]) >= 6 + self.horizon:
-                    mid = va_s[0] + max(3, (va_s[1] - va_s[0] - self.horizon) // 2)
-                    te_s = (min(va_s[1] - 3, mid + self.horizon), va_s[1])
-                    va_s = (va_s[0], mid)
-                else:
-                    mid = va_s[0] + max(1, (va_s[1] - va_s[0]) // 2)
-                    te_s = (mid, va_s[1])
-                    va_s = (va_s[0], mid)
+                # 面板止于验证期时，从验证区间尾部预留独立测试期。
+                test = ((valid[0] + valid[1]) // 2, valid[1])
 
-            eff_splits = {
-                "train": (str(dates_str[tr_s[0]]), str(dates_str[tr_s[1] - 1])),
-                "valid": (str(dates_str[va_s[0]]), str(dates_str[va_s[1] - 1])),
-                "test": (str(dates_str[te_s[0]]), str(dates_str[te_s[1] - 1])),
-            }
-            tr_active = int(np.sum(valid_lbl_per_day[tr_s[0] : tr_s[1]] >= eff_min_names))
-            return tr_s, va_s, te_s, eff_splits, eff_min_names, max(1, tr_active)
+        def mature_slice(name: str, rows: tuple[int, int], freeze: int) -> tuple[int, int]:
+            start, stop = rows
+            stop = min(stop, freeze - purge)
+            if stop - start < min_days:
+                _reject_fold(f"{name} 在 {freeze=} 前扣除 {purge=} 后不足 {min_days} 天")
+            assert_label_maturity(stop - 1, freeze, self.horizon)
+            return start, stop
 
-        # 若面板日期范围不在默认 2011-2021 区间内（如样本面板 v1 或单测小面板），
-        # P0-05: 严格按 60% / 20% / 20% 切分为三段完全互斥的 (train, valid, test) 并插入 Purge 隔离带
-        valid_lbl_rows = np.where(valid_lbl_per_day >= eff_min_names)[0]
-        if len(valid_lbl_rows) >= 9:
-            eff_start = int(valid_lbl_rows[0])
-            eff_end = int(valid_lbl_rows[-1]) + 1
-            span = eff_end - eff_start
-            purge = self.horizon if span >= 9 + 2 * self.horizon else max(0, (span - 9) // 2)
-            usable = span - 2 * purge
-            n_train = max(3, int(round(usable * 0.60)))
-            n_valid = max(3, int(round(usable * 0.20)))
-            if usable - n_train - n_valid < 3:
-                n_valid = max(3, (usable - 3) // 2)
-                n_train = max(3, usable - n_valid - 3)
-            tr_fallback = (eff_start, eff_start + n_train)
-            va_start = tr_fallback[1] + purge
-            va_fallback = (va_start, va_start + n_valid)
-            te_start = va_fallback[1] + purge
-            te_fallback = (te_start, max(te_start + 1, eff_end))
-        elif len(valid_lbl_rows) >= 6:
-            eff_start = int(valid_lbl_rows[0])
-            eff_end = int(valid_lbl_rows[-1]) + 1
-            span = eff_end - eff_start
-            n_train = max(2, span // 2)
-            n_valid = max(2, (span - n_train) // 2)
-            tr_fallback = (eff_start, eff_start + n_train)
-            va_fallback = (eff_start + n_train, eff_start + n_train + n_valid)
-            te_fallback = (eff_start + n_train + n_valid, eff_end)
-        else:
-            tr_fallback = (0, T)
-            va_fallback = (0, T)
-            te_fallback = (0, T)
-
-        eff_splits = {
-            "train": (
-                str(dates_str[tr_fallback[0]]),
-                str(dates_str[max(0, tr_fallback[1] - 1)]),
-            ),
-            "valid": (
-                str(dates_str[va_fallback[0]]),
-                str(dates_str[max(0, va_fallback[1] - 1)]),
-            ),
-            "test": (
-                str(dates_str[te_fallback[0]]),
-                str(dates_str[max(0, te_fallback[1] - 1)]),
-            ),
+        train = mature_slice("train", train, valid[0])
+        valid = mature_slice("valid", valid, test[0])
+        test = mature_slice("test", test, size)
+        periods = {"train": train, "valid": valid, "test": test}
+        effective = {
+            name: (str(self.panel.dates[start]), str(self.panel.dates[stop - 1]))
+            for name, (start, stop) in periods.items()
         }
-        tr_active = int(np.sum(valid_lbl_per_day[tr_fallback[0] : tr_fallback[1]] >= eff_min_names))
-        logger.info(
-            "面板日期范围 [%s, %s] 未完整覆盖配置切分，自动采用有效在池区间切分: train=%s (%d有效日), valid=%s",
-            dates_str[0] if T > 0 else "N/A",
-            dates_str[-1] if T > 0 else "N/A",
-            eff_splits["train"],
-            tr_active,
-            eff_splits["valid"],
-        )
-        return tr_fallback, va_fallback, te_fallback, eff_splits, eff_min_names, max(1, tr_active)
+
+        max_active = int(self.panel.mask[slice(*train)].sum(axis=1).max())
+        min_names = min(self.cfg.min_names, max(2, max_active))
+        labels = self.panel.get_label(self.label_name)
+
+        def active_days(name: str) -> int:
+            rows = slice(*periods[name])
+            counts = (np.isfinite(labels[rows]) & self.panel.mask[rows]).sum(axis=1)
+            days = int(np.count_nonzero(counts >= min_names))
+            if days < 2:
+                _reject_fold(f"{name} 的 {self.label_name} 有效标签不足两天，{min_names=}")
+            return days
+
+        train_days = active_days("train")
+        active_days("valid")
+        return train, valid, test, effective, min_names, train_days
 
     def _load_library_train_matrices(self) -> list[np.ndarray]:
         """预加载 SQLite 注册表中已入库因子的训练集矩阵，用于计算冗余惩罚（支持表达因子与 dl_alpha）。"""

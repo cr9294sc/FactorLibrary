@@ -18,7 +18,9 @@ from factorlib.core.config import (
     load_stock_datasets_config,
     load_stock_fees_config,
 )
+from factorlib.core.errors import DataAlignmentError
 from factorlib.core.extensions import ExtensionPackMeta, discover_extension_packs
+from factorlib.core.labels import STOCK_LABEL_HORIZONS, parse_label_horizon
 from factorlib.core.panel import Panel
 from factorlib.core.probe import PostprocessSpec
 from factorlib.markets.profile import (
@@ -34,7 +36,12 @@ from factorlib.markets.stocks.backtest import StocksBacktester
 from factorlib.markets.stocks.barra import BarraRiskModelStore
 from factorlib.markets.stocks.bridge import BridgeAuditReport, RiskView, SignalBridge
 from factorlib.markets.stocks.extensions import StocksMinutePackBuilder
-from factorlib.markets.stocks.panel_loader import STOCK_AUX_BACKTEST_FIELDS, StockPanelLoader
+from factorlib.markets.stocks.panel_loader import (
+    STOCK_AUX_BACKTEST_FIELDS,
+    StockPanelLoader,
+    benchmark_metadata,
+    validate_stock_panel,
+)
 from factorlib.markets.stocks.portfolio import build_stocks_portfolio_weights
 from factorlib.markets.stocks.styles import compute_stocks_styles
 
@@ -184,6 +191,36 @@ def _default_rq_capabilities(version: str = "rq") -> dict[str, Any]:
     }
 
 
+def _slice_panel_dates(panel: Panel, spec: PanelSpec) -> Panel:
+    """先计算完整交易日收益再裁剪，窗口首日可沿用窗口外的真实前收。"""
+    if spec.start_date is None and spec.end_date is None:
+        return panel
+    dates = np.array([_normalize_date(d) for d in panel.dates])
+    lo = dates.searchsorted(_normalize_date(spec.start_date)) if spec.start_date else 0
+    hi = (
+        dates.searchsorted(_normalize_date(spec.end_date), side="right")
+        if spec.end_date
+        else panel.T
+    )
+    if lo >= hi:
+        raise DataAlignmentError("请求窗口内无面板交易日")
+    rows = slice(lo, hi)
+    labels = {k: v[rows] for k, v in panel.labels.items()}
+    if hi < panel.T:
+        for name, values in labels.items():
+            labels[name] = values.copy(order="F")
+            labels[name][-parse_label_horizon(name) - 1 :] = np.nan
+    return Panel(
+        dates=panel.dates[rows],
+        symbols=panel.symbols,
+        fields={k: v[rows] for k, v in panel.fields.items()},
+        mask=np.asfortranarray(panel.mask[rows]),
+        labels=labels,
+        aux_fields={k: v[rows] for k, v in panel.aux_fields.items()},
+        meta=panel.meta,
+    )
+
+
 class StocksProfile:
     """A 股日频研究域 `MarketProfile` 实现。"""
 
@@ -303,6 +340,17 @@ class StocksProfile:
             raise ValueError(f"未知的配置类型 {kind!r}，可选: {sorted(mapping.keys())}")
         return self.paths().config_dir / fname
 
+    def _panel_config(self, version: str, spec: PanelSpec) -> StockDataConfig | None:
+        path = spec.data_config_path or self.root / "configs/stocks/data.yaml"
+        if spec.data_config_path is None and not path.exists():
+            return None
+        try:
+            return load_stock_data_config(path, root=self.root, dataset=version)
+        except (ConfigError, OSError) as exc:
+            raise DataAlignmentError(
+                f"无法核对 {version} 配置指纹，请检查配置并按版本重建"
+            ) from exc
+
     def _maybe_attach_barra_risk_view(
         self, panel: Panel, spec: PanelSpec, panel_dir: Path | None = None
     ) -> None:
@@ -314,12 +362,15 @@ class StocksProfile:
         if src != "ricequant" or "barra" in ds_id:
             return
 
-        barra_dir = (
-            (panel_dir.parent / "barra")
-            if (spec.panel_dir is not None and panel_dir is not None)
-            else self.paths("barra").panel_dir
-        )
-        if not (barra_dir / "panel_daily.parquet").exists():
+        barra_dir = self.paths("barra").panel_dir
+        if spec.panel_dir is not None and panel_dir is not None:
+            barra_dir = panel_dir.parent / barra_dir.name
+        if spec.data_config_path is not None:
+            barra_cfg = self.list_datasets(spec.data_config_path).get("barra")
+            if barra_cfg is None:
+                return
+            barra_dir = barra_cfg.panel_dir
+        if not barra_dir.exists():
             return
 
         risk_fields = [
@@ -335,15 +386,20 @@ class StocksProfile:
         if not req_fields and not spec.load_labels:
             return
 
+        benchmark_fields = (
+            ["bench_fwd_close_1", "bench_ret", "bench_c2c"] if spec.load_labels else []
+        )
+        if spec.extra.get("validate_cache") is not False:
+            validate_stock_panel(barra_dir, self._panel_config("barra", spec))
         barra_panel = Panel.load(
             barra_dir,
-            fields_subset=req_fields if req_fields else [risk_fields[0]],
+            fields_subset=[*(req_fields or ()), *benchmark_fields],
             load_labels=bool(spec.load_labels),
-            aux_field_names=(),
+            aux_field_names=benchmark_fields,
         )
         # 无日期交集时不覆盖原面板标签，避免合成/错位测试面板被全 NaN 污染
-        src_dates = {str(d)[:10] for d in barra_panel.dates}
-        tgt_dates = {str(d)[:10] for d in panel.dates}
+        src_dates = {_normalize_date(d) for d in barra_panel.dates}
+        tgt_dates = {_normalize_date(d) for d in panel.dates}
         if not (src_dates & tgt_dates):
             return
 
@@ -355,8 +411,6 @@ class StocksProfile:
             labels=label_names,
             overwrite=True,
         )
-        if spec.load_labels and label_names:
-            panel.meta["labels_clock"] = "vwap_open_30m"
         caps = panel.meta.get("capabilities")
         if isinstance(caps, dict) and req_fields:
             caps["has_barra_exposures"] = True
@@ -364,29 +418,44 @@ class StocksProfile:
     def load_panel(self, spec: PanelSpec | None = None) -> Panel:
         s = spec or PanelSpec(version="rq")
         p_info = self.paths(s.version)
-        panel_dir = s.panel_dir or p_info.panel_dir
-        if (panel_dir / "panel_daily.parquet").exists():
+        check_cache = s.extra.get("validate_cache") is not False
+        version = s.version if s.data_config_path and s.version != "v1" else p_info.version
+        external_panel = s.panel_dir is not None
+        check_config = not external_panel or s.data_config_path is not None
+        dcfg = self._panel_config(version, s) if check_cache and check_config else None
+        panel_dir = s.panel_dir or (dcfg.panel_dir if dcfg else p_info.panel_dir)
+        if external_panel or panel_dir.exists():
+            if check_cache:
+                validate_stock_panel(panel_dir, dcfg, allow_custom_horizons=external_panel)
             panel = Panel.load(
                 panel_dir,
                 fields_subset=s.fields_subset,
                 load_labels=s.load_labels,
                 aux_field_names=STOCK_AUX_BACKTEST_FIELDS,
             )
+            if not s.load_labels:
+                panel.meta["label_clocks"] = {}
             panel.meta.setdefault("market", self.name)
             panel.meta.setdefault("panel_version", p_info.version)
             panel.meta.setdefault("capabilities", _default_rq_capabilities(p_info.version))
+            config = panel.meta.get("config", {})
+            benchmark_id = panel.meta.get("benchmark_id") or config.get("benchmark_id")
+            if benchmark_id:
+                clock = panel.meta["capabilities"].get(
+                    "return_clock", config.get("exec_price_mode", "open_adj")
+                )
+                for key, value in benchmark_metadata(benchmark_id, clock).items():
+                    panel.meta.setdefault(key, value)
+            panel = _slice_panel_dates(panel, s)
             self._maybe_attach_barra_risk_view(panel, s, panel_dir=panel_dir)
             if s.extensions:
                 self.attach_extensions(panel, s.extensions)
             return panel
 
         # 回退从原始目录加载并构造完整 labels + aux_fields
-        data_cfg_path = s.data_config_path or (p_info.config_dir / "data.yaml")
-        if data_cfg_path.exists():
-            try:
-                dcfg = load_stock_data_config(data_cfg_path, root=self.root, dataset=s.version)
-            except ConfigError:
-                dcfg = load_stock_data_config(data_cfg_path, root=self.root)
+        if not check_cache:
+            dcfg = self._panel_config(version, s)
+        if dcfg is not None:
             raw_dir = s.raw_dir or dcfg.raw_dir
             start_d = s.start_date or dcfg.start_date
             end_d = s.end_date or dcfg.end_date
@@ -401,7 +470,7 @@ class StocksProfile:
             end_d = s.end_date or "2026-11-06"
             bench_id = "000985.XSHG"
             exec_mode = "open_adj"
-            horizons = (1, 2, 5, 10)
+            horizons = STOCK_LABEL_HORIZONS
             source = "barra" if "barra" in s.version else "ricequant"
 
         if source in ("barra", "local_backtest"):
@@ -439,6 +508,9 @@ class StocksProfile:
                 )
                 lb_cfg = replace(lb_cfg, end_date=ed)
             panel = load_lb_barra_panel(lb_cfg)
+            if not s.load_labels:
+                panel.labels.clear()
+                panel.meta["label_clocks"] = {}
             if s.extensions:
                 self.attach_extensions(panel, s.extensions)
             return panel
@@ -450,7 +522,7 @@ class StocksProfile:
             benchmark_id=bench_id,
             exec_price_mode=exec_mode,
         )
-        panel = sdata.to_panel(horizons=horizons)
+        panel = sdata.to_panel(horizons=horizons if s.load_labels else ())
         panel.meta.setdefault("capabilities", _default_rq_capabilities(p_info.version))
         self._maybe_attach_barra_risk_view(panel, s)
         if s.extensions:
@@ -478,22 +550,22 @@ class StocksProfile:
     def minute_pack_builder(self) -> MinutePackBuilder:
         return StocksMinutePackBuilder(root=self.root)
 
-    def build_labels(self, panel: Panel, horizons: Sequence[int]) -> dict[str, np.ndarray]:
+    def build_labels(
+        self, panel: Panel, horizons: Sequence[int] = STOCK_LABEL_HORIZONS
+    ) -> dict[str, np.ndarray]:
         """调用 Rust `build_forward_labels` 统一生成 A 股 T+1 预测收益标签。"""
         T, N = panel.shape
-        caps = panel.meta.get("capabilities") if isinstance(panel.meta, dict) else None
-        prefer_vwap30 = isinstance(caps, dict) and caps.get("return_clock") == "vwap_open_30m"
-        search_order = (
-            ("vwap_open_30m_adj", "open_adj", "vwap_adj", "close_hfq", "close_adj", "close")
-            if prefer_vwap30
-            else ("open_adj", "vwap_open_30m_adj", "vwap_adj", "close_hfq", "close_adj", "close")
-        )
-        price_mat = next(
-            (panel.fields[k] for k in search_order if k in panel.fields),
-            None,
-        )
-        if price_mat is None:
-            price_mat = panel.get_any_field("open_raw")
+        caps = panel.meta.get("capabilities") or {}
+        vwap_clocks = ("vwap_open_30m", "vwap_open_30m_adj")
+        if caps.get("return_clock") in vwap_clocks or panel.meta.get("labels_clock") in vwap_clocks:
+            if not panel.has_any_field("vwap_open_30m_adj"):
+                raise ValueError("VWAP30 标签需要 vwap_open_30m_adj")
+            price_mat = panel.get_any_field("vwap_open_30m_adj")
+        else:
+            search_order = ("open_adj", "vwap_open_30m_adj", "vwap_adj", "close_hfq", "close")
+            price_mat = next((panel.fields[k] for k in search_order if k in panel.fields), None)
+            if price_mat is None:
+                price_mat = panel.get_any_field("open_raw")
 
         is_susp = (
             panel.get_any_field("is_suspended") > 0.5
@@ -753,7 +825,7 @@ class StocksProfile:
     def compute_idiosyncratic_labels(
         self,
         panel: Panel,
-        horizons: Sequence[int] = (5,),
+        horizons: Sequence[int] = STOCK_LABEL_HORIZONS,
         exec_clock: str = "vwap_open_30m",
     ) -> dict[str, np.ndarray]:
         """对齐返回 A 股 Barra 纯特质收益标签 (`y_idio_{h}`)；缺失 barra 面板时返回空字典。"""
@@ -769,9 +841,11 @@ class StocksProfile:
         if not missing_cols:
             return out
 
-        barra_labels_path = self.paths().derived_dir / "barra" / "labels.parquet"
-        if not barra_labels_path.exists():
+        barra_dir = self.paths("barra").panel_dir
+        if not barra_dir.exists():
             return out
+        validate_stock_panel(barra_dir, self._panel_config("barra", PanelSpec(version="barra")))
+        barra_labels_path = barra_dir / "labels.parquet"
 
         import polars as pl
 
@@ -797,5 +871,6 @@ class StocksProfile:
             vals = df[col].to_numpy()[keep].astype(np.float64, copy=False)
             mat = np.full((T, N), np.nan, dtype=np.float64, order="F")
             mat[r_valid, c_valid] = vals
+            mat[-parse_label_horizon(col) - 1 :] = np.nan
             out[col] = mat
         return out

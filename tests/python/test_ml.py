@@ -3,7 +3,7 @@
 覆盖白皮书第 11 章与 P5 阶段全部验收指标：
 1. `ml/splits.py` (Purged & Embargoed 扩展/滚动窗口切分器)：
    - 验证无重叠严格因果隔离：训练集、验证集、测试集与 Purge 隔离区两两互斥；
-   - 验证 Purge 机制在训练集与验证集末尾精确剔除 h 个交易日，消除前瞻标签泄漏；
+   - 验证 Purge 机制使标签在下一阶段首日前成熟；
    - 验证 Embargo 机制在验证集/测试集前端的静默隔离；
    - 验证 expanding 与 rolling 窗口行为。
 2. `ml/dataset.py` (特征工程标准流)：
@@ -28,11 +28,13 @@ import numpy as np
 import polars as pl
 import pytest
 from factorlib.core.config import LightGBMConfig, MLConfig, WalkForwardConfig
+from factorlib.core.errors import LookaheadViolationError
 from factorlib.core.panel import Panel
 from factorlib.ml.dataset import (
     MLDatasetBuilder,
     align_directions,
     mad_winsorize,
+    parse_label_horizon,
     preprocess_factors,
     rank_gauss_transform,
 )
@@ -163,8 +165,10 @@ def test_purged_walk_forward_expanding(sample_multi_year_dates: np.ndarray):
         assert max_purge_val < min_test
 
         # 2. 精确 Purge 剔除天数核验
-        assert len(fold.purge_train_indices) == h
-        assert len(fold.purge_val_indices) == h
+        assert len(fold.purge_train_indices) == h + 1
+        assert len(fold.purge_val_indices) == h + 1
+        assert sample_multi_year_dates[max_train + 1 + h] < fold.val_dates[0]
+        assert sample_multi_year_dates[max_val + 1 + h] < fold.test_dates[0]
 
         # 3. 集合两两互斥
         train_set = set(fold.train_indices.tolist())
@@ -198,10 +202,72 @@ def test_purged_walk_forward_rolling(sample_multi_year_dates: np.ndarray):
     folds = splitter.split(sample_multi_year_dates)
     assert len(folds) == 3
 
-    # 在 rolling 模式下，训练年份固定为 4 年 (4 * 250 - 5 = 995 样本)
-    assert folds[0].n_train == 4 * 250 - 5
-    assert folds[1].n_train == 4 * 250 - 5
-    assert folds[2].n_train == 4 * 250 - 5
+    assert all(fold.n_train == 4 * 250 - 6 for fold in folds)
+
+
+def test_label_horizon_requires_exact_name() -> None:
+    assert parse_label_horizon("y_idio_20") == 20
+    assert parse_label_horizon("r_exec_next") == 1
+    for invalid in ("ret_20", "y_05", "y_0", "y_idio_5d", "prefix_y_5"):
+        with pytest.raises(ValueError):
+            parse_label_horizon(invalid)
+
+
+def test_short_folds_skip_with_reason_and_fail_if_none(caplog: pytest.LogCaptureFixture) -> None:
+    dates = [
+        "2021-12-31",
+        "2022-12-28",
+        "2022-12-29",
+        "2022-12-30",
+        "2023-01-03",
+        "2023-12-28",
+        "2023-12-29",
+        "2024-01-02",
+    ]
+    splitter = PurgedWalkForwardSplitter(2023, 2024, min_train_years=1, purge_window=1)
+    (fold,) = splitter.split(dates)
+    assert "2023" in caplog.text and "训练" in caplog.text
+    assert splitter.skipped_folds == [{"predict_year": 2023, "reason": "训练期不足以执行 Purge"}]
+    assert fold.train_dates[-1] == "2022-12-28"
+    assert fold.val_dates[-1] == "2023-01-03"
+    assert dates[fold.val_indices[-1] + 2] == "2023-12-29"
+    with pytest.raises(ValueError, match="Walk-Forward"):
+        splitter.split(dates[:-1])
+    with pytest.raises(ValueError, match="交易日"):
+        splitter.split([*dates, dates[-1]])
+
+
+def test_ml_requires_requested_label(synthetic_ml_panel) -> None:
+    panel, factors, _ = synthetic_ml_panel
+    with pytest.raises(KeyError, match="y_20"):
+        MLDatasetBuilder(panel, factors, target_label="y_20")
+    with pytest.raises(KeyError, match="y_20"):
+        MLDatasetBuilder(panel, factors, target_label="y_20", target_matrix=panel.labels["y_5"])
+    with pytest.raises(KeyError, match="y_20"):
+        WalkForwardPipeline(panel, MLConfig(target_label="y_20"), factors)
+
+
+def test_ml_long_label_uses_actual_horizon_and_rejects_empty_training(synthetic_ml_panel) -> None:
+    panel, factors, _ = synthetic_ml_panel
+    panel.labels["y_idio_20"] = panel.labels["y_5"].copy()
+    config = MLConfig(
+        target_label="y_idio_20",
+        walk_forward=WalkForwardConfig(
+            start_predict_year=2018, end_predict_year=2018, purge_window=1, min_train_years=1
+        ),
+        models=("equal_weight",),
+    )
+    pipeline = WalkForwardPipeline(panel, config, {"feature": factors["factor_2"]})
+    (fold,) = pipeline.run().fold_metrics
+    assert fold["n_train"] == (3 * 60 - 21) * 12
+    assert fold["n_val"] == (60 - 21) * 12
+    (short_gap,) = PurgedWalkForwardSplitter.from_config(config.walk_forward).split(panel.dates)
+    builder = MLDatasetBuilder(panel, factors, target_label="y_idio_20", preprocess=False)
+    with pytest.raises(LookaheadViolationError):
+        builder.get_fold_datasets(short_gap)
+    panel.labels["y_idio_20"][: 3 * 60] = np.nan
+    with pytest.raises(ValueError, match="有效样本"):
+        pipeline.run()
 
 
 def test_purged_walk_forward_embargo(sample_multi_year_dates: np.ndarray):
@@ -573,3 +639,53 @@ def test_lightgbm_lambdarank_float_label_discretization():
     preds = ranker.predict(X_va)
     assert len(preds) == len(y_va)
     assert np.all(np.isfinite(preds))
+
+
+def test_train_target_gaps_do_not_scale_features(synthetic_ml_panel) -> None:
+    panel, factors, signs = synthetic_ml_panel
+    factors["factor_1"][0, :2] = np.inf
+    factors["factor_2"][0, 0] = -np.inf
+    changed = panel.labels["y_5"].copy()
+    changed[0, 1:3] = [np.nan, np.inf]
+    original = MLDatasetBuilder(panel, factors, signs, rank_gauss_target=True)
+    builder = MLDatasetBuilder(panel, factors, signs, target_matrix=changed, rank_gauss_target=True)
+    for name in original.features:
+        np.testing.assert_array_equal(original.features[name], builder.features[name])
+    rows = np.array([0])
+    supervised = builder.build_slice(rows)
+    prediction = builder.build_slice(rows, require_target=False)
+    np.testing.assert_array_equal(supervised.symbol_indices, np.arange(3, panel.N))
+    np.testing.assert_array_equal(prediction.symbol_indices, np.arange(1, panel.N))
+    assert np.isfinite(supervised.y).all()
+    assert np.isfinite(prediction.X).all()
+    assert prediction.X[0, 0] == 0
+    assert np.isnan(builder.features["factor_noise"][0, 0])
+    np.testing.assert_array_equal(prediction.X, original.build_slice(rows, require_target=False).X)
+
+
+def test_walk_forward_predicts_entire_unlabeled_fold(synthetic_ml_panel) -> None:
+    from dataclasses import replace
+
+    panel, factors, signs = synthetic_ml_panel
+    cfg = MLConfig(
+        target_label="y_5",
+        walk_forward=WalkForwardConfig(
+            start_predict_year=2020,
+            end_predict_year=2020,
+            train_window="expanding",
+            min_train_years=2,
+            purge_window=6,
+            validation_size_days=60,
+        ),
+        models=("equal_weight", "ridge"),
+    )
+    target = panel.labels["y_5"].copy()
+    target[-60:] = np.nan
+    changed = replace(panel, labels={"y_5": target})
+    original = WalkForwardPipeline(panel, cfg, factors, signs).run(strict_min_years=False)
+    result = WalkForwardPipeline(changed, cfg, factors, signs).run(strict_min_years=False)
+    for model in cfg.models:
+        np.testing.assert_array_equal(original.predictions[model], result.predictions[model])
+        assert np.isfinite(result.predictions[model][-60:]).all()
+        assert result.metrics[model]["valid_days"] == 0
+        assert np.isnan(result.fold_metrics[0]["models"][model])

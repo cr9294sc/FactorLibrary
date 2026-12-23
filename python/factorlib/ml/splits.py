@@ -2,14 +2,14 @@
 
 严格遵循白皮书 11.2 节架构设计：
 - 采用扩展窗口 (Expanding Window) 或固定滚动窗口 (Rolling Window)；
-- 在每个训练集与验证集末尾严格剔除 h 个交易日 (Purge Window = h)，杜绝长周期标签前瞻泄漏；
+- 训练与验证标签在下一阶段首日前成熟，至少净化 h+1 个交易日；
 - 支持验证集与测试集起始端 Embargo 静默隔离；
 - 输出强类型 WalkForwardFold 容器，支持全生命周期因果可追溯性审计。
 """
 
 from __future__ import annotations
 
-import datetime as dt
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -17,18 +17,9 @@ from typing import Any
 import numpy as np
 
 from factorlib.core.config import WalkForwardConfig
+from factorlib.core.labels import assert_label_maturity, label_maturity_idx, validate_trading_dates
 
-
-def _extract_year(val: Any) -> int:
-    """提取日期对象的年份整数。"""
-    if isinstance(val, (dt.date, dt.datetime)):
-        return val.year
-    if isinstance(val, np.datetime64):
-        return int(str(val)[:4])
-    s = str(val).strip()
-    if len(s) >= 4 and s[:4].isdigit():
-        return int(s[:4])
-    raise ValueError(f"无法从值 {val!r} 解析年份")
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -82,6 +73,13 @@ class WalkForwardFold:
     def n_purge(self) -> int:
         return len(self.purge_train_indices) + len(self.purge_val_indices)
 
+    def assert_maturity(self, horizon: int) -> None:
+        for source, target in (
+            (self.train_indices, self.val_indices),
+            (self.val_indices, self.test_indices),
+        ):
+            assert_label_maturity(int(source.max()), int(target.min()), horizon)
+
 
 class PurgedWalkForwardSplitter:
     """Purged & Embargoed 滚动扩展窗口切分器。
@@ -97,7 +95,9 @@ class PurgedWalkForwardSplitter:
     min_train_years:
         最少历史训练年份数 (默认 5)
     purge_window:
-        训练集与验证集尾部净化天数 h (必须与标签期数一致, 默认 5)
+        训练集与验证集尾部净化天数下限 (默认 5)
+    horizon:
+        标签持有期。旧调用未指定时按 purge_window 推定，最短 1 天。
     validation_size_days:
         早停验证集交易日数 (默认 252, 约为 1 年)
     embargo_window:
@@ -116,6 +116,8 @@ class PurgedWalkForwardSplitter:
         validation_size_days: int = 252,
         embargo_window: int = 0,
         strict_min_years: bool = True,
+        *,
+        horizon: int | None = None,
     ) -> None:
         if train_window not in ("expanding", "rolling"):
             raise ValueError(
@@ -134,14 +136,20 @@ class PurgedWalkForwardSplitter:
         self.end_predict_year = end_predict_year
         self.train_window = train_window
         self.min_train_years = min_train_years
-        self.purge_window = purge_window
+        self.horizon = max(1, purge_window) if horizon is None else horizon
+        self.purge_window = max(purge_window, label_maturity_idx(0, self.horizon))
         self.validation_size_days = validation_size_days
         self.embargo_window = embargo_window
         self.strict_min_years = strict_min_years
+        self.skipped_folds: list[dict[str, int | str]] = []
+
+    def _skip_fold(self, year: int, reason: str) -> None:
+        self.skipped_folds.append({"predict_year": year, "reason": reason})
+        logger.warning("跳过 %d 年折，%s", year, reason)
 
     @classmethod
     def from_config(
-        cls, cfg: WalkForwardConfig, strict_min_years: bool = True
+        cls, cfg: WalkForwardConfig, strict_min_years: bool = True, *, horizon: int | None = None
     ) -> PurgedWalkForwardSplitter:
         """从 WalkForwardConfig 强类型配置实例构建切分器。"""
         return cls(
@@ -153,6 +161,7 @@ class PurgedWalkForwardSplitter:
             validation_size_days=cfg.validation_size_days,
             embargo_window=cfg.embargo_window,
             strict_min_years=strict_min_years,
+            horizon=horizon,
         )
 
     def split(self, dates: Sequence[Any]) -> list[WalkForwardFold]:
@@ -168,12 +177,10 @@ class PurgedWalkForwardSplitter:
         list[WalkForwardFold]
             生成的每折切分容器列表
         """
+        self.skipped_folds.clear()
         arr_dates = np.asarray(dates)
-        T = len(arr_dates)
-        if T == 0:
-            return []
-
-        years = np.array([_extract_year(d) for d in arr_dates], dtype=np.int32)
+        calendar = validate_trading_dates(arr_dates)
+        years = np.array([d.year for d in calendar], dtype=np.int32)
         unique_years = sorted(set(years.tolist()))
 
         # 筛选满足预测区间的年份
@@ -186,21 +193,16 @@ class PurgedWalkForwardSplitter:
             # 1. 确定测试集 (Year = pred_year)
             test_mask = years == pred_year
             raw_test_idx = np.where(test_mask)[0]
-            if len(raw_test_idx) == 0:
-                continue
-
             test_start = raw_test_idx[0]
             if test_start == 0:
-                # 没有任何历史数据供训练与验证
+                self._skip_fold(pred_year, "无训练及验证历史")
                 continue
 
-            # Embargo 处理测试集
-            if self.embargo_window > 0 and len(raw_test_idx) > self.embargo_window:
-                embargo_test_idx = raw_test_idx[: self.embargo_window]
-                test_idx = raw_test_idx[self.embargo_window :]
-            else:
-                embargo_test_idx = np.array([], dtype=np.int64)
-                test_idx = raw_test_idx
+            if len(raw_test_idx) <= self.embargo_window:
+                self._skip_fold(pred_year, "测试期不足以执行 Embargo")
+                continue
+            embargo_test_idx = raw_test_idx[: self.embargo_window]
+            test_idx = raw_test_idx[self.embargo_window :]
 
             # 2. 确定候选验证集 (通常取 pred_year - 1 年，或往前至多 validation_size_days 天)
             prior_indices = np.arange(0, test_start, dtype=np.int64)
@@ -213,36 +215,20 @@ class PurgedWalkForwardSplitter:
                 max_val_len = min(self.validation_size_days, max(1, len(prior_indices) // 2))
                 cand_val_idx = prior_indices[-max_val_len:]
 
-            if len(cand_val_idx) <= self.purge_window:
-                # 验证集天数不足以进行 Purge 净化
+            if len(cand_val_idx) <= self.purge_window + self.embargo_window:
+                self._skip_fold(pred_year, "验证期不足以执行 Purge 和 Embargo")
                 continue
 
-            # Purge 验证集末尾 h 天 (防止标签穿透至 test 集)
-            if self.purge_window > 0:
-                purge_val_idx = cand_val_idx[-self.purge_window :]
-                eff_val_idx = cand_val_idx[: -self.purge_window]
-            else:
-                purge_val_idx = np.array([], dtype=np.int64)
-                eff_val_idx = cand_val_idx
-
-            # Embargo 验证集头部
-            if self.embargo_window > 0 and len(eff_val_idx) > self.embargo_window:
-                embargo_val_idx = eff_val_idx[: self.embargo_window]
-                val_idx = eff_val_idx[self.embargo_window :]
-            else:
-                embargo_val_idx = np.array([], dtype=np.int64)
-                val_idx = eff_val_idx
+            purge_val_idx = cand_val_idx[-self.purge_window :]
+            embargo_val_idx = cand_val_idx[: self.embargo_window]
+            val_idx = cand_val_idx[self.embargo_window : -self.purge_window]
 
             # 3. 确定候选训练集 (验证集之前的所有交易日)
             val_start = cand_val_idx[0]
             cand_train_idx = prior_indices[prior_indices < val_start]
-            if len(cand_train_idx) <= self.purge_window:
-                # 训练数据不足
-                continue
-
             train_years = sorted(set(years[cand_train_idx].tolist()))
             if self.strict_min_years and len(train_years) < self.min_train_years:
-                # 严格模式下历史年限不足
+                self._skip_fold(pred_year, f"训练期不足 {self.min_train_years} 年")
                 continue
 
             if self.train_window == "rolling" and len(train_years) > self.min_train_years:
@@ -251,16 +237,11 @@ class PurgedWalkForwardSplitter:
                 mask_rolling = np.isin(years[cand_train_idx], list(keep_years))
                 cand_train_idx = cand_train_idx[mask_rolling]
 
-            # Purge 训练集末尾 h 天 (防止标签穿透至 val 集)
-            if self.purge_window > 0:
-                purge_train_idx = cand_train_idx[-self.purge_window :]
-                train_idx = cand_train_idx[: -self.purge_window]
-            else:
-                purge_train_idx = np.array([], dtype=np.int64)
-                train_idx = cand_train_idx
-
-            if len(train_idx) == 0 or len(val_idx) == 0 or len(test_idx) == 0:
+            if len(cand_train_idx) <= self.purge_window:
+                self._skip_fold(pred_year, "训练期不足以执行 Purge")
                 continue
+            purge_train_idx = cand_train_idx[-self.purge_window :]
+            train_idx = cand_train_idx[: -self.purge_window]
 
             folds.append(
                 WalkForwardFold(
@@ -279,4 +260,11 @@ class PurgedWalkForwardSplitter:
                 )
             )
 
+        if not folds:
+            raise ValueError(
+                f"无法生成有效 Walk-Forward 折，预测年份 {self.start_predict_year}~"
+                f"{self.end_predict_year}，purge_window={self.purge_window}"
+            )
+        for fold in folds:
+            fold.assert_maturity(self.horizon)
         return folds

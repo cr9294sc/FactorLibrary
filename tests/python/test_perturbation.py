@@ -680,6 +680,13 @@ def test_lb_barra_and_bridge_perturbation_causality(tmp_path: Path):
     p_pert = _build_and_load(raw_pert, tmp_path / "derived_pert")
     t_cut = t_perturb - 1  # T <= t_cut-1 (含 t_perturb-1) 均不得受未来扰动影响
 
+    for label in ("y_20", "y_idio_20"):
+        np.testing.assert_array_equal(
+            p_base.labels[label][: t_cut - 21], p_pert.labels[label][: t_cut - 21]
+        )
+        assert np.isnan(p_base.labels[label][-21:]).all()
+        assert np.any(np.isfinite(p_base.labels[label][: t_cut - 21]))
+
     # 1. 因果 Constrained WLS 输出在 T <= T_perturb 绝对 0 差值
     styles_base = {s: p_base.fields[f"barra_{s.lower()}"] for s in BARRA_STYLE_FACTORS}
     styles_pert = {s: p_pert.fields[f"barra_{s.lower()}"] for s in BARRA_STYLE_FACTORS}
@@ -1269,3 +1276,36 @@ def test_futures_closed_loop_full_pipeline_perturbation(tmp_path: Path):
             )
             > 1e-3
         )
+
+
+def test_future_return_gaps_leave_selection_turnover_and_prediction_pool_unchanged() -> None:
+    from factorlib.core.evaluate import evaluate_factor_v4_stats
+    from factorlib.ml.dataset import MLDatasetBuilder
+
+    scores = np.tile(np.arange(12, dtype=float), (5, 1))
+    scores[3:] = scores[3:, ::-1]
+    panel = Panel(
+        dates=np.array([f"2024-01-0{day}" for day in range(1, 6)]),
+        symbols=[f"S{i}" for i in range(12)],
+        fields={"close": scores + 1},
+        mask=np.ones_like(scores, dtype=bool),
+        labels={"y_1": scores / 1000},
+    )
+    gaps = panel.labels["y_1"].copy()
+    gaps[2:] = np.nan
+    changed = replace(panel, labels={"y_1": gaps})
+
+    def snapshot(source: Panel) -> tuple[dict, np.ndarray]:
+        groups = evaluate_factor_v4_stats(scores, source, n_quantiles=3)["group_analysis"]
+        builder = MLDatasetBuilder(source, {"score": scores}, target_label="y_1")
+        ds = builder.build_slice(np.arange(5), require_target=False)
+        pred = builder.reconstruct_panel(ds.X[:, 0], ds.date_indices, ds.symbol_indices)
+        return groups, pred
+
+    before, pred = snapshot(panel)
+    after, perturbed = snapshot(changed)
+    assert before["top_indices"] == after["top_indices"]
+    assert before["top_turnover_series"][1:] == after["top_turnover_series"][1:] == [0, 0, 1, 0]
+    assert after["return_missing_ratio"] == [0, 0, 1, 1, 1]
+    assert np.isfinite(perturbed).all()
+    np.testing.assert_array_equal(perturbed, pred)

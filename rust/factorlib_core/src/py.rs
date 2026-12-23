@@ -2259,6 +2259,26 @@ pub fn run_stock_backtest<'py>(
     m.set_item("total_blocked_susp", res.metrics.total_blocked_susp)?;
     m.set_item("total_blocked_limit", res.metrics.total_blocked_limit)?;
     m.set_item("max_leverage", res.metrics.max_leverage)?;
+    m.set_item("stat_start", res.metrics.stat_start)?;
+    m.set_item("n_active_days", res.metrics.n_active_days)?;
+    m.set_item("metrics_schema_version", "active_v1")?;
+    let aliases = PyDict::new_bound(py);
+    aliases.set_item("annual_excess_return", "annualized_active_return")?;
+    aliases.set_item("excess_sharpe", "information_ratio")?;
+    m.set_item("metric_aliases", aliases)?;
+    m.set_item("benchmark_available", res.metrics.benchmark_available)?;
+    m.set_item(
+        "annualized_active_return",
+        res.metrics.annualized_active_return,
+    )?;
+    m.set_item(
+        "annualized_relative_return",
+        res.metrics.annualized_relative_return,
+    )?;
+    m.set_item("tracking_error", res.metrics.tracking_error)?;
+    m.set_item("information_ratio", res.metrics.information_ratio)?;
+    m.set_item("active_max_drawdown", res.metrics.active_max_drawdown)?;
+    m.set_item("additive_max_drawdown", res.metrics.additive_max_drawdown)?;
     m.set_item("bench_total_return", res.metrics.bench_total_return)?;
     m.set_item("bench_annual_return", res.metrics.bench_annual_return)?;
     m.set_item("annual_excess_return", res.metrics.annual_excess_return)?;

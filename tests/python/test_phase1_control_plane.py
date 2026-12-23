@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import date
 from pathlib import Path
 
 import numpy as np
 import polars as pl
 import pytest
 from factorlib.core.catalog import FactorCatalog
-from factorlib.core.config import MLConfig, WalkForwardConfig
+from factorlib.core.config import MLConfig, StockDataConfig, WalkForwardConfig
 from factorlib.core.extensions import (
     ExtensionPack,
     ExtensionPackMeta,
@@ -37,6 +38,7 @@ from factorlib.core.synthetic import create_synthetic_futures_panel
 from factorlib.markets.futures.profile import FuturesProfile
 from factorlib.markets.profile import MarketProfile
 from factorlib.markets.registry import get_profile
+from factorlib.markets.stocks.panel_loader import benchmark_metadata, write_stock_panel
 from factorlib.markets.stocks.profile import StocksProfile
 from factorlib.ml.pipeline import WalkForwardPipeline
 
@@ -84,6 +86,40 @@ def _save_panel_as_parquet_dir(panel: Panel, out_dir: Path) -> Path:
             rows_labels["symbol"].append(sym)
             for lname, lmat in panel.labels.items():
                 rows_labels[lname].append(float(lmat[t, n]))
+
+    if panel.meta.get("market") == "stocks":
+        horizons = sorted(
+            int(name[2:]) for name in panel.labels if name.startswith("y_") and name[2:].isdigit()
+        )
+        cfg = StockDataConfig(
+            raw_dir=out_dir.parent / "raw",
+            derived_dir=out_dir.parent,
+            panel_version=panel.meta.get("panel_version", out_dir.name),
+            start_date=date.fromisoformat(str(panel.dates[0])),
+            end_date=date.fromisoformat(str(panel.dates[-1])),
+            label_horizons=tuple(horizons),
+        )
+        if "open_adj" not in rows_panel:
+            rows_panel["open_adj"] = rows_panel["open"]
+        fields_doc = {
+            "market": "stocks",
+            "panel_version": cfg.panel_version,
+            "fields": [
+                {"name": name, "role": "aux" if name in aux_names else "dsl"}
+                for name in rows_panel
+                if name not in ("trading_date", "symbol", "in_universe")
+            ],
+        }
+        meta = {
+            **panel.meta,
+            **benchmark_metadata(cfg.benchmark_id, cfg.exec_price_mode),
+            "source": cfg.source,
+            "panel_version": cfg.panel_version,
+        }
+        write_stock_panel(
+            out_dir, cfg, pl.DataFrame(rows_panel), pl.DataFrame(rows_labels), fields_doc, meta
+        )
+        return out_dir
 
     pl.DataFrame(rows_panel).write_parquet(out_dir / "panel_daily.parquet")
     pl.DataFrame(rows_labels).write_parquet(out_dir / "labels.parquet")

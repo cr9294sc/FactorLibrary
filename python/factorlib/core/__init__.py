@@ -5,6 +5,14 @@ from factorlib.core.catalog import (
     RECOMMENDED_POSTPROCESS_PRESETS,
     FactorCatalog,
 )
+from factorlib.core.errors import (
+    ConfigError,
+    DataAlignmentError,
+    FactorLibError,
+    LookaheadViolationError,
+    RegistryError,
+    SolverError,
+)
 from factorlib.core.evaluate import (
     DualLayerWorkflowResult,
     FactorEvaluationResult,
@@ -21,6 +29,13 @@ from factorlib.core.extensions import (
     discover_extension_packs,
     resolve_extension_pack,
     save_extension_pack,
+)
+from factorlib.core.io import (
+    stage_versioned_dir,
+    write_csv_atomic,
+    write_json_atomic,
+    write_parquet_atomic,
+    write_text_atomic,
 )
 from factorlib.core.overfitting_audit import (
     CSCVResult,
@@ -76,6 +91,17 @@ from factorlib.core.synthetic import (
 )
 
 __all__ = [
+    "FactorLibError",
+    "ConfigError",
+    "DataAlignmentError",
+    "LookaheadViolationError",
+    "SolverError",
+    "RegistryError",
+    "write_text_atomic",
+    "write_json_atomic",
+    "write_csv_atomic",
+    "write_parquet_atomic",
+    "stage_versioned_dir",
     "Panel",
     "ExtensionPack",
     "ExtensionPackMeta",

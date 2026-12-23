@@ -18,21 +18,17 @@ import numpy as np
 from scipy.special import ndtri
 from scipy.stats import rankdata
 
+from factorlib.core.labels import parse_label_horizon as _parse_label_horizon
+from factorlib.core.labels import require_label_horizon
 from factorlib.core.panel import Panel
+from factorlib.core.preprocess import build_ex_ante_mask, loss_mask
 from factorlib.core.registry import FactorRecord
 from factorlib.ml.splits import WalkForwardFold
 
 
-def parse_label_horizon(target_label: str, default: int = 5) -> int:
-    """从标签名（如 ``y_5``、``y_idio_5``、``r_exec_next``）提取预测持有期天数 ``h``。"""
-    label = str(target_label).strip()
-    if label == "r_exec_next":
-        return 1
-    if "_" in label:
-        tail = label.rsplit("_", 1)[-1].rstrip("dD")
-        if tail.isdigit():
-            return max(1, int(tail))
-    return max(1, int(default))
+def parse_label_horizon(target_label: str, default: int | None = None) -> int:
+    """保留旧调用的 default 参数，非法标签始终报错。"""
+    return _parse_label_horizon(target_label)
 
 
 def mad_winsorize(
@@ -62,9 +58,9 @@ def mad_winsorize(
     for t in range(T):
         row = out[t, :]
         if mask is not None:
-            valid_mask = mask[t, :] & (~np.isnan(row))
+            valid_mask = mask[t, :] & np.isfinite(row)
         else:
-            valid_mask = ~np.isnan(row)
+            valid_mask = np.isfinite(row)
 
         if not np.any(valid_mask):
             continue
@@ -112,9 +108,9 @@ def rank_gauss_transform(
     for t in range(T):
         row = mat[t, :]
         if mask is not None:
-            valid_mask = mask[t, :] & (~np.isnan(row))
+            valid_mask = mask[t, :] & np.isfinite(row)
         else:
-            valid_mask = ~np.isnan(row)
+            valid_mask = np.isfinite(row)
 
         valid_idx = np.where(valid_mask)[0]
         n_valid = len(valid_idx)
@@ -199,29 +195,27 @@ class MLDatasetBuilder:
         target_matrix: np.ndarray | None = None,
         preprocess: bool = True,
         rank_gauss_target: bool = False,
+        min_feature_coverage: float = 0.5,
     ) -> None:
         self.panel = panel
+        self.horizon = require_label_horizon(panel.labels, target_label)
         self.target_label = target_label
         self.rank_gauss_target = rank_gauss_target
 
         # 准备目标标签矩阵 (T, N)
-        if target_matrix is not None:
-            self.y_matrix = np.asfortranarray(target_matrix, dtype=np.float64)
-        else:
-            if target_label not in panel.labels and str(target_label).startswith("y_idio_"):
-                raise KeyError(
-                    f"面板中未找到纯特质标签 {target_label!r}；"
-                    "请使用 barra 数据集或先通过 RiskView.attach(..., compute_dynamic_idio=True) 挂载"
-                )
-            self.y_matrix = np.asfortranarray(panel.get_label(target_label), dtype=np.float64)
+        target = panel.get_label(target_label) if target_matrix is None else target_matrix
+        if target.shape != panel.shape:
+            raise ValueError("目标标签矩阵与面板形状不一致")
+        self.y_matrix = np.asfortranarray(target, dtype=np.float64)
 
-        if self.rank_gauss_target:
-            self.y_matrix = rank_gauss_transform(self.y_matrix, mask=panel.mask)
+        self.signal_mask = build_ex_ante_mask(
+            panel.mask, list(factor_matrices.values()), min_feature_coverage=min_feature_coverage
+        )
 
         # 预处理因子特征
         if preprocess:
             self.features = preprocess_factors(
-                factor_matrices, factor_signs=factor_signs, mask=panel.mask
+                factor_matrices, factor_signs=factor_signs, mask=self.signal_mask
             )
         else:
             self.features = {k: np.asfortranarray(v) for k, v in factor_matrices.items()}
@@ -236,8 +230,10 @@ class MLDatasetBuilder:
         target_label: str = "y_5",
         preprocess: bool = True,
         rank_gauss_target: bool = False,
+        min_feature_coverage: float = 0.5,
     ) -> MLDatasetBuilder:
         """从 Panel 和 FactorRecord 列表直接求值并构建。"""
+        require_label_horizon(panel.labels, target_label)
         engine = panel.to_rust_engine()
         factor_matrices: dict[str, np.ndarray] = {}
         factor_signs: dict[str, int] = {}
@@ -255,66 +251,36 @@ class MLDatasetBuilder:
             target_label=target_label,
             preprocess=preprocess,
             rank_gauss_target=rank_gauss_target,
+            min_feature_coverage=min_feature_coverage,
         )
 
-    def build_slice(self, row_indices: np.ndarray) -> TabularDataset:
-        """根据指定的行索引 (交易日切片) 提取并拼装样本。"""
-        if len(row_indices) == 0:
-            return TabularDataset(
-                X=np.empty((0, len(self.feature_names)), dtype=np.float64),
-                y=np.empty((0,), dtype=np.float64),
-                date_indices=np.empty((0,), dtype=np.int64),
-                symbol_indices=np.empty((0,), dtype=np.int64),
-                groups=np.empty((0,), dtype=np.int32),
-                feature_names=self.feature_names,
-            )
+    def build_slice(
+        self, row_indices: np.ndarray, *, require_target: bool = True
+    ) -> TabularDataset:
+        """默认构造监督切片。推理保留全部事前样本和原始标签供事后评价。"""
+        rows = np.asarray(row_indices, dtype=np.int64)
+        selected = self.signal_mask[rows]
+        targets = self.y_matrix[rows]
+        if require_target:
+            selected = loss_mask(selected, targets)
+            if self.rank_gauss_target:
+                targets = rank_gauss_transform(targets, mask=selected)
 
-        K = len(self.feature_names)
-
-        # 堆叠 K 个特征成为 (T_slice, N, K)
-        # 为提升效率，逐日收集样本
-        x_rows: list[np.ndarray] = []
-        y_rows: list[float] = []
-        d_idx: list[int] = []
-        s_idx: list[int] = []
-        groups: list[int] = []
-
-        feat_arrays = [self.features[fname] for fname in self.feature_names]
-
-        for t in row_indices:
-            day_mask = self.panel.mask[t, :]
-            y_t = self.y_matrix[t, :]
-            # 有效样本条件：在品种池内、y 不为 NaN、且特征无 NaN
-            valid = day_mask & (~np.isnan(y_t))
-            for f_arr in feat_arrays:
-                valid &= ~np.isnan(f_arr[t, :])
-
-            valid_symbols = np.where(valid)[0]
-            n_valid = len(valid_symbols)
-            if n_valid == 0:
-                continue
-
-            groups.append(n_valid)
-            for s in valid_symbols:
-                x_vals = [f_arr[t, s] for f_arr in feat_arrays]
-                x_rows.append(x_vals)
-                y_rows.append(y_t[s])
-                d_idx.append(t)
-                s_idx.append(s)
-
-        if len(x_rows) == 0:
-            X = np.empty((0, K), dtype=np.float64)
-            y = np.empty((0,), dtype=np.float64)
-        else:
-            X = np.array(x_rows, dtype=np.float64)
-            y = np.array(y_rows, dtype=np.float64)
+        days, symbols = np.nonzero(selected)
+        dates = rows[days]
+        groups = selected.sum(axis=1, dtype=np.int32)
+        X = np.empty((len(days), len(self.feature_names)), dtype=np.float64)
+        for col, name in enumerate(self.feature_names):
+            values = self.features[name][dates, symbols]
+            # 达到覆盖门槛后才填补缺失通道，避免填充值参与截面排序。
+            X[:, col] = np.where(np.isfinite(values), values, 0.0)
 
         return TabularDataset(
             X=X,
-            y=y,
-            date_indices=np.array(d_idx, dtype=np.int64),
-            symbol_indices=np.array(s_idx, dtype=np.int64),
-            groups=np.array(groups, dtype=np.int32),
+            y=targets[days, symbols],
+            date_indices=dates,
+            symbol_indices=symbols,
+            groups=groups[groups > 0],
             feature_names=self.feature_names,
         )
 
@@ -322,9 +288,10 @@ class MLDatasetBuilder:
         self, fold: WalkForwardFold
     ) -> tuple[TabularDataset, TabularDataset, TabularDataset]:
         """获取某一折的训练集、验证集与测试集。"""
+        fold.assert_maturity(self.horizon)
         train_ds = self.build_slice(fold.train_indices)
         val_ds = self.build_slice(fold.val_indices)
-        test_ds = self.build_slice(fold.test_indices)
+        test_ds = self.build_slice(fold.test_indices, require_target=False)
         return train_ds, val_ds, test_ds
 
     def reconstruct_panel(

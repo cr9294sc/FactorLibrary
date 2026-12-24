@@ -1,6 +1,4 @@
-#!/usr/bin/env python3
-"""FactorLibrary A 股中证 1000 (主) / 中证 500 (辅) 指增全链路实证研究套件
-(scripts/run_stocks_research_suite.py)。
+"""FactorLibrary A 股中证 1000 (主) / 中证 500 (辅) 指增全链路实证研究套件。
 
 采用三步 Checkpoint 流水线（`a1`: S-Exp1 因子池与 STGP；`a2`: S-Exp2 双标签 ML + RTX 4070S DL；
 `b`: S-Exp3 Barra QP 消融 + S-Exp4 微盘危机归因与 DSR/PBO），
@@ -25,59 +23,55 @@ import numpy as np
 import polars as pl
 import yaml
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT / "python") not in sys.path:
-    sys.path.insert(0, str(ROOT / "python"))
-if str(ROOT / "scripts") not in sys.path:
-    sys.path.insert(0, str(ROOT / "scripts"))
-
-from factorlib.core.backtest import BacktestResult  # noqa: E402
-from factorlib.core.config import (  # noqa: E402
+from factorlib.core.backtest import BacktestResult
+from factorlib.core.config import (
     AdmissionConfig,
     GPConfig,
     LightGBMConfig,
     MLConfig,
     WalkForwardConfig,
 )
-from factorlib.core.errors import ConfigError, DataAlignmentError  # noqa: E402
-from factorlib.core.evaluate import calc_active_performance_metrics  # noqa: E402
-from factorlib.core.overfitting_audit import compute_dsr, run_overfitting_audit  # noqa: E402
-from factorlib.core.panel import Panel  # noqa: E402
-from factorlib.core.probe import (  # noqa: E402
+from factorlib.core.errors import ConfigError, DataAlignmentError
+from factorlib.core.evaluate import calc_active_performance_metrics
+from factorlib.core.overfitting_audit import compute_dsr, run_overfitting_audit
+from factorlib.core.panel import Panel
+from factorlib.core.probe import (
     FactorDefinition,
     evaluate_factor_definition,
     parse_postprocess_pipeline,
 )
-from factorlib.gp.engine import GPEngine  # noqa: E402
-from factorlib.markets.profile import PanelSpec  # noqa: E402
-from factorlib.markets.stocks.backtest import (  # noqa: E402
+from factorlib.gp.engine import GPEngine
+from factorlib.markets.profile import PanelSpec
+from factorlib.markets.stocks.alpha_pool import (
+    evaluate_and_select_alpha_pool,
+    register_candidates_to_sqlite,
+)
+from factorlib.markets.stocks.backtest import (
     run_stock_backtest_pipeline,
     run_stock_closed_loop_backtest,
 )
-from factorlib.markets.stocks.barra import (  # noqa: E402
+from factorlib.markets.stocks.barra import (
     BarraAttributionResult,
     attribute_stock_backtest_result,
 )
-from factorlib.markets.stocks.bridge import SignalBridge  # noqa: E402
-from factorlib.markets.stocks.config import (  # noqa: E402
+from factorlib.markets.stocks.bridge import SignalBridge
+from factorlib.markets.stocks.config import (
     StockFeesConfig,
     StockPortfolioConfig,
     load_stock_backtest_config,
     load_stock_barra_config,
 )
-from factorlib.markets.stocks.optimizer import (  # noqa: E402
+from factorlib.markets.stocks.optimizer import (
     BarraOptimizerConfig,
     BarraPortfolioOptimizer,
 )
-from factorlib.markets.stocks.panel_loader import benchmark_returns  # noqa: E402
-from factorlib.markets.stocks.portfolio import build_stocks_portfolio_weights  # noqa: E402
-from factorlib.markets.stocks.profile import StocksProfile  # noqa: E402
-from factorlib.ml.pipeline import WalkForwardPipeline  # noqa: E402
-from register_stocks_alpha_pool import (  # noqa: E402
-    evaluate_and_select_alpha_pool,
-    register_candidates_to_sqlite,
-)
+from factorlib.markets.stocks.panel_loader import benchmark_returns
+from factorlib.markets.stocks.portfolio import build_stocks_portfolio_weights
+from factorlib.markets.stocks.profile import StocksProfile
+from factorlib.ml.pipeline import WalkForwardPipeline
 
+DEFAULT_OUT_DIR = Path("runs/phase1_stocks_research")
+DEFAULT_REPORT_MD = Path("docs/research/stocks_zz1000_enhancement_report.md")
 STYLE_KEYS_REPORT = ("SIZE", "SIZENL", "RESVOL", "LIQUIDTY", "MOMENTUM")
 GP_BASE_FIELDS = (
     "close_hfq",
@@ -280,27 +274,31 @@ def _compute_cost_drag_series(bt_res: BacktestResult) -> np.ndarray:
     return (fee + tax + slip) / np.maximum(prev_eq, 1.0)
 
 
-def run_stage_a1(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
+def run_stage_a1(out_dir: Path, *, root: Path, reuse_pool: bool, skip_gp: bool) -> dict[str, Any]:
     """Step A1 (S-Exp1): 手工 4 大逻辑族筛选 + 轻内存多岛 STGP 正交增量挖掘 -> s_exp1_pool.npz。"""
     t0 = time.perf_counter()
-    print("[Step A1] 加载 A 股 rq 面板 (S-Exp1)...", flush=True)
-    profile = StocksProfile(root=ROOT)
+    print("[Step A1] 加载 A 股 rq 面板 (S-Exp1)...", file=sys.stderr, flush=True)
+    profile = StocksProfile(root=root)
     rq_panel = profile.load_panel(PanelSpec(version="rq"))
     oos_rows = _date_indices(rq_panel.dates, "2022-01-01", "2026-12-31")
     is_rows = _date_indices(rq_panel.dates, "2010-01-01", "2021-12-31")
     valid_rows = _date_indices(rq_panel.dates, "2021-01-01", "2021-12-31")
     tr_rows = _date_indices(rq_panel.dates, "2016-01-01", "2020-12-31")
 
-    cfg_path = ROOT / "configs/stocks/alpha_library_v1.yaml"
-    db_path = ROOT / "data/registry/factors.sqlite"
+    cfg_path = root / "configs/stocks/alpha_library_v1.yaml"
+    db_path = root / "data/registry/factors.sqlite"
     pool_json = out_dir / "alpha_pool_eval.json"
 
     raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     default_pp_str = str(raw_cfg.get("default_postprocess") or "standard")
     pp_steps = parse_postprocess_pipeline(default_pp_str)
 
-    if args.reuse_pool and pool_json.exists():
-        print(f"[S-Exp1] 复用因子筛选清单 {pool_json}，物化入选特征矩阵...", flush=True)
+    if reuse_pool and pool_json.exists():
+        print(
+            f"[S-Exp1] 复用因子筛选清单 {pool_json}，物化入选特征矩阵...",
+            file=sys.stderr,
+            flush=True,
+        )
         eval_payload = json.loads(pool_json.read_text(encoding="utf-8"))
         manual_summary = list(eval_payload["factors"])
         selected_manual = [d for d in manual_summary if d.get("selected")]
@@ -322,9 +320,9 @@ def run_stage_a1(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         del eng_small
         gc.collect()
     else:
-        print("[S-Exp1] 评估并筛选 40 个手工逻辑因子...", flush=True)
+        print("[S-Exp1] 评估并筛选 40 个手工逻辑因子...", file=sys.stderr, flush=True)
         candidates, _ = evaluate_and_select_alpha_pool(
-            rq_panel, cfg_path, keep_selected_matrices=True
+            rq_panel, cfg_path, root=root, keep_selected_matrices=True
         )
         register_candidates_to_sqlite(
             candidates, db_path=db_path, default_postprocess=default_pp_str
@@ -352,14 +350,15 @@ def run_stage_a1(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
 
     manual_names = list(feature_matrices.keys())
     gp_summary: dict[str, Any] = {
-        "skipped": bool(args.skip_gp),
+        "skipped": bool(skip_gp),
         "admitted": [],
         "total_unique_evaluated": 0,
     }
 
-    if not args.skip_gp:
+    if not skip_gp:
         print(
             "[S-Exp1] 构建轻量 GP 面板并启动多岛 STGP (target=y_idio_5, pop=60, gen=6, islands=3)...",
+            file=sys.stderr,
             flush=True,
         )
         gp_fields = {k: rq_panel.fields[k] for k in GP_BASE_FIELDS if k in rq_panel.fields}
@@ -408,6 +407,7 @@ def run_stage_a1(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         gp_summary["total_unique_evaluated"] = n_gp_eval
         print(
             f"  [STGP] 演化完成，共求值 {n_gp_eval} 棵独立树，候选 {len(gp_admitted)} 条",
+            file=sys.stderr,
             flush=True,
         )
 
@@ -523,6 +523,7 @@ def run_stage_a1(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
             print(
                 f"  [STGP+] {gp_name}: {g_expr} | Span_t={float(span_oos.get('t_stat', 0.0)):.2f} | "
                 f"OOS_IdioIC={float(oos_ic.get('ic_mean', 0.0)):+.4f} | DSR={dsr_gp.dsr * 100:.1f}%",
+                file=sys.stderr,
                 flush=True,
             )
             gp_summary["admitted"].append(
@@ -564,19 +565,24 @@ def run_stage_a1(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     )
     print(
         f"[Step A1] 完成 ({s1_summary['elapsed_seconds']}s), 特征池 {len(all_feat_names)} 个已保存至 {pool_npz}",
+        file=sys.stderr,
         flush=True,
     )
     return s1_summary
 
 
-def run_stage_a2(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
+def run_stage_a2(out_dir: Path, *, root: Path, skip_dl: bool, device: str) -> dict[str, Any]:
     """Step A2 (S-Exp2): 双标签 ML (y_5 vs y_idio_5) + RTX 4070S PyTorch DL 消融 -> stage_a_checkpoint.npz。"""
     t0 = time.perf_counter()
     s1_summary = json.loads((out_dir / "s_exp1_summary.json").read_text(encoding="utf-8"))
     all_feat_names = list(s1_summary["final_feature_names"])
 
-    print(f"[Step A2] 加载 rq 面板与 {len(all_feat_names)} 个入模特征矩阵...", flush=True)
-    profile = StocksProfile(root=ROOT)
+    print(
+        f"[Step A2] 加载 rq 面板与 {len(all_feat_names)} 个入模特征矩阵...",
+        file=sys.stderr,
+        flush=True,
+    )
+    profile = StocksProfile(root=root)
     rq_full = profile.load_panel(PanelSpec(version="rq"))
     keep_fields = {
         k: rq_full.fields[k]
@@ -616,7 +622,9 @@ def run_stage_a2(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     }
     for lbl_tag, target_lbl in (("total", "y_5"), ("idio", "y_idio_5")):
         print(
-            f"[S-Exp2] 运行 Purged Walk-Forward ML (target={target_lbl}, 2022–2026)...", flush=True
+            f"[S-Exp2] 运行 Purged Walk-Forward ML (target={target_lbl}, 2022–2026)...",
+            file=sys.stderr,
+            flush=True,
         )
         ml_cfg = MLConfig(
             target_label=target_lbl,
@@ -658,6 +666,7 @@ def run_stage_a2(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
                 f"  [{key:<18}] TotIC={model_metrics[key]['total_ic']:+.4f} | "
                 f"IdioIC={model_metrics[key]['idio_ic']:+.4f} (ICIR={model_metrics[key]['idio_icir']:+.3f}) | "
                 f"TO={model_metrics[key]['top10_turnover']:.3f} | SIZE_exp={model_metrics[key]['top10_style_exposure']['SIZE']:+.3f}",
+                file=sys.stderr,
                 flush=True,
             )
         del wf_pipe, wf_res
@@ -666,8 +675,9 @@ def run_stage_a2(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     del factor_mats_f64
     gc.collect()
 
-    if not args.skip_dl:
+    if not skip_dl:
         import torch
+
         from factorlib.dl.trainer import DLTrainConfig, train_dl_walk_forward
 
         dl_fields = dict(feature_matrices_f32)
@@ -693,7 +703,8 @@ def run_stage_a2(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         ]
         for dl_key, arch_name, to_w in dl_specs:
             print(
-                f"[S-Exp2] 训练 PyTorch DL ({dl_key}, arch={arch_name}, to_w={to_w}, device={args.device})...",
+                f"[S-Exp2] 训练 PyTorch DL ({dl_key}, arch={arch_name}, to_w={to_w}, device={device})...",
+                file=sys.stderr,
                 flush=True,
             )
             dl_cfg = DLTrainConfig(
@@ -716,7 +727,7 @@ def run_stage_a2(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
                 huber_weight=0.15,
                 ic_weight=1.0,
                 prefer_yearly_folds=True,
-                device=args.device,
+                device=device,
                 min_names=20,
             )
             dl_res = train_dl_walk_forward(dl_panel, feature_names=all_feat_names, config=dl_cfg)
@@ -728,6 +739,7 @@ def run_stage_a2(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
                 f"  [{dl_key:<18}] TotIC={model_metrics[dl_key]['total_ic']:+.4f} | "
                 f"IdioIC={model_metrics[dl_key]['idio_ic']:+.4f} (ICIR={model_metrics[dl_key]['idio_icir']:+.3f}) | "
                 f"TO={model_metrics[dl_key]['top10_turnover']:.3f}",
+                file=sys.stderr,
                 flush=True,
             )
             del dl_res
@@ -756,6 +768,7 @@ def run_stage_a2(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         f"  [ensemble_idio     ] TotIC={model_metrics['ensemble_idio']['total_ic']:+.4f} | "
         f"IdioIC={model_metrics['ensemble_idio']['idio_ic']:+.4f} (ICIR={model_metrics['ensemble_idio']['idio_icir']:+.3f}) | "
         f"TO={model_metrics['ensemble_idio']['top10_turnover']:.3f}",
+        file=sys.stderr,
         flush=True,
     )
 
@@ -810,24 +823,25 @@ def run_stage_a2(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     gc.collect()
     print(
         f"[Step A2] 完成 ({stage_a_summary['step_a2_elapsed_seconds']}s), Checkpoint 已保存至 {ckpt_path}",
+        file=sys.stderr,
         flush=True,
     )
     return stage_a_summary
 
 
-def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
+def run_stage_b(out_dir: Path, *, root: Path, report_md: Path) -> dict[str, Any]:
     """Stage B: 仅持有 `barra` 面板运行 S-Exp3 (Barra QP 消融) 与 S-Exp4 (2024微盘归因+DSR/PBO)。"""
     t0 = time.perf_counter()
     ckpt_path = out_dir / "stage_a_checkpoint.npz"
     stage_a_summary = json.loads((out_dir / "stage_a_summary.json").read_text(encoding="utf-8"))
 
-    bt_cfg = load_stock_backtest_config(ROOT / "configs/stocks/backtest.yaml", root=ROOT)
+    bt_cfg = load_stock_backtest_config(root / "configs/stocks/backtest.yaml", root=root)
     optimizer = bt_cfg.portfolio.optimizer
     solver = dict(optimizer.get("solver", {}))
     if license_file := solver.get("mosek_license_file"):
-        solver["mosek_license_file"] = str(ROOT / license_file)
+        solver["mosek_license_file"] = str(root / license_file)
     barra_path = optimizer.get("barra_config") or "configs/stocks/barra.yaml"
-    barra_cfg = load_stock_barra_config(ROOT / barra_path, root=ROOT)
+    barra_cfg = load_stock_barra_config(root / barra_path, root=root)
     if barra_cfg.risk_store_dir is None:
         raise ConfigError(f"{barra_path} 缺少 risk_store_dir，无法运行指数增强研究")
 
@@ -841,13 +855,14 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         w1000_src = np.asarray(npz["index_weight_000852_sh"], dtype=np.float64)
         w500_src = np.asarray(npz["index_weight_000905_sh"], dtype=np.float64)
 
-    print("[Step B] 加载 barra 执行面板与 Barra 42 因子 RiskStore...", flush=True)
-    profile = StocksProfile(root=ROOT)
+    print("[Step B] 加载 barra 执行面板与 Barra 42 因子 RiskStore...", file=sys.stderr, flush=True)
+    profile = StocksProfile(root=root)
     risk_store = profile.load_risk_model("barra", risk_store_dir=barra_cfg.risk_store_dir)
     barra_panel = profile.load_panel(PanelSpec(version="barra"))
 
     print(
         "[Step B] 经 SignalBridge (T_close) 将 ensemble_idio 与指数成分权重投影至 barra...",
+        file=sys.stderr,
         flush=True,
     )
     scores_barra, bridge_rep = SignalBridge.project(
@@ -881,7 +896,7 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     del w1000_src, w500_src
     gc.collect()
 
-    idx_pq = ROOT / "data/raw/stocks/rq/benchmark/index_bar_1d.parquet"
+    idx_pq = root / "data/raw/stocks/rq/benchmark/index_bar_1d.parquet"
     bench_1000 = _load_official_index_returns(idx_pq, "000852.XSHG", oos_panel.dates)
     bench_500 = _load_official_index_returns(idx_pq, "000905.XSHG", oos_panel.dates)
     fr_aligned = risk_store.align_factor_returns(oos_panel.dates)
@@ -912,7 +927,7 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     results: dict[str, BacktestResult] = {}
     attr_results: dict[str, BarraAttributionResult] = {}
 
-    print("[S-Exp3] 运行 ZZ1000_T1_Top10_EW...", flush=True)
+    print("[S-Exp3] 运行 ZZ1000_T1_Top10_EW...", file=sys.stderr, flush=True)
     t_s = time.perf_counter()
     w_t1 = build_stocks_portfolio_weights(
         oos_scores,
@@ -937,7 +952,7 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         res_t1, w_b_1000, oos_panel, risk_store, bench_1000
     )
 
-    print("[S-Exp3] 运行 ZZ1000_T2_IndNeut_Top10...", flush=True)
+    print("[S-Exp3] 运行 ZZ1000_T2_IndNeut_Top10...", file=sys.stderr, flush=True)
     t_s = time.perf_counter()
     w_t2 = build_stocks_portfolio_weights(
         oos_scores,
@@ -972,7 +987,7 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
             }
         )
 
-    print("[S-Exp3] 求解 ZZ1000_T3_Barra_QP...", flush=True)
+    print("[S-Exp3] 求解 ZZ1000_T3_Barra_QP...", file=sys.stderr, flush=True)
     t_s = time.perf_counter()
     opt_t3 = BarraPortfolioOptimizer(
         _make_opt_cfg(guard_enabled=False),
@@ -1005,10 +1020,13 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         f"  [T3] AnnEx={bt_summaries['ZZ1000_T3_Barra_QP']['annualized_active_return'] * 100:+.2f}% | "
         f"IR={bt_summaries['ZZ1000_T3_Barra_QP']['information_ratio']:.2f} | "
         f"TO={bt_summaries['ZZ1000_T3_Barra_QP']['annual_turnover']:.1f}x ({t3_solve_s:.1f}s)",
+        file=sys.stderr,
         flush=True,
     )
 
-    print("[S-Exp3] 求解 ZZ1000_T4_Barra_QP_Guard (DynamicRiskGuard)...", flush=True)
+    print(
+        "[S-Exp3] 求解 ZZ1000_T4_Barra_QP_Guard (DynamicRiskGuard)...", file=sys.stderr, flush=True
+    )
     t_s = time.perf_counter()
     opt_t4 = BarraPortfolioOptimizer(
         _make_opt_cfg(guard_enabled=True),
@@ -1041,6 +1059,7 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         f"  [T4] AnnEx={bt_summaries['ZZ1000_T4_Barra_QP_Guard']['annualized_active_return'] * 100:+.2f}% | "
         f"IR={bt_summaries['ZZ1000_T4_Barra_QP_Guard']['information_ratio']:.2f} | "
         f"TO={bt_summaries['ZZ1000_T4_Barra_QP_Guard']['annual_turnover']:.1f}x ({t4_solve_s:.1f}s)",
+        file=sys.stderr,
         flush=True,
     )
 
@@ -1063,7 +1082,7 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         "optimizer_diagnostics"
     ]
 
-    print("[S-Exp3] 求解 ZZ500_Barra_QP_Guard (中证500对照)...", flush=True)
+    print("[S-Exp3] 求解 ZZ500_Barra_QP_Guard (中证500对照)...", file=sys.stderr, flush=True)
     t_s = time.perf_counter()
     opt_500 = BarraPortfolioOptimizer(
         _make_opt_cfg(guard_enabled=True),
@@ -1095,6 +1114,7 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     print(
         f"  [ZZ500] AnnEx={bt_summaries['ZZ500_Barra_QP_Guard']['annualized_active_return'] * 100:+.2f}% | "
         f"IR={bt_summaries['ZZ500_Barra_QP_Guard']['information_ratio']:.2f} ({t500_solve_s:.1f}s)",
+        file=sys.stderr,
         flush=True,
     )
 
@@ -1172,9 +1192,10 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     (out_dir / "stage_b_summary.json").write_text(
         json.dumps(stage_b_summary, indent=2, ensure_ascii=False), encoding="utf-8"
     )
-    _write_research_report(stage_a_summary, stage_b_summary, Path(args.report_md))
+    _write_research_report(stage_a_summary, stage_b_summary, report_md)
     print(
-        f"[Step B] 完成 ({stage_b_summary['elapsed_seconds']}s), 研报已写入 {args.report_md}",
+        f"[Step B] 完成 ({stage_b_summary['elapsed_seconds']}s), 研报已写入 {report_md}",
+        file=sys.stderr,
         flush=True,
     )
     return stage_b_summary
@@ -1360,13 +1381,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--out-dir",
         type=Path,
-        default=ROOT / "runs/phase1_stocks_research",
+        default=DEFAULT_OUT_DIR,
         help="实验产物输出目录",
     )
     parser.add_argument(
         "--report-md",
         type=Path,
-        default=ROOT / "docs/research/stocks_zz1000_enhancement_report.md",
+        default=DEFAULT_REPORT_MD,
         help="输出实证研究报告 Markdown 路径",
     )
     parser.add_argument(
@@ -1382,19 +1403,34 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    out_dir = args.out_dir if args.out_dir.is_absolute() else (ROOT / args.out_dir)
+def run_stocks_research_suite(
+    *,
+    root: Path | None = None,
+    out_dir: Path = DEFAULT_OUT_DIR,
+    report_md: Path = DEFAULT_REPORT_MD,
+    step: str = "all",
+    reuse_pool: bool = False,
+    skip_gp: bool = False,
+    skip_dl: bool = False,
+    device: str = "auto",
+) -> dict[str, Any]:
+    """按检查点顺序运行，返回本次各步骤的摘要。"""
+    if step not in ("all", "a1", "a2", "b"):
+        raise ValueError(f"未知股票研究步骤 {step!r}")
+    root = (root or Path.cwd()).resolve()
+    out_dir = root / out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
+    results: dict[str, Any] = {}
+    if step in ("all", "a1"):
+        results["a1"] = run_stage_a1(out_dir, root=root, reuse_pool=reuse_pool, skip_gp=skip_gp)
+    if step in ("all", "a2"):
+        results["a2"] = run_stage_a2(out_dir, root=root, skip_dl=skip_dl, device=device)
+    if step in ("all", "b"):
+        results["b"] = run_stage_b(out_dir, root=root, report_md=root / report_md)
+    return results
 
-    if args.step in ("all", "a1"):
-        run_stage_a1(args, out_dir)
-    if args.step in ("all", "a2"):
-        run_stage_a2(args, out_dir)
-    if args.step in ("all", "b"):
-        run_stage_b(args, out_dir)
+
+def run_stocks_suite_cli(argv: list[str] | None = None, *, root: Path | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    run_stocks_research_suite(root=root, **vars(args))
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

@@ -3,13 +3,12 @@
 覆盖：
 1. FuturesRiskModel：14 因子结构、板块零和约束、PSD 协方差、特质标签、等权基准、收益归因与严格因果摄动测试；
 2. FuturesPortfolioOptimizer：Rule(CS/TS)、Horizon LP、14 因子 QP(风格/板块/保证金约束)、Custom StrategyBase 只读因果沙箱；
-3. scripts/run_futures_backtest.py：--help 与 --synthetic 全流程运行。
+3. factorlib backtest futures：--help 与 --synthetic 全流程运行。
 """
 
 from __future__ import annotations
 
 import subprocess
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -277,18 +276,20 @@ class SignedCtaSandboxStrategy(StrategyBase):
 def test_futures_cli_smoke(tmp_path: Path) -> None:
     """验证期货回测 CLI 的帮助信息和合成数据回测产物。"""
     help_res = subprocess.run(
-        [sys.executable, "scripts/run_futures_backtest.py", "--help"],
+        ["factorlib", "backtest", "futures", "--help"],
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert help_res.returncode == 0
 
     out_dir = tmp_path / "cli_fut_out"
     run_res = subprocess.run(
         [
-            sys.executable,
-            "scripts/run_futures_backtest.py",
+            "factorlib",
+            "backtest",
+            "futures",
             "--synthetic",
             "--pos-mode",
             "qp",
@@ -298,6 +299,7 @@ def test_futures_cli_smoke(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert run_res.returncode == 0, run_res.stderr
     assert (out_dir / "metrics.json").exists()

@@ -14,6 +14,9 @@ dependencies = [
     "lightgbm>=4.0",
 ]
 
+[project.scripts]
+factorlib = "factorlib.cli:main"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8",
@@ -74,9 +77,6 @@ ignore = [
     "E501", # line-too-long (handled by formatter / long docstrings allowed)
     "B008", # do not perform function calls in argument defaults
 ]
-
-[tool.ruff.lint.per-file-ignores]
-"scripts/audit_data.py" = ["F841", "C414"]
 
 [tool.ruff.format]
 quote-style = "double"

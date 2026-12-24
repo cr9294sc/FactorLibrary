@@ -187,7 +187,7 @@ check_rust() {
 check_python() {
     log_info "Gate 4: 运行 Python 代码质量认证 (ruff check, ruff format, pytest)..."
     
-    local py_targets="python/factorlib tests/python scripts"
+    local py_targets="python/factorlib python/factorlib_core tests/python"
 
     # 1. ruff check
     log_info "  -> 正在执行 ruff check 静态代码分析..."
@@ -217,29 +217,27 @@ check_anti_lookahead() {
 }
 
 # ------------------------------------------------------------------------------
-# Gate 6: 维护脚本与 CLI 命令健全性检查
+# Gate 6: 统一 CLI 入口检查
 # ------------------------------------------------------------------------------
+check_cli_domain() {
+    local domain="$1" command
+    shift
+    factorlib "$domain" --help > /dev/null
+    for command in "$@"; do
+        factorlib "$domain" "$command" --help > /dev/null
+    done
+}
+
 check_scripts() {
-    log_info "Gate 6: 校验 scripts/ 工具脚本命令行入口健全性..."
-    python scripts/build_panel.py --help > /dev/null
-    python scripts/build_stocks_lb_barra.py --help > /dev/null
-    python scripts/audit_data.py --help > /dev/null
-    python scripts/audit_overfitting.py --help > /dev/null
-    python scripts/init_seed_factors.py --help > /dev/null
-    python scripts/run_gp.py --help > /dev/null
-    python scripts/run_ml.py --help > /dev/null
-    python scripts/run_backtest.py --help > /dev/null
-    python scripts/run_futures_backtest.py --help > /dev/null
-    python scripts/run_futures_cta_research_suite.py --help > /dev/null
-    python scripts/run_stocks_backtest.py --help > /dev/null
-    python scripts/register_stocks_alpha_pool.py --help > /dev/null
-    python scripts/run_stocks_research_suite.py --help > /dev/null
-    python scripts/run_pipeline.py --help > /dev/null
-    python scripts/catalog.py --help > /dev/null
-    python scripts/download_rq_stocks.py --help > /dev/null
-    python scripts/backtest_volume_price_factor.py --help > /dev/null
-    python scripts/backtest_multi_factors.py --help > /dev/null
-    log_pass "CLI 工具脚本 --help 入口响应正常"
+    log_info "Gate 6: 校验 factorlib 顶层、各域及叶子命令..."
+    factorlib --help > /dev/null
+    check_cli_domain data build-futures build-stocks-rq build-stocks-barra build-member-ext download-rq audit validate
+    check_cli_domain factor catalog probe init-seeds register-pool
+    check_cli_domain train gp ml dl pipeline
+    check_cli_domain backtest futures stocks
+    check_cli_domain audit overfitting
+    check_cli_domain research stocks futures
+    log_pass "factorlib 各级命令 --help 入口响应正常"
 }
 
 # ------------------------------------------------------------------------------

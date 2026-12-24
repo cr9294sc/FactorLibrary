@@ -459,11 +459,11 @@ def test_risk_view_adaptive_styles_and_ml_dl_y_idio(tmp_path: Path) -> None:
 
 
 def test_rq_auto_attaches_barra_risk_view_and_cli_backtest(tmp_path: Path) -> None:
-    """验证加载 rq 时自动挂载 barra vwap_open_30m 标签与风格暴露，并打通 run_stocks_backtest.py。"""
+    """验证加载 rq 时自动挂载 barra vwap_open_30m 标签与风格暴露，并验证 A 股回测 CLI。"""
     import json
-    import sys
 
     import polars as pl
+    from factorlib.cli.backtest import parse_stocks_backtest_args, run_stocks_backtest_cli
 
     from tests.python.test_stocks_lb_barra_phase1 import _make_synthetic_lb_assets
 
@@ -553,14 +553,8 @@ def test_rq_auto_attaches_barra_risk_view_and_cli_backtest(tmp_path: Path) -> No
         atol=1e-12,
     )
 
-    # 端到端验证独立 A 股统一回测脚本 run_stocks_backtest.py
-    scripts_dir = Path(__file__).resolve().parents[2] / "scripts"
-    if str(scripts_dir) not in sys.path:
-        sys.path.insert(0, str(scripts_dir))
-    import run_stocks_backtest  # type: ignore[import-not-found]
-
     out_dir = tmp_path / "bt_out"
-    rc = run_stocks_backtest.main(
+    args = parse_stocks_backtest_args(
         [
             "--factor",
             "-ts_sum(c2c_ret, 3)",
@@ -574,9 +568,9 @@ def test_rq_auto_attaches_barra_risk_view_and_cli_backtest(tmp_path: Path) -> No
             str(Path(__file__).resolve().parents[2] / "configs/stocks/fees.yaml"),
             "--output-dir",
             str(out_dir),
-        ],
-        root_dir=tmp_path,
+        ]
     )
+    rc = run_stocks_backtest_cli(args, root_dir=tmp_path)
     assert rc == 0
     metrics = json.loads((out_dir / "metrics.json").read_text(encoding="utf-8"))
     assert metrics["entry_window"] == "vwap_open_30m"

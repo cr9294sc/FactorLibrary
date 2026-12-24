@@ -235,23 +235,34 @@ flowchart TD
 
 ---
 
-## 4. 生产脚本与命令行工具 (`scripts/`)
+## 4. 六域 CLI
 
-| 脚本工具 | 核心功能与生产用法 |
+[命令行入口](../python/factorlib/cli/) 按六个域组织，[研究模块](../python/factorlib/research/) 负责跨市场研究编排。`scripts/` 仅保留 `verify.sh`。在项目根目录运行 `uv run factorlib --help` 查看命令域，在下表的子命令后追加 `--help` 查看参数。
+
+| 命令 | 核心功能与生产用法 |
 |---|---|
 | `scripts/verify.sh` | **提交前质量认证门禁**：一键执行 6 大门禁（数据泄漏、配置合规 + `uv lock --check`、Rust Clippy/Fmt/Test、Python Lint/Fmt/Pytest、因果摄动审计、CLI 健全性）。用法：`bash scripts/verify.sh --all` |
-| `scripts/audit_data.py` | **原始数据全量自检**：遍历 12.7GB Parquet 资产，检验字段类型、缺失率与异常极值，输出审计报告。 |
-| `scripts/build_panel.py` | **标准化研究面板构建**：流式解析米筐原始行情，生成带元数据指纹的标准长表与宽表 Parquet。 |
-| `scripts/init_seed_factors.py` | **经典文献种子因子入库**：评估动量、展期收益率、仓单变动与龙虎榜会员净多变动 4 大经典因子并登记入库。 |
-| `scripts/run_gp.py` | **强类型遗传规划自动化挖掘**：多岛并行演化，五步准入漏斗筛选，自动沉淀候选因子。 |
-| `scripts/run_ml.py` | **Walk-Forward 机器学习多因子合成**：Purged 扩展窗口训练 LightGBM、Ridge 或等权模型，输出样本外预测评分。 |
-| `scripts/run_backtest.py` | **期货实盘口径向量化回测**：基于离散手标准撮合状态机回测，产出交互式 HTML 诊断报告与财务账单。 |
-| `scripts/run_stocks_backtest.py` | **A 股统一信号桥接、MOSEK/Barra 组合优化与实盘回测入口**：支持 `--factor` / `--factor-file` / `--pred` / `--signal` 与 `--profile default\|quantile\|flat_fee`。 |
-| `scripts/build_stocks_lb_barra.py` | **Barra 派生面板与风险库构建器**：将 `data/raw/stocks/barra/` 转换为 `data/derived/stocks/barra/` 与 `risk_store/`。 |
-| `scripts/run_pipeline.py` | **期货端到端全流程一键流水线 (P7 验收工具)**：串通面板检验、种子因子入库、GP 挖掘、ML 合成、风险平价优化与实盘回测。用法：`python scripts/run_pipeline.py` |
-| `scripts/download_rq_stocks.py` | **A 股米筐数据同步工具**：下载或更新 `data/raw/stocks/rq/` 日线、财务、行业及基准指数资产。 |
-| `scripts/backtest_volume_price_factor.py` | **A 股单因子对账评测脚本**：对 `Volume_Price_2_H5_2` 执行统一无渗漏后处理与双口径（`open_adj` / `vwap_adj`）全周期对账（可选 `--execution-simulation`）。 |
-| `scripts/backtest_multi_factors.py` | **A 股多因子综合评测脚本**：对 5 大对齐因子统一接入 `apply_postprocess_pipeline` 执行对比验证（支持 `--execution-simulation`、`--tech-trend-high-low {adj,raw}`）。 |
+| `uv run factorlib data audit` | **原始数据全量自检**：遍历 12.7GB Parquet 资产，检验字段类型、缺失率与异常极值，输出审计报告。 |
+| `uv run factorlib data build-futures` | **标准化研究面板构建**：流式解析米筐原始行情，生成带元数据指纹的标准长表与宽表 Parquet。 |
+| `uv run factorlib data build-stocks-barra` | **Barra 派生面板与风险库构建器**：将 `data/raw/stocks/barra/` 转换为 `data/derived/stocks/barra/` 与 `risk_store/`。 |
+| `uv run factorlib data download-rq` | **A 股米筐数据同步工具**：下载或更新 `data/raw/stocks/rq/` 日线、财务、行业及基准指数资产。 |
+| `uv run factorlib data validate` | 校验面板、字段、日期和配置指纹，可用 `--market` 限定市场。 |
+| `uv run factorlib data build-stocks-rq` | 构建米筐 A 股特征面板。 |
+| `uv run factorlib data build-member-ext` | 生成期货会员持仓扩展数据。 |
+| `uv run factorlib factor init-seeds` | **经典文献种子因子入库**：评估动量、展期收益率、仓单变动与龙虎榜会员净多变动 4 大经典因子并登记入库。 |
+| `uv run factorlib factor probe --fixture Volume_Price_2_H5_2` | 静态检查黄金因子定义。 |
+| `uv run factorlib factor catalog` | 检索研究目录与已注册因子，例如 `--action stats`。 |
+| `uv run factorlib factor register-pool` | 注册 A 股因子池，可用 `--probe-only` 先做静态检查。 |
+| `uv run factorlib train gp` | **强类型遗传规划自动化挖掘**：多岛并行演化，五步准入漏斗筛选，自动沉淀候选因子。 |
+| `uv run factorlib train ml` | **Walk-Forward 机器学习多因子合成**：Purged 扩展窗口训练 LightGBM、Ridge 或等权模型，输出样本外预测评分。 |
+| `uv run factorlib train pipeline` | **期货端到端全流程一键流水线 (P7 验收工具)**：串联面板检验、种子因子入库、GP 挖掘、ML 合成、风险平价优化与实盘回测。用法：`uv run factorlib train pipeline` |
+| `uv run factorlib train dl` | 执行 PyTorch 深度学习滚动训练。 |
+| `uv run factorlib backtest futures` | **期货实盘口径向量化回测**：基于离散手标准撮合状态机回测，产出交互式 HTML 诊断报告与财务账单。 |
+| `uv run factorlib backtest stocks` | **A 股统一信号桥接、MOSEK/Barra 组合优化与实盘回测入口**：支持 `--factor` / `--factor-file` / `--pred` / `--signal` 与 `--profile default\|quantile\|flat_fee`。 |
+| `uv run factorlib backtest stocks --fixture Volume_Price_2_H5_2` | 使用同一黄金因子执行 A 股回测。 |
+| `uv run factorlib audit overfitting` | 用 `--returns-csv`、`--returns-parquet` 或 `--runs` 提供输入，执行 DSR 与 CSCV/PBO 审计。 |
+| `uv run factorlib research stocks` | 运行 A 股研究套件。 |
+| `uv run factorlib research futures` | 运行期货 CTA 研究套件。 |
 
 ---
 
@@ -304,7 +315,7 @@ flowchart TD
   - `GRUAlpha` (`gru`)：因果单向 1~2 层 GRU + 时序注意力池化（期货小截面支持低维品种/板块嵌入）；
   - `CausalTCNAlpha` (`tcn`)：纯左侧零填充因果扩张 1D-TCN；
   - `SpatioTemporalAttentionAlpha` (`st_attention`)：Stage 1 因果 GRU + Stage 2 截面自注意力（`N <= 256` 使用精确 Masked MHA，`N > 256` 自动切换为 $O(N \cdot M)$ **Market-Guided Routing** 适应 A 股全市场）。
-- **复合损失与多种子滚动训练器 (`factorlib.dl.{loss,trainer,stitch,materialize}` & `scripts/run_dl.py`)**：
+- **复合损失与多种子滚动训练器 (`factorlib.dl.{loss,trainer,stitch,materialize}` & `uv run factorlib train dl`)**：
   - `CompositeAlphaLoss`：每日截面 Pearson IC Loss + 小权重 Huber 锚定 + 相邻交易日换手差分惩罚；
   - `train_dl_walk_forward`：按 `Valid Daily RankICIR` 早停，每日截面 Z-Score 多种子集成并无重叠拼接 OOS 矩阵，物化 `.npz` 并以 `factor_type = "dl_alpha"`、`status = "candidate"` 注册。
 - **Rust Spanning Test 正交残差内核 (`factorlib_core.calc_spanning_test` / `Engine.spanning_test`)**：

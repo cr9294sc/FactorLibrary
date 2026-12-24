@@ -19,9 +19,9 @@
           │
           ▼
   [2. Factors] ── DSL 表达式 / Python compute(context) + 12 步后处理 + probe_factor 探针
-          │       或 GP 多岛演化自动挖掘 (scripts/run_gp.py)
+          │       或 GP 多岛演化自动挖掘 (uv run factorlib train gp)
           ▼
-  [3. Predictions] ── Purged Walk-Forward ML (scripts/run_ml.py) / DL (scripts/run_dl.py) / 外部信号 Parquet
+  [3. Predictions] ── Purged Walk-Forward ML (uv run factorlib train ml) / DL (uv run factorlib train dl) / 外部信号 Parquet
           │
           ▼  (SignalBridge 自动完成 6位代码归一 + T_close/T_exec 对齐)
   [4. Positions] ── SignalShaper → DynamicRiskGuard → BarraPortfolioOptimizer (本地 MOSEK 求解)
@@ -59,18 +59,28 @@ configs/stocks/
 
 ```bash
 # 1. 增量同步米筐 A 股原始数据到 data/raw/stocks/rq/
-.venv/bin/python scripts/download_rq_stocks.py --end-date 2026-11-10
+uv run factorlib data download-rq --end-date 2026-11-10
 
 # 2. 构建/更新米筐派生面板 data/derived/stocks/rq/
-.venv/bin/python scripts/build_panel.py --market stocks --version rq
+uv run factorlib data build-stocks-rq --version rq
 
 # 3. 构建/更新 Barra 派生面板与 risk_store -> data/derived/stocks/barra/
-.venv/bin/python scripts/build_stocks_lb_barra.py
+uv run factorlib data build-stocks-barra
+
+# 4. 校验 A 股面板
+uv run factorlib data validate --market stocks
 ```
 
 ---
 
 ## 2. Factors：编写自定义因子与静态探针检查
+
+可先用黄金因子检查定义，再用同一因子回测。运行 `uv run factorlib research stocks --help` 可查看 A 股研究套件的分步选项。
+
+```bash
+uv run factorlib factor probe --fixture Volume_Price_2_H5_2
+uv run factorlib backtest stocks --fixture Volume_Price_2_H5_2
+```
 
 平台支持 **DSL 表达式** 与 **因果 Python 函数** 双模态编写，统一经 12 步零渗漏后处理管线与 `probe_factor` 静态探针校验。
 
@@ -80,7 +90,7 @@ configs/stocks/
 
 ```bash
 # 先做毫秒级静态探针校验（检查语法、未来函数、依赖字段与预热窗口）
-.venv/bin/python scripts/run_stocks_backtest.py \
+uv run factorlib backtest stocks \
   --factor "neg(add(cs_zscore(ts_corr(close_hfq, log_amount, 20)), cs_zscore(ts_std(c2c_ret, 20))))" \
   --postprocess "baseUniMask,trdMask,dropNewStock:120,MAD:3,zScore,indNeut:sector,decay:5,rank" \
   --probe-only
@@ -137,14 +147,14 @@ def compute(context):
 校验并直接回测文件因子：
 
 ```bash
-.venv/bin/python scripts/run_stocks_backtest.py --factor-file my_rev_factor.yaml --probe-only
-.venv/bin/python scripts/run_stocks_backtest.py --factor-file my_py_factor.py --postprocess standard --mode quantile
+uv run factorlib backtest stocks --factor-file my_rev_factor.yaml --probe-only
+uv run factorlib backtest stocks --factor-file my_py_factor.py --postprocess standard --mode quantile
 ```
 
 ### 2.3 自动化显式挖掘（STGP）
 
 ```bash
-.venv/bin/python scripts/run_gp.py \
+uv run factorlib train gp \
   --market stocks \
   --config configs/stocks/gp_default.yaml \
   --population 200 --generations 10 --islands 4 --seed 42
@@ -157,7 +167,7 @@ def compute(context):
 ### 3.1 Purged Walk-Forward 机器学习合成
 
 ```bash
-.venv/bin/python scripts/run_ml.py \
+uv run factorlib train ml \
   --market stocks \
   --config configs/stocks/ml_default.yaml \
   --target-label y_idio_5 \
@@ -168,7 +178,7 @@ def compute(context):
 ### 3.2 PyTorch 1d DL Alpha 合成
 
 ```bash
-.venv/bin/python scripts/run_dl.py \
+uv run factorlib train dl \
   --market stocks \
   --arch st_attention \
   --target-label y_idio_5 \
@@ -245,31 +255,31 @@ EOF
 
 ## 5. Orders & Returns：统一运行 A 股回测
 
-全部 A 股回测统一使用独立入口 [`scripts/run_stocks_backtest.py`](../scripts/run_stocks_backtest.py)，执行域固定在 `barra`（`vwap_open_30m`），支持 CLI 参数覆盖，**无需反复修改 YAML**：
+全部 A 股回测统一使用 [`uv run factorlib backtest stocks`](../python/factorlib/cli/backtest.py)，执行域固定在 `barra`（`vwap_open_30m`），支持 CLI 参数覆盖，**无需反复修改 YAML**：
 
 ### 5.1 四大高频场景命令
 
 ```bash
 # 场景 1：单因子 DSL + Barra QP (本地 MOSEK 求解 + A 股非对称税费)
-.venv/bin/python scripts/run_stocks_backtest.py \
-  --factor "-ts_sum(c2c_ret, 5)" \
+uv run factorlib backtest stocks \
+  --factor="-ts_sum(c2c_ret, 5)" \
   --postprocess standard \
   --profile default \
   --start-date 2024-01-01 --end-date 2026-11-10
 
 # 场景 2：单因子快速分位等权基线 (仍走 SignalBridge -> barra vwap_open_30m)
-.venv/bin/python scripts/run_stocks_backtest.py \
-  --factor "-ts_sum(c2c_ret, 5)" \
+uv run factorlib backtest stocks \
+  --factor="-ts_sum(c2c_ret, 5)" \
   --postprocess standard \
   --profile quantile
 
 # 场景 3：ML / DL 样本外预测长表回测
-.venv/bin/python scripts/run_stocks_backtest.py \
+uv run factorlib backtest stocks \
   --pred runs/ml_20261121_120000/predictions.parquet \
   --profile default
 
 # 场景 4：外部宽表信号 + flat_fee 单边费率预设 (仅切换 0.003 flat 费率，需显式传入信号、对齐与日期/资金覆盖)
-.venv/bin/python scripts/run_stocks_backtest.py \
+uv run factorlib backtest stocks \
   --signal data/raw/stocks/barra/combo/signal/signal_data/shifted_signal.parquet \
   --align T_exec \
   --profile flat_fee

@@ -1,5 +1,4 @@
-#!/usr/bin/env python3
-"""FactorLibrary 商品与金融期货中低频时序 CTA 全链路实证研究套件 (scripts/run_futures_cta_research_suite.py)。
+"""FactorLibrary 商品与金融期货中低频时序 CTA 全链路实证研究套件。
 
 覆盖 Phase 2 四大核心实证实验 (严格因果, Lockbox OOS 仅作一次性只读验证):
 - F-Exp1: 券商研报 (report_composite) 逐品种查表过拟合证伪 vs 连续泛化重构 (CSCV/PBO + DSR)
@@ -22,24 +21,21 @@ from typing import Any
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "python"))
-
-from factorlib.core.backtest import BacktestResult  # noqa: E402
-from factorlib.core.config import CapitalConfig  # noqa: E402
-from factorlib.core.overfitting_audit import (  # noqa: E402
+from factorlib.core.backtest import BacktestResult
+from factorlib.core.config import CapitalConfig
+from factorlib.core.overfitting_audit import (
     analyze_parameter_sensitivity,
     compute_cscv_pbo,
     compute_dsr_from_matrix,
     run_overfitting_audit,
 )
-from factorlib.core.panel import Panel  # noqa: E402
-from factorlib.core.panel_utils import iso_str, slice_panel  # noqa: E402
-from factorlib.markets.base import CostModel  # noqa: E402
-from factorlib.markets.futures.adapter import FuturesMarketAdapter  # noqa: E402
-from factorlib.markets.futures.backtest import run_futures_backtest_pipeline  # noqa: E402
-from factorlib.markets.futures.config import BacktestConfig, ExecutionConfig  # noqa: E402
-from factorlib.markets.futures.cta_strategies import (  # noqa: E402
+from factorlib.core.panel import Panel
+from factorlib.core.panel_utils import iso_str, slice_panel
+from factorlib.markets.base import CostModel
+from factorlib.markets.futures.adapter import FuturesMarketAdapter
+from factorlib.markets.futures.backtest import run_futures_backtest_pipeline
+from factorlib.markets.futures.config import BacktestConfig, ExecutionConfig
+from factorlib.markets.futures.cta_strategies import (
     INDEX_SYMBOLS,
     BlendedFuturesCtaStrategy,
     GeneralizedMemberHoldingsStrategy,
@@ -49,21 +45,24 @@ from factorlib.markets.futures.cta_strategies import (  # noqa: E402
     apply_causal_roll_buffer,
     evaluate_strategy_causally,
 )
-from factorlib.markets.futures.optimizer import (  # noqa: E402
+from factorlib.markets.futures.optimizer import (
     _clip_futures_weights,
     _resolve_futures_tradable_mask,
     _resolve_margin_and_multiplier_mats,
 )
-from factorlib.markets.futures.profile import FuturesProfile  # noqa: E402
-from factorlib.markets.futures.risk_model import (  # noqa: E402
+from factorlib.markets.futures.profile import FuturesProfile
+from factorlib.markets.futures.risk_model import (
     FuturesRiskModel,
     compute_equal_weight_benchmark,
 )
-from factorlib.markets.profile import PanelSpec  # noqa: E402
+from factorlib.markets.profile import PanelSpec
+
+DEFAULT_OUT_DIR = Path("runs/phase2_futures_research")
+DEFAULT_REPORT_MD = Path("docs/research/futures_cta_research_report.md")
 
 
-def _load_report_strategy_cls() -> tuple[type[Any], list[str]]:
-    path = ROOT / "configs" / "futures" / "member_crowd_consist_strategy.py"
+def _load_report_strategy_cls(root: Path) -> tuple[type[Any], list[str]]:
+    path = root / "configs" / "futures" / "member_crowd_consist_strategy.py"
     spec = importlib.util.spec_from_file_location("member_crowd_consist_strategy", path)
     if spec is None or spec.loader is None:
         raise ImportError(f"无法加载策略模板 {path}")
@@ -76,10 +75,10 @@ def _load_report_strategy_cls() -> tuple[type[Any], list[str]]:
 class _ScaledFuturesAdapter(FuturesMarketAdapter):
     """用于 2x/3x 费用与滑点压力测试的适配器包装器。"""
 
-    def __init__(self, fee_mult: float = 1.0, slip_mult: float = 1.0) -> None:
+    def __init__(self, *, root: Path, fee_mult: float = 1.0, slip_mult: float = 1.0) -> None:
         super().__init__(
-            raw_dir=ROOT / "exports",
-            fees_config_path=ROOT / "configs" / "futures" / "fees.yaml",
+            raw_dir=root / "exports",
+            fees_config_path=root / "configs" / "futures" / "fees.yaml",
         )
         self.fee_mult = float(fee_mult)
         self.slip_mult = float(slip_mult)
@@ -347,10 +346,12 @@ def run_f_exp1(
     rm: FuturesRiskModel,
     adapter: FuturesMarketAdapter,
     splits: dict[str, tuple[str, str]],
+    *,
+    root: Path,
 ) -> dict[str, Any]:
-    print("\n=== [F-Exp1] 研报复现证伪 vs 连续泛化重构 ===", flush=True)
+    print("\n=== [F-Exp1] 研报复现证伪 vs 连续泛化重构 ===", file=sys.stderr, flush=True)
     t0 = time.perf_counter()
-    ReportCls, rep_14 = _load_report_strategy_cls()
+    ReportCls, rep_14 = _load_report_strategy_cls(root)
 
     base_configs: dict[str, tuple[type[Any], dict[str, Any], float, float, float, float]] = {
         "M1_report_composite": (
@@ -448,6 +449,7 @@ def run_f_exp1(
             f"  {m_name:26s} | Train SR={tr['sharpe']:+.2f} | Valid SR={va['sharpe']:+.2f} | "
             f"OOS SR={oo['sharpe']:+.2f}, AnnRet={oo['annual_return'] * 100:+.2f}%, "
             f"MDD={oo['max_drawdown'] * 100:.2f}%, TO={oo['annual_turnover']:.1f}x",
+            file=sys.stderr,
             flush=True,
         )
 
@@ -600,11 +602,13 @@ def run_f_exp1(
     print(
         f"  [Group A Report Lookup] N={mat_a.shape[1]}, PBO={cscv_a.pbo * 100:.1f}%, "
         f"DSR(M1)={dsr_a.dsr * 100:.1f}%, IS->OOS slope={cscv_a.is_oos_slope:.3f}",
+        file=sys.stderr,
         flush=True,
     )
     print(
         f"  [Group B Gen Continuous] N={mat_b.shape[1]}, PBO={cscv_b.pbo * 100:.1f}%, "
         f"DSR(M4)={dsr_b.dsr * 100:.1f}%, plateau_ratio={sens_b.plateau_ratio:.3f}",
+        file=sys.stderr,
         flush=True,
     )
 
@@ -636,7 +640,9 @@ def run_f_exp2(
     w_m4: np.ndarray,
     r_m4_oos: np.ndarray,
 ) -> dict[str, Any]:
-    print("\n=== [F-Exp2] 多周期趋势 CTA + 增量过滤与低相关融合消融 ===", flush=True)
+    print(
+        "\n=== [F-Exp2] 多周期趋势 CTA + 增量过滤与低相关融合消融 ===", file=sys.stderr, flush=True
+    )
     t0 = time.perf_counter()
 
     # 严格在 Valid (2019-2021) 上选择 trend_weight ∈ {0.55, 0.70, 0.80}，OOS 完全不可见
@@ -668,6 +674,7 @@ def run_f_exp2(
     best_mw = round(1.0 - best_tw, 2)
     print(
         f"  [Valid 选参] trend_weight candidates={cand_tw} -> selected={best_tw:.2f}/{best_mw:.2f}",
+        file=sys.stderr,
         flush=True,
     )
 
@@ -793,6 +800,7 @@ def run_f_exp2(
             f"OOS SR={oo['sharpe']:+.2f}, Calmar={oo['calmar']:.2f}, "
             f"AnnRet={oo['annual_return'] * 100:+.2f}%, MDD={oo['max_drawdown'] * 100:.2f}%, "
             f"TO={oo['annual_turnover']:.1f}x",
+            file=sys.stderr,
             flush=True,
         )
 
@@ -839,8 +847,12 @@ def run_f_exp3(
     splits: dict[str, tuple[str, str]],
     w_c5_nobuf: np.ndarray,
     w_c5_buf: np.ndarray,
+    *,
+    root: Path,
 ) -> dict[str, Any]:
-    print("\n=== [F-Exp3] 实盘摩擦与虚假夏普审计 (OOS 2022–2026.08) ===", flush=True)
+    print(
+        "\n=== [F-Exp3] 实盘摩擦与虚假夏普审计 (OOS 2022–2026.08) ===", file=sys.stderr, flush=True
+    )
     t0 = time.perf_counter()
     s_d, e_d = splits["oos"]
     p_oos, w_nb, _ = slice_panel(panel, w_c5_nobuf, s_d, e_d)
@@ -849,9 +861,9 @@ def run_f_exp3(
 
     p_naive = _make_naive_panel(p_oos)
     adp_1x = adapter
-    adp_zeroslip = _ScaledFuturesAdapter(fee_mult=1.0, slip_mult=0.0)
-    adp_2x = _ScaledFuturesAdapter(fee_mult=2.0, slip_mult=2.0)
-    adp_3x = _ScaledFuturesAdapter(fee_mult=3.0, slip_mult=3.0)
+    adp_zeroslip = _ScaledFuturesAdapter(root=root, fee_mult=1.0, slip_mult=0.0)
+    adp_2x = _ScaledFuturesAdapter(root=root, fee_mult=2.0, slip_mult=2.0)
+    adp_3x = _ScaledFuturesAdapter(root=root, fee_mult=3.0, slip_mult=3.0)
 
     configs: list[tuple[str, Panel, np.ndarray, ExecutionConfig, FuturesMarketAdapter]] = [
         (
@@ -946,6 +958,7 @@ def run_f_exp3(
             f"  {name:26s} | SR={s['sharpe']:+.3f} | AnnRet={s['annual_return'] * 100:+.2f}% | "
             f"MDD={s['max_drawdown'] * 100:.2f}% | TO={s['annual_turnover']:.1f}x | "
             f"CostDrag={s['cost_drag_ann'] * 100:.2f}% | Blocked={s['blocked_orders']}",
+            file=sys.stderr,
             flush=True,
         )
 
@@ -960,6 +973,7 @@ def run_f_exp3(
     print(
         f"  [Friction Audit] Fake Sharpe Gap (E1 - E3) = {sharpe_gap_naive_vs_strict:+.3f} | "
         f"Roll Buffer Recovery (E4 - E3) = {buffer_sharpe_recovery:+.3f}",
+        file=sys.stderr,
         flush=True,
     )
     return {
@@ -980,7 +994,11 @@ def run_f_exp4(
     valid_tw: float,
     valid_mw: float,
 ) -> dict[str, Any]:
-    print("\n=== [F-Exp4] 14 因子风险归因、保证金审计与全参数高原审计 ===", flush=True)
+    print(
+        "\n=== [F-Exp4] 14 因子风险归因、保证金审计与全参数高原审计 ===",
+        file=sys.stderr,
+        flush=True,
+    )
     t0 = time.perf_counter()
     s_d, e_d = splits["oos"]
     p_oos, _, keep_oos = slice_panel(panel, None, s_d, e_d)
@@ -1041,6 +1059,7 @@ def run_f_exp4(
             f"Styles={s['cum_styles_total'] * 100:+.2f}% | Sectors={s['cum_sectors_total'] * 100:+.2f}% | "
             f"IdioAlpha={s['cum_idio_alpha'] * 100:+.2f}% | Cost={(s['cum_fee_drag'] + s['cum_slippage_drag']) * 100:.2f}% | "
             f"Err={closure_err:.2e}",
+            file=sys.stderr,
             flush=True,
         )
 
@@ -1291,7 +1310,7 @@ def _write_research_report(summary: dict[str, Any], report_path: Path) -> None:
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def parse_args(args: list[str] | None = None) -> argparse.Namespace:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="FactorLibrary Phase 2 商品期货中低频时序 CTA 全链路实证研究套件",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
@@ -1299,13 +1318,13 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--out-dir",
         type=Path,
-        default=ROOT / "runs" / "phase2_futures_research",
+        default=DEFAULT_OUT_DIR,
         help="实验输出目录",
     )
     parser.add_argument(
         "--report-md",
         type=Path,
-        default=ROOT / "docs" / "research" / "futures_cta_research_report.md",
+        default=DEFAULT_REPORT_MD,
         help="研究报告 Markdown 输出路径",
     )
     parser.add_argument(
@@ -1315,27 +1334,42 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
         choices=["all", "f_exp3"],
         help="运行步骤 (all 全量四实验 | f_exp3 仅刷新实盘摩擦审计与报告)",
     )
-    return parser.parse_args(args)
+    return parser
 
 
-def main(cli_args: list[str] | None = None) -> int:
-    args = parse_args(cli_args)
+def run_futures_research_suite(
+    *,
+    root: Path | None = None,
+    out_dir: Path = DEFAULT_OUT_DIR,
+    report_md: Path = DEFAULT_REPORT_MD,
+    step: str = "all",
+) -> dict[str, Any]:
+    """运行 CTA 实验或仅刷新摩擦审计，返回完整报告摘要。"""
+    if step not in ("all", "f_exp3"):
+        raise ValueError(f"未知期货研究步骤 {step!r}")
+    root = (root or Path.cwd()).resolve()
+    out_dir = root / out_dir
+    report_md = root / report_md
+    summary_path = out_dir / "summary.json"
+    if step == "f_exp3" and not summary_path.exists():
+        raise FileNotFoundError(f"--step f_exp3 需要已存在的 {summary_path}")
     t_all = time.perf_counter()
 
-    prof = FuturesProfile(root=ROOT)
-    print("[Init] 加载期货 v2 面板 + member_crowd_consist 扩展包...", flush=True)
+    prof = FuturesProfile(root=root)
+    print("[Init] 加载期货 v2 面板 + member_crowd_consist 扩展包...", file=sys.stderr, flush=True)
     panel = prof.load_panel(
         PanelSpec(version="v2", load_labels=False, extensions=["member_crowd_consist"])
     )
     print(
         f"  -> shape={panel.shape}, range={panel.dates[0]}..{panel.dates[-1]}",
+        file=sys.stderr,
         flush=True,
     )
-    print("[Init] 严格因果拟合期货 14 因子风险模型...", flush=True)
+    print("[Init] 严格因果拟合期货 14 因子风险模型...", file=sys.stderr, flush=True)
     rm = FuturesRiskModel.fit(panel, exec_clock="day_open_30m")
     adapter = FuturesMarketAdapter(
-        raw_dir=ROOT / "exports",
-        fees_config_path=ROOT / "configs" / "futures" / "fees.yaml",
+        raw_dir=root / "exports",
+        fees_config_path=root / "configs" / "futures" / "fees.yaml",
     )
 
     splits = {
@@ -1343,13 +1377,8 @@ def main(cli_args: list[str] | None = None) -> int:
         "valid": ("2019-01-02", "2021-12-31"),
         "oos": ("2022-01-04", "2026-08-31"),
     }
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    summary_path = out_dir / "summary.json"
 
-    if args.step == "f_exp3":
-        if not summary_path.exists():
-            raise FileNotFoundError(f"--step f_exp3 需要已存在的 {summary_path}")
+    if step == "f_exp3":
         summary_payload = json.loads(summary_path.read_text(encoding="utf-8"))
         sel = summary_payload["f_exp2"]["valid_selection"]
         w_nb = evaluate_strategy_causally(
@@ -1382,18 +1411,18 @@ def main(cli_args: list[str] | None = None) -> int:
             roll_buffer_mult=2.5,
             max_gross_leverage=2.0,
         )
-        summary_payload["f_exp3"] = run_f_exp3(panel, adapter, splits, w_nb, w_buf)
+        summary_payload["f_exp3"] = run_f_exp3(panel, adapter, splits, w_nb, w_buf, root=root)
         summary_path.write_text(
             json.dumps(summary_payload, indent=2, ensure_ascii=False), encoding="utf-8"
         )
-        _write_research_report(summary_payload, Path(args.report_md))
-        print(f"\n[Done] F-Exp3 刷新完成! 报告: {args.report_md}", flush=True)
-        return 0
+        _write_research_report(summary_payload, report_md)
+        print(f"\n[Done] F-Exp3 刷新完成! 报告: {report_md}", file=sys.stderr, flush=True)
+        return summary_payload
 
-    res_e1 = run_f_exp1(panel, rm, adapter, splits)
+    res_e1 = run_f_exp1(panel, rm, adapter, splits, root=root)
     res_e2 = run_f_exp2(panel, rm, adapter, splits, res_e1["weights_m4"], res_e1["oos_returns_m4"])
     res_e3 = run_f_exp3(
-        panel, adapter, splits, res_e2["weights_c5_nobuf"], res_e2["weights_c5_buf"]
+        panel, adapter, splits, res_e2["weights_c5_nobuf"], res_e2["weights_c5_buf"], root=root
     )
     res_e4 = run_f_exp4(
         panel,
@@ -1405,7 +1434,7 @@ def main(cli_args: list[str] | None = None) -> int:
             "M4_generalized_continuous": res_e1["weights_m4"],
             "C5_Final_VolTarget_LW": res_e2["weights_c5_buf"],
         },
-        Path(args.out_dir),
+        out_dir,
         float(res_e2["valid_selection"]["selected_trend_weight"]),
         float(res_e2["valid_selection"]["selected_member_weight"]),
     )
@@ -1422,19 +1451,21 @@ def main(cli_args: list[str] | None = None) -> int:
         "f_exp3": res_e3,
         "f_exp4": res_e4,
     }
-    out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "summary.json").write_text(
+    summary_path.write_text(
         json.dumps(summary_payload, indent=2, ensure_ascii=False), encoding="utf-8"
     )
-    _write_research_report(summary_payload, Path(args.report_md))
+    _write_research_report(summary_payload, report_md)
     print(
         f"\n[Done] 全部 F-Exp1~4 完成 ({summary_payload['total_elapsed_seconds']}s)! "
-        f"报告: {args.report_md}",
+        f"报告: {report_md}",
+        file=sys.stderr,
         flush=True,
     )
+    return summary_payload
+
+
+def run_futures_suite_cli(argv: list[str] | None = None, *, root: Path | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    run_futures_research_suite(root=root, **vars(args))
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

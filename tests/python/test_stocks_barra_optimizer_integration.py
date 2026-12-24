@@ -457,16 +457,22 @@ def test_constituent_file_alignment(tmp_path: Path, date: str, symbol: str, weig
 
 
 def test_backtest_cli_precedence_and_cash_validation() -> None:
-    from scripts.run_stocks_backtest import main, parse_args, resolve_backtest_config
+    from factorlib.cli.backtest import (
+        parse_stocks_backtest_args,
+        resolve_stocks_backtest_config,
+        run_stocks_backtest_cli,
+    )
 
-    quantile, _ = resolve_backtest_config(parse_args(["--profile", "quantile"]), ROOT)
+    quantile, _ = resolve_stocks_backtest_config(
+        parse_stocks_backtest_args(["--profile", "quantile"]), ROOT
+    )
     assert quantile.portfolio.mode == "quantile"
-    override, _ = resolve_backtest_config(
-        parse_args(["--profile", "quantile", "--mode", "barra_qp"]), ROOT
+    override, _ = resolve_stocks_backtest_config(
+        parse_stocks_backtest_args(["--profile", "quantile", "--mode", "barra_qp"]), ROOT
     )
     assert override.portfolio.mode == "barra_qp"
-    flat, fees = resolve_backtest_config(
-        parse_args(
+    flat, fees = resolve_stocks_backtest_config(
+        parse_stocks_backtest_args(
             [
                 "--profile",
                 "flat_fee",
@@ -492,11 +498,11 @@ def test_backtest_cli_precedence_and_cash_validation() -> None:
     assert str(flat.start_date) == "2024-01-02"
     for flag in ("--reserve-cash", "--invest-ratio"):
         with pytest.raises(ConfigError, match="cash_buffer_max"):
-            resolve_backtest_config(parse_args([flag, "0.97"]), ROOT)
+            resolve_stocks_backtest_config(parse_stocks_backtest_args([flag, "0.97"]), ROOT)
     with pytest.raises(ConfigError, match="benchmark_weights_path"):
-        main(["--synthetic"], ROOT)
+        run_stocks_backtest_cli(parse_stocks_backtest_args(["--synthetic"]), ROOT)
     with pytest.raises(SystemExit):
-        parse_args(["--profile", "factorsim_match"])
+        parse_stocks_backtest_args(["--profile", "factorsim_match"])
 
 
 def test_ledger_weights_preserve_actual_cash() -> None:

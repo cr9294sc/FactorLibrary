@@ -5,13 +5,12 @@
 2. 4 大 PyTorch 模型族（`gated_mlp`、`gru`、`tcn`、`st_attention` 含大截面市场原型路由分支）前向与反向可用；
 3. 负控制（纯随机噪声 OOS ICIR 接近 0，无虚假信号）与正控制（泄露探测）；
 4. 同 `recipe_id` + 同 `seed` 两次运行 OOS 矩阵逐位完全一致（Bit-Identical Determinism）；
-5. `1m` 扩展包挂载特征直通 DL Dataset + `scripts/run_dl.py --recipe` 端到端闭环 + 三关正交审计与同族 DL 变体去重；
+5. `1m` 扩展包挂载特征直通 DL Dataset + `factorlib train dl --recipe` 端到端闭环 + 三关正交审计与同族 DL 变体去重；
 6. 底座只读面板视图不被改写且不产生 PyTorch non-writable 警告。
 """
 
 from __future__ import annotations
 
-import argparse
 import warnings
 from dataclasses import replace
 from pathlib import Path
@@ -316,7 +315,7 @@ def test_dl_noise_negative_control_and_determinism() -> None:
 
 def test_dl_alpha_end_to_end_with_extension_and_three_gate_audit(tmp_path: Path) -> None:
     """验证 CLI --recipe 挂载 1m 扩展包跑通 PyTorch DL 闭环，并在 SQLite 执行三关准入与同族去重。"""
-    import scripts.run_dl as run_dl_mod
+    from factorlib.cli import train
 
     db_path = tmp_path / "factors.sqlite"
     runs_dir = tmp_path / "runs"
@@ -423,24 +422,26 @@ def test_dl_alpha_end_to_end_with_extension_and_three_gate_audit(tmp_path: Path)
         },
     )
 
-    args = argparse.Namespace(
-        recipe=rcp.recipe_id,
-        market="futures",
-        panel=panel_dir,
-        db=db_path,
-        runs_dir=runs_dir,
-        run_id="dl_e2e_test_1",
-        arch=None,
-        seq_len=None,
-        epochs=None,
-        n_folds=None,
-        n_seeds=None,
-        device="cpu",
-        audit=True,
-        synthetic=False,
-        log_level="INFO",
+    args = train.parse_dl_args(
+        [
+            "--recipe",
+            rcp.recipe_id,
+            "--market",
+            "futures",
+            "--panel",
+            str(panel_dir),
+            "--db",
+            str(db_path),
+            "--runs-dir",
+            str(runs_dir),
+            "--run-id",
+            "dl_e2e_test_1",
+            "--device",
+            "cpu",
+            "--audit",
+        ]
     )
-    code = run_dl_mod.run_dl_cli(args, root_dir=tmp_path)
+    code = train.run_dl_cli(args, root_dir=tmp_path)
     assert code == 0
 
     cands = registry.list_factors(status="candidate", market="futures")

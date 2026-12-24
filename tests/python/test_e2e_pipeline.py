@@ -3,7 +3,7 @@
 严格遵循白皮书第 16.2 节三层自动化测试验证金字塔顶层规范：
 1. 验证从面板加载 -> 种子因子注册 -> GP 批量挖掘 -> ML 多因子合成 -> 风险平价组合优化 -> Rust 期货实盘状态机回测 -> 交互式 HTML 诊断报告的全流程串通；
 2. 验证逐日盯市守恒定律：E_d - E_{d-1} == net_pnl_d；
-3. 验证命令行 CLI 工具 (scripts/run_pipeline.py) 可行性与产出完备性；
+3. 验证命令行 CLI 工具 (factorlib train pipeline) 可行性与产出完备性；
 4. 验证 SQLite 实验追踪与因子库无缝联动。
 """
 
@@ -16,8 +16,7 @@ from pathlib import Path
 
 import pytest
 from factorlib.core.backtest import BacktestResult
-
-from scripts.run_pipeline import run_pipeline
+from factorlib.research.pipeline import run_pipeline
 
 
 @pytest.fixture
@@ -132,14 +131,16 @@ def test_e2e_pipeline_with_gp_discovery(panel_dir: Path, tmp_path: Path) -> None
     assert "gp_admitted_count" in meta
 
 
-def test_e2e_pipeline_cli_invocation(panel_dir: Path, tmp_path: Path) -> None:
-    """测试命令行 CLI 工具 (scripts/run_pipeline.py) 端到端真实子进程执行。"""
+def test_e2e_pipeline_cli_invocation(tmp_path: Path) -> None:
+    """测试命令行 CLI 工具 (factorlib train pipeline) 端到端真实子进程执行。"""
     cli_out_dir = tmp_path / "cli_pipeline_run"
     cmd = [
-        sys.executable,
-        "scripts/run_pipeline.py",
-        "--panel-dir",
-        str(panel_dir),
+        Path(sys.executable).with_name("factorlib"),
+        "train",
+        "pipeline",
+        "--synthetic",
+        "--db",
+        str(tmp_path / "factors.sqlite"),
         "--factor",
         "ts_zscore(close, 20)",
         "--output-dir",

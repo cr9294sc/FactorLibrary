@@ -2,7 +2,7 @@
 
 > 本文保留旧方案的实测证据和局限，章节中的“蓝图”指当时的研究设想。现行范围、工单和准入标准见 [v3.1 执行计划](../quantenv_factorlibrary_fusion_blueprint.md)。2017–2024 匿名结果受上游筛选偏差影响，仅作相对对照。
 > 审计方式：读源码（`panel.py` / `registry.py` / `optimizer.py` / `ml/dataset.py` / `dl/dataset.py` / `gp/engine.py`）加 5 个实测探针。
-> [探针脚本](../scripts/probes/) 可在 `455aa4c` 查阅。数据和产物分别位于本地 `data/derived/probes/` 与 `runs/probes/`，未纳入 Git。
+> 历史探针和旧股票回测脚本可在删除前最后提交 `e55a9c9` 或原始基线 `455aa4c` 查阅。正式回测已切换至 `uv run factorlib backtest stocks`。数据和产物分别位于本地 `data/derived/probes/` 与 `runs/probes/`，未纳入 Git。
 > 机器：RTX 4070 SUPER 12GB、23GB RAM、10 核。
 
 ---
@@ -25,7 +25,7 @@
 
 ## 1. 实测证据
 
-### 1.1 `anon400` 的选择偏差（探针 1，[probe1_selection_bias.py](../scripts/probes/probe1_selection_bias.py)）
+### 1.1 `anon400` 的选择偏差（探针 1，`probe1_selection_bias.py`）
 
 逐日截面 RankIC，按 2017–21（A 段）、2022（B 段）、2023–24（C 段）分组：
 
@@ -46,7 +46,7 @@
 - 蓝图把 2017–21 当训练集、2022–24 当干净样本外，这个设计的前提不成立。
 - 匿名特征截至 2024-12-31。2025 年起只能对显式白盒公式做历史留出检验。
 
-### 1.2 因子很慢，没有"快慢双轨"（探针 5，[probe5_ic_lag.py](../scripts/probes/probe5_ic_lag.py)）
+### 1.2 因子很慢，没有"快慢双轨"（探针 5，`probe5_ic_lag.py`）
 
 **(a) 400 单因子的 sign·RankIC 滞后曲线**（k=0 为次日标签，全样本，仅描述）
 
@@ -86,7 +86,7 @@
 - 蓝图 Exp3 的核心设计是"快信号择时 + 慢信号锚定底仓的真双期 QP"。这个设计的信息前提（快慢信号有显著差异）没有数据支撑。
 - 蓝图 Exp3 对照组使用的"启发式 `persistence=0.35`"，本身也被误读了（见 2.2）。
 
-### 1.3 非线性模型的真实增益（探针 3，[probe3_models.py](../scripts/probes/probe3_models.py)）
+### 1.3 非线性模型的真实增益（探针 3，`probe3_models.py`）
 
 条件：同特征（400 因子）、同切分（train 2017–21，purge 2 日，val 2022，test 2023–24）、同目标（逐日 rank-gauss 标签）。所有模型都只用 train 拟合，test 预测不含 val 重拟合。
 
@@ -154,7 +154,7 @@
 - `DEFAULT_AUX_BACKTEST_FIELDS`（`panel.py:34-76`）写死了期货字段，`sym6` 只适用于股票。"期货零破坏"没有对应的测试面。
 - 蓝图要做"Panel 与 FeatureLake 同时重写"，实际上只需要一个独立的 float32 memmap 加日索引，完全不碰 `Panel`（见第 4 节）。
 
-### 2.2 `optimizer.py`（[optimizer.py](../python/factorlib/markets/stocks/optimizer.py)）
+### 2.2 `optimizer.py`（历史版本 `455aa4c:python/factorlib/markets/stocks/optimizer.py`）
 
 - 第二期 `w2` 的目标是 `discount·(forecast·w2 − turnover_penalty·‖w2−w‖₁)`（`:1049-1077`）。
 - 它只在 `horizon_mode and risk_aversion==0 and forecast is not None` 时启用（`:811-813`）。双期模式与 Barra 风险项互斥，蓝图要的"双期 Barra QP"需要重写模型。
@@ -169,7 +169,7 @@
 - 便宜做法：把教师矩阵注册为 `label`，直接复用 IC 评估。
 - 即便如此，教师因子很可能来自分钟线或另类数据，用日频 `rq` 字段很难复现；而且探针 1 说明教师本身可能带污染，蒸馏的保真度没有验证意义。
 
-### 2.4 `registry.py`（[registry.py](../python/factorlib/core/registry.py)）
+### 2.4 `registry.py`（历史版本 `455aa4c:python/factorlib/core/registry.py`）
 
 - `source` 与 `factor_type` 是 SQL `CHECK` 约束（`:331`、`:341`）。新增 `precomputed`/`distilled` 要重建表并升级 `SCHEMA_VERSION`。
 - 预计算因子没有 `canon_expr`/`canon_hash`（均为 NOT NULL），只能塞伪表达式。更合适的是 sidecar 表。
@@ -240,7 +240,7 @@
 - 分年度（flat，对齐后）：2023 年超额 10.0%、IR 2.25；2024 年超额 7.1%、IR 0.86。
 - 已确认的调用链：[ares_bridge.py:362](../python/factorlib/markets/stocks/ares_bridge.py#L362) 构造 `bench_fwd_close_1[:-2] = b[2:]/b[1:-1] − 1`，第 t 行放的是 t+2 日收益；[ares_bridge.py:665](../python/factorlib/markets/stocks/ares_bridge.py#L665) 又把它同时当作 `bench_ret`；[backtest.py:137-138](../python/factorlib/markets/stocks/backtest.py#L137) 直接取同一行使用。
 - v3.1 复核确认 [Rust 撮合](../rust/factorlib_core/src/backtest/stocks.rs#L501) 直接使用当日 `bench[d]`。传入远期基准会使超额收益错位。
-- 影响：蓝图的"六阶损耗漏斗"和"多产线超额"都依赖这个口径，需要先修再用。校验脚本是 [probe4_true_excess.py](../scripts/probes/probe4_true_excess.py)。
+- 影响：蓝图的"六阶损耗漏斗"和"多产线超额"都依赖这个口径，需要先修再用。校验脚本是 `probe4_true_excess.py`。
 
 ### 3.6 DSR / PBO 的试验数无法确定
 
@@ -290,20 +290,33 @@
 | 缺基准时，绝对收益和 Sharpe 被作为超额指标返回 | [Rust 汇总](../rust/factorlib_core/src/backtest/stocks.rs#L579) | 1A 明确绝对模式和缺失处理 |
 | 同一合成序列按 252 日年化得到 Rust −7.6271、Python −5.6343 | [Python 复利计算](../python/factorlib/core/evaluate.py#L420) 与 [Rust 统计](../rust/factorlib_core/src/backtest/stocks.rs#L541) | 1A 统一 IR 分子和统计区间 |
 | 12 只股票固定排序，改空第 3 日最高分股票的未来收益，第 3、4 日 Top 换手从 0 变为 25% | [分组前过滤收益](../rust/factorlib_core/src/metrics/quantile.rs#L106) | 1A 先分组，后做事后收益统计 |
-| 40 只股票的 CLARABEL 单期测试中，turnover_penalty 从 0.0015 调到 1，最大权重变化为 0。将买卖系数缩至四分之一，换手约从 40% 上升到 50% | [目标函数](../python/factorlib/markets/stocks/optimizer.py#L1035) | 1B 验证参数传递和实际解 |
-| 上一期目标直接进入下一日求解，权重路径和线程字段在配置转换后缺失 | [优化器](../python/factorlib/markets/stocks/optimizer.py#L1602)、[配置转换](../python/factorlib/markets/stocks/optimizer.py#L1420) | 1B 与 3B 分别处理 |
+| 40 只股票的 CLARABEL 单期测试中，turnover_penalty 从 0.0015 调到 1，最大权重变化为 0。将买卖系数缩至四分之一，换手约从 40% 上升到 50% | 目标函数（`455aa4c:optimizer.py:1035`） | 1B 验证参数传递和实际解 |
+| 上一期目标直接进入下一日求解，权重路径和线程字段在配置转换后缺失 | 优化器（`455aa4c:optimizer.py:1602`）、配置转换（`455aa4c:optimizer.py:1420`） | 1B 与 3B 分别处理 |
 ## 6. 附录：探针清单与局限
 
 ### 6.1 脚本与复现
 
 | 探针 | 脚本 | 产出 | 备注 |
 |---|---|---|---|
-| 公共工具 | [common.py](../scripts/probes/common.py) | `data/derived/probes/anon400_f32.npy` | float32 立方体 `(400, 1943, 5642)` |
-| 探针 1 | [probe1_selection_bias.py](../scripts/probes/probe1_selection_bias.py) | `runs/probes/probe1_ic.npz` | GPU，约 32 秒 |
-| Ridge 信号 | [ridge_signal.py](../scripts/probes/ridge_signal.py) | `data/derived/probes/ridge_signal.parquet` | 2017–22 训练，只输出 2023–24 |
-| 探针 4 | `scripts/run_stocks_backtest.py` + [probe4_summary.py](../scripts/probes/probe4_summary.py)、[probe4_true_excess.py](../scripts/probes/probe4_true_excess.py) | `runs/probes/p4_*` | 四组回测约 10 分钟 |
-| 探针 5 | [probe5_ic_lag.py](../scripts/probes/probe5_ic_lag.py) | 控制台输出 | 约 2 分 43 秒 |
-| 探针 3 | [probe3_models.py](../scripts/probes/probe3_models.py) | `runs/probes/probe3_results.npy` | 约 4 分 52 秒 |
+| 公共工具 | `common.py` | `data/derived/probes/anon400_f32.npy` | float32 立方体 `(400, 1943, 5642)` |
+| 探针 1 | `probe1_selection_bias.py` | `runs/probes/probe1_ic.npz` | GPU，约 32 秒 |
+| Ridge 信号 | `ridge_signal.py` | `data/derived/probes/ridge_signal.parquet` | 2017–22 训练，只输出 2023–24 |
+| 探针 4 | 历史股票回测入口 + `probe4_summary.py`、`probe4_true_excess.py` | `runs/probes/p4_*` | 四组回测约 10 分钟 |
+| 探针 5 | `probe5_ic_lag.py` | 控制台输出 | 约 2 分 43 秒 |
+| 探针 3 | `probe3_models.py` | `runs/probes/probe3_results.npy` | 约 4 分 52 秒 |
+
+#### 历史复现参数
+
+用 `git show e55a9c9:scripts/probes/common.py` 查阅公共工具，替换文件名即可查看表中其他探针。旧回测入口可用 `git show e55a9c9:scripts/run_stocks_backtest.py` 查阅。复现实测需使用当时的本地数据和配置。
+
+- **公共工具**从 `QuantENV/final_project/project_data` 读取标签和 factor001–400，按标签日期和股票轴排列，8 线程写入 float32 立方体，非有限值置 NaN。先生成立方体、`label_f32.npy` 和 `axes.npz`，后续探针只读映射立方体。
+- **探针 1** 在 GPU 上每批处理 40 日，逐日计算 Pearson IC 和 RankIC，配对有效数不足 30 记为 NaN。A/B/C 分别为 2017–21、2022、2023–24，按 A 段定向并选绝对均值最高的 50 个因子，检查绝对 t 值超过 3 的占比。逐年描述另用全样本符号。
+- **Ridge 信号**用 2017–21 训练，2022 按平均 RankIC 选 λ（1e4、1e5、1e6、1e7、3e7、1e8、3e8、1e9），合并至 2022 年末重拟合，两次拟合均剔除末 2 个交易日。每日有效标签至少 30 个时做秩正态变换 `ndtri((rank+0.5)/n)`，秩从 0 起。特征缺失补零，按 20 日分块用 float64 累加法方程。2023–24 的 T_close 预测只要求特征覆盖率 ≥50%，不按标签筛选。
+- **探针 3** 沿用上述切分和 2 日隔离，仅用训练段拟合。Ridge 使用全部有效标签行，λ 候选为 1e5、1e6、3e6、1e7、3e7、1e8。MLP 和 LightGBM 的训练行要求特征覆盖率 ≥50% 且标签有效。NumPy 共用 `default_rng(0)`，依次抽取 60% 训练行、为三组 MLP 打乱交易日、从这批行再抽 67% 给 LightGBM。
+  - MLP 每组设 PyTorch 种子 0，宽度 512，2 个残差块，dropout 0.1。AdamW 学习率 5e-4、权重衰减 1e-4、梯度范数上限 1，每批 8 日，共 14 轮。依次比较秩正态标签 MSE、秩正态标签负日均 Pearson IC、截断至 ±0.11 的原始标签负日均 Pearson IC，按验证集秩正态标签 IC 选轮次。
+  - LightGBM 回归种子 0，10 线程，学习率 0.05，127 叶，每叶至少 3000 行，63 箱，特征采样 0.5，每轮行采样 0.7，L2 为 10，最多 800 轮，早停耐心 60 轮。
+- **探针 4** 用 2023–24 Ridge 信号、1000 万初始资金，交叉比较分位等权与 Barra QP、单边 0.003 与非对称费率。`probe4_summary.py` 汇总各组 daily_equity.csv，按 252 日年化，毛损益和费用以首日权益为分母。`probe4_true_excess.py` 默认校验 barra_qp_flat 和 barra_qp_asymmetric，按交易日对齐 000905.SH 收盘收益，检查同期和前后各一日相关性，分年度及全期计算超额与 IR。
+- **探针 5** 对 2017–24 全部 400 因子每批处理 25 日，按 k=0 的符号统计 k=0…10 的 RankIC（0 对应次日），快慢阈值分别为 IC1/IC0 < 0.5 和 IC4/IC0 > 0.5。沿用 Ridge 切分与重拟合流程，两次均隔离 6 日，λ 候选为 1e5、1e6、1e7、3e7、1e8、1e9。比较 1 日与 5 日模型的样本外滞后曲线、截面秩相关，以及两者和 5 日信号对 1 日信号逐日回归残差在次日、第 1–5 日、第 2–5 日上的 IC 与 ICIR。多日标签直接求和，任一日缺失则置空。
 
 ### 6.2 局限
 

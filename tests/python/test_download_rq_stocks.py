@@ -6,8 +6,7 @@ from datetime import date
 from pathlib import Path
 
 import polars as pl
-
-from scripts.download_rq_stocks import (
+from factorlib.markets.stocks.download_rq import (
     StateStore,
     _active_stocks_in_range,
     _month_anchor_dates,

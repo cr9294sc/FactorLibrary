@@ -2,7 +2,7 @@
 
 > 本文档为中文主手册精简镜像。最新完整版请参阅 [README.md](README.md)。
 
-> [QuantENV × FactorLibrary v3.1 执行计划](quantenv_factorlibrary_fusion_blueprint.md) 记录待实施的重构。当前使用 Python 包和脚本。A 股自动基准、分组掩码与持仓反馈有已知限制，见[审计记录](docs/quantenv_fusion_blueprint_audit.md)。
+> [QuantENV × FactorLibrary v3.1 执行计划](quantenv_factorlibrary_fusion_blueprint.md) 记录待实施的重构。当前使用 Python 包和六域 CLI。A 股自动基准、分组掩码与持仓反馈有已知限制，见[审计记录](docs/quantenv_fusion_blueprint_audit.md)。
 
 <div align="center">
 
@@ -31,7 +31,7 @@
   - [2. 提交前门禁快速验证](#2-提交前门禁快速验证)
 - [数据管理与面板构建](#数据管理与面板构建)
 - [端到端一键流水线 (CLI)](#端到端一键流水线-cli)
-- [分模块生产级 CLI 脚本指南](#分模块生产级-cli-脚本指南)
+- [六域 CLI 使用指南](#六域-cli-使用指南)
 - [Python SDK 核心编程范式](#python-sdk-核心编程范式)
 - [68 项高性能算子速查表](#68-项高性能算子速查表)
 - [严密防未来函数与交易语义规范](#严密防未来函数与交易语义规范)
@@ -171,30 +171,44 @@ bash scripts/verify.sh --all
 
 ---
 
-## 分模块生产级 CLI 脚本指南
+## 六域 CLI 使用指南
+
+[六域 CLI](python/factorlib/cli/) 提供统一入口，[研究模块](python/factorlib/research/) 负责跨市场研究编排。`scripts/` 仅保留 `verify.sh`。完整命令见 [API 手册](docs/api_reference.md#4-六域-cli)。
+
+```bash
+# 期货原始数据审计、构建与校验
+uv run factorlib data audit --quick
+uv run factorlib data build-futures --quick
+uv run factorlib data validate --market futures
+
+# 查看过拟合审计与分市场研究参数
+uv run factorlib audit overfitting --help
+uv run factorlib research stocks --help
+uv run factorlib research futures --help
+```
 
 ```bash
 # 1. 种子因子评估入库
-python scripts/init_seed_factors.py --panel data/derived/futures/v1 --db data/registry/factors.sqlite
+uv run factorlib factor init-seeds --panel data/derived/futures/v1 --db data/registry/factors.sqlite
 
 # 2. 强类型遗传规划独立挖掘 (支持 --recipe <id>)
-python scripts/run_gp.py --market futures --population 500 --generations 30 --islands 4 --seed 42
+uv run factorlib train gp --market futures --population 500 --generations 30 --islands 4 --seed 42
 
 # 3. PyTorch 1d 深度学习因子滚动训练 (支持 --recipe <id>)
-python scripts/run_dl.py --market futures --model gru --seq-len 20 --hidden-dim 32 --epochs 12 --n-seeds 3
+uv run factorlib train dl --market futures --arch gru --seq-len 20 --epochs 12 --n-seeds 3
 
 # 4. Purged Walk-Forward 机器学习独立合成 (支持 --recipe <id>)
-python scripts/run_ml.py --market futures --start-year 2018 --end-year 2026 --purge-window 5
+uv run factorlib train ml --market futures --start-year 2018 --end-year 2026 --purge-window 5
 
 # 5. 期货实盘向量化回测
-python scripts/run_backtest.py --factor "ts_zscore(close, 20)"
+uv run factorlib backtest futures --factor "ts_zscore(close, 20)"
 
 # 6. 代码质量认证门禁
 bash scripts/verify.sh --all
 
-# 7. A 股历史单/多因子回测与 FactorLab MCP 对账
-python scripts/backtest_volume_price_factor.py --execution-simulation
-python scripts/backtest_multi_factors.py --execution-simulation
+# 7. A 股黄金因子静态探针与回测
+uv run factorlib factor probe --fixture Volume_Price_2_H5_2
+uv run factorlib backtest stocks --fixture Volume_Price_2_H5_2
 ```
 
 ---

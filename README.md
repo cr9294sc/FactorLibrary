@@ -1,6 +1,6 @@
 # FactorLibrary: 双市场量化因子挖掘、深度学习 (DL Alpha) 与实盘回测平台
 
-> [QuantENV × FactorLibrary v3.1 执行计划](quantenv_factorlibrary_fusion_blueprint.md) 记录待实施的重构。当前使用 Python 包和脚本。A 股自动基准、分组掩码与持仓反馈有已知限制，见[审计记录](docs/quantenv_fusion_blueprint_audit.md)。
+> [QuantENV × FactorLibrary v3.1 执行计划](quantenv_factorlibrary_fusion_blueprint.md) 记录待实施的重构。当前使用 Python 包和六域 CLI。A 股自动基准、分组掩码与持仓反馈有已知限制，见[审计记录](docs/quantenv_fusion_blueprint_audit.md)。
 
 <div align="center">
 
@@ -37,12 +37,12 @@
   - [场景 B：因子资产库联动合成回测](#场景-b因子资产库联动合成回测)
   - [场景 C：STGP 演化挖掘 + ML 合成全流程](#场景-cstgp-演化挖掘--ml-合成全流程)
   - [回测结果与实验产物解读](#回测结果与实验产物解读)
-- [分模块生产级 CLI 脚本指南](#分模块生产级-cli-脚本指南)
-  - [1. 种子因子入库 (`init_seed_factors.py`)](#1-种子因子入库-init_seed_factorspy)
-  - [2. 强类型遗传规划独立挖掘 (`run_gp.py`)](#2-强类型遗传规划独立挖掘-run_gppy)
-  - [3. PyTorch 1d 深度学习因子滚动训练](#3-pytorch-1d-深度学习因子滚动训练-run_dlpy)
-  - [4. Purged Walk-Forward 机器学习独立合成 (`run_ml.py`)](#4-purged-walk-forward-机器学习独立合成-run_mlpy)
-  - [5. 期货与 A 股实盘向量化回测](#5-期货与-a-股实盘向量化回测-run_backtestpy)
+- [六域 CLI 使用指南](#六域-cli-使用指南)
+  - [1. 种子因子入库](#1-种子因子入库)
+  - [2. 强类型遗传规划独立挖掘](#2-强类型遗传规划独立挖掘)
+  - [3. PyTorch 1d 深度学习因子滚动训练](#3-pytorch-1d-深度学习因子滚动训练)
+  - [4. Purged Walk-Forward 机器学习独立合成](#4-purged-walk-forward-机器学习独立合成)
+  - [5. 期货实盘向量化回测](#5-期货实盘向量化回测)
   - [6. 全资产代码质量认证门禁 (`verify.sh`)](#6-全资产代码质量认证门禁-verifysh)
   - [7. A 股统一回测、MOSEK 组合优化与用户手册](#7-a-股统一回测mosek-组合优化与用户手册)
 - [Python SDK 核心编程范式](#python-sdk-核心编程范式)
@@ -150,7 +150,7 @@ flowchart TD
    - 内置 `bash scripts/verify.sh --all`，涵盖暂存区数据安全审计、`uv lock --check`、YAML/TOML 配置校验、Rust `rust-analyzer` / 零警告 Clippy / `cargo test`（43 项）、Python Ruff / Pytest（216 项）、因果摄动防未来函数审计（4 项）及全量 CLI 入口体检。
 8. **A 股双源独立架构与 Barra/MOSEK 实盘级回测**：
    - 物理分库、运行时协同：`stocks/rq`（量价/估值/指数权重字段，加载时自动通过 `RiskView` 只读挂载 `barra` 的 `vwap_open_30m` 标签与 CNE5 风格）+ `stocks/barra`（`VwapBegin30`、42 因子日频协方差 `risk_store`）；
-   - 通过 [`BarraPortfolioOptimizer`](python/factorlib/markets/stocks/optimizer.py) 调用本地 `MOSEK` / `CLARABEL` 求解 Barra 低秩 QP ，统一由 [`scripts/run_stocks_backtest.py`](scripts/run_stocks_backtest.py) 驱动 Rust T+1 整手撮合。
+   - 通过 [`BarraPortfolioOptimizer`](python/factorlib/markets/stocks/optimizer/) 调用本地 `MOSEK` / `CLARABEL` 求解 Barra 低秩 QP ，统一由 [`uv run factorlib backtest stocks`](python/factorlib/cli/backtest.py) 驱动 Rust T+1 整手撮合。
    - 完整操作指南见 **[《A 股量化全流程用户使用手册》](docs/stocks_user_guide.md)**。
 
 ---
@@ -215,10 +215,10 @@ bash scripts/verify.sh --all
 
 ```bash
 # 快速自检模式
-python scripts/audit_data.py --quick
+uv run factorlib data audit --quick
 
 # 全量深度审计并输出 Markdown 诊断报告
-python scripts/audit_data.py --output data/derived/futures/audit_report.md
+uv run factorlib data audit --output data/derived/futures/audit_report.md
 ```
 
 ### 3. 标准化研究面板构建
@@ -227,16 +227,19 @@ python scripts/audit_data.py --output data/derived/futures/audit_report.md
 
 ```bash
 # 快速演示模式 (仅构建 2024-02-01 ~ 2024-03-31 两个月期货演示面板)
-python scripts/build_panel.py --market futures --quick
+uv run factorlib data build-futures --quick
 
 # 全历史期货标准化面板构建 (覆盖 2018-01-01 至 2026-08-31 -> data/derived/futures/v1)
-python scripts/build_panel.py --market futures --start-date 2018-01-01 --end-date 2026-08-31 --version v1
+uv run factorlib data build-futures --start-date 2018-01-01 --end-date 2026-08-31 --version v1
 
 # 全历史 A 股米筐特征面板构建 (2015-11-01 至 2026-11-06, 5478 只股票 -> data/derived/stocks/rq)
-python scripts/build_panel.py --market stocks --version rq
+uv run factorlib data build-stocks-rq --version rq
 
 # 全历史 A 股 Barra 风险与执行面板构建 (2016-01-06 至 2026-11-10, 5642 只股票 -> data/derived/stocks/barra)
-python scripts/build_stocks_lb_barra.py
+uv run factorlib data build-stocks-barra
+
+# 校验已构建的面板
+uv run factorlib data validate
 ```
 
 ### 4. 派生面板结构解析
@@ -252,7 +255,7 @@ python scripts/build_stocks_lb_barra.py
 
 ## 端到端一键流水线 (CLI)
 
-`scripts/run_pipeline.py` 是平台最核心的端到端调度入口，串联「面板加载 $\to$ 种子因子注册 $\to$ STGP 演化挖掘 $\to$ 机器学习多因子合成 $\to$ 风险平价组合优化 $\to$ Rust 期货实盘状态机回测 $\to$ Plotly 交互式 HTML 诊断报告生成」。
+`uv run factorlib train pipeline` 是平台最核心的端到端调度入口，串联「面板加载 $\to$ 种子因子注册 $\to$ STGP 演化挖掘 $\to$ 机器学习多因子合成 $\to$ 风险平价组合优化 $\to$ Rust 期货实盘状态机回测 $\to$ Plotly 交互式 HTML 诊断报告生成」。
 
 ### 场景 A：单因子全流程极速回测
 
@@ -260,13 +263,13 @@ python scripts/build_stocks_lb_barra.py
 
 ```bash
 # 评估 20 日价格动量单因子
-python scripts/run_pipeline.py --factor "pct_change(close, 20)"
+uv run factorlib train pipeline --factor "pct_change(close, 20)"
 
 # 评估 20 日时序 Z-Score 因子
-python scripts/run_pipeline.py --factor "ts_zscore(close, 20)"
+uv run factorlib train pipeline --factor "ts_zscore(close, 20)"
 
 # 评估微观结构复合因子
-python scripts/run_pipeline.py --factor "cs_rank(ts_mean(sub(close, open), 20))"
+uv run factorlib train pipeline --factor "cs_rank(ts_mean(sub(close, open), 20))"
 ```
 
 ### 场景 B：因子资产库联动合成回测
@@ -275,13 +278,13 @@ python scripts/run_pipeline.py --factor "cs_rank(ts_mean(sub(close, open), 20))"
 
 ```bash
 # 使用因子库资产执行截面等权 (Equal Weight) 合成回测
-python scripts/run_pipeline.py --ml-model equal_weight
+uv run factorlib train pipeline --ml-model equal_weight
 
 # 使用岭回归 (Ridge) 滚动重训合成回测
-python scripts/run_pipeline.py --ml-model ridge
+uv run factorlib train pipeline --ml-model ridge
 
 # 使用 LightGBM 决策树截面排序回归合成回测
-python scripts/run_pipeline.py --ml-model lgbm
+uv run factorlib train pipeline --ml-model lgbm
 ```
 
 ### 场景 C：STGP 演化挖掘 + ML 合成全流程
@@ -289,7 +292,7 @@ python scripts/run_pipeline.py --ml-model lgbm
 一键开启遗传规划自动化挖掘，让算法自主进化新因子，并通过五步准入漏斗筛选入库后执行回测：
 
 ```bash
-python scripts/run_pipeline.py \
+uv run factorlib train pipeline \
   --run-gp \
   --gp-population 200 \
   --gp-generations 10 \
@@ -310,28 +313,36 @@ python scripts/run_pipeline.py \
 
 ---
 
-## 分模块生产级 CLI 脚本指南
+## 六域 CLI 使用指南
 
-除了全流程流水线外，平台提供了完备的独立模块化命令行工具，便于分阶段研究与离线批处理：
+在项目根目录运行 `uv run factorlib --help` 查看六个命令域。[API 手册](docs/api_reference.md#4-六域-cli) 列出了全部子命令。
 
-### 1. 种子因子入库 (`init_seed_factors.py`)
+```bash
+# 查看因子目录、统计审计参数和分市场研究选项
+uv run factorlib factor catalog --action stats
+uv run factorlib audit overfitting --help
+uv run factorlib research stocks --help
+uv run factorlib research futures --help
+```
+
+### 1. 种子因子入库
 
 评估经典文献 4 大种子因子（价格动量、展期收益率、5日仓单变动、5日主力净多变动），计算各样本区间指标并写入 SQLite 因子库：
 
 ```bash
-python scripts/init_seed_factors.py \
+uv run factorlib factor init-seeds \
   --panel data/derived/futures/v1 \
   --db data/registry/factors.sqlite \
   --run-id seed_init_v1
 ```
 
-### 2. 强类型遗传规划独立挖掘 (`run_gp.py`)
+### 2. 强类型遗传规划独立挖掘
 
-启动多岛模型（Islands Topology）并行演化，支持静态 YAML 或直接加载 注册库中冻结的 `--recipe <recipe_id>`：
+启动多岛模型（Islands Topology）并行演化，支持静态 YAML 或直接加载注册库中冻结的 `--recipe <recipe_id>`：
 
 ```bash
 # 按配置文件启动
-python scripts/run_gp.py \
+uv run factorlib train gp \
   --market futures \
   --config configs/futures/gp_default.yaml \
   --population 500 \
@@ -341,28 +352,28 @@ python scripts/run_gp.py \
   --min-valid-icir 0.3 \
   --runs-dir runs
 
-# 按 注册库中冻结的不可变配方启动 (自动同步心跳与 candidate 入库)
-python scripts/run_gp.py --recipe <recipe_id> --market futures
+# 将 RECIPE_ID 设为注册库中的冻结配方 ID 后启动 (自动同步心跳与 candidate 入库)
+uv run factorlib train gp --recipe "$RECIPE_ID" --market futures
 ```
 
-### 3. PyTorch 1d 深度学习因子滚动训练 (`run_dl.py`)
+### 3. PyTorch 1d 深度学习因子滚动训练
 
 基于 Purged Walk-Forward 样本外滚动重训与多种子 Z-Score 融合，支持 `gru`、`st_attention`（A 股自动启用 $O(N \cdot M)$ Market-Guided Routing）、`gated_mlp`、`tcn` 四大模型族，产出 `.npz` 物化矩阵并自动注册为 `dl_alpha` 候选因子：
 
 ```bash
 # 期货 1d GRU 滚动训练
-python scripts/run_dl.py --market futures --arch gru --seq-len 20 --hidden-dim 32 --epochs 12 --n-seeds 3 --n-folds 4
+uv run factorlib train dl --market futures --arch gru --seq-len 20 --epochs 12 --n-seeds 3 --n-folds 4
 
 # A 股 1d 时空解耦 Attention 滚动训练（输出 predictions.parquet 至 runs/）
-python scripts/run_dl.py --market stocks --arch st_attention --target-label y_idio_5
+uv run factorlib train dl --market stocks --arch st_attention --target-label y_idio_5
 ```
 
-### 4. Purged Walk-Forward 机器学习独立合成 (`run_ml.py`)
+### 4. Purged Walk-Forward 机器学习独立合成
 
 从因子库加载合格因子矩阵，执行 Purged 扩展窗口逐年滚动重训，产出样本外多模型预测评分矩阵：
 
 ```bash
-python scripts/run_ml.py \
+uv run factorlib train ml \
   --market futures \
   --config configs/futures/ml_default.yaml \
   --start-year 2018 \
@@ -371,19 +382,19 @@ python scripts/run_ml.py \
   --purge-window 5
 ```
 
-### 5. 期货与 A 股实盘向量化回测 (`run_backtest.py`)
+### 5. 期货实盘向量化回测
 
 使用单因子表达式或机器学习产出的 `pred_panel.parquet` 执行实盘撮合状态机回测：
 
 ```bash
 # 单因子表达式回测
-python scripts/run_backtest.py \
+uv run factorlib backtest futures \
   --factor "ts_zscore(close, 20)" \
   --config configs/futures/backtest.yaml \
   --fees configs/futures/fees.yaml
 
 # 机器学习预测宽表回测
-python scripts/run_backtest.py \
+uv run factorlib backtest futures \
   --pred runs/ml_run_v1/predictions.parquet \
   --config configs/futures/backtest.yaml \
   --fees configs/futures/fees.yaml
@@ -403,25 +414,25 @@ bash scripts/verify.sh --git-only   # 仅检查 Git 暂存区数据安全防泄�
 
 ### 7. A 股统一回测、MOSEK 组合优化与用户手册
 
-A 股全链路已收口至 `data/derived/stocks/{rq, barra}` 与独立入口 [`scripts/run_stocks_backtest.py`](scripts/run_stocks_backtest.py)（完整步骤、Python 因子编写、本地 MOSEK 求解配置见 **[《A 股量化全流程用户使用手册》](docs/stocks_user_guide.md)**）：
+A 股全链路已收口至 `data/derived/stocks/{rq, barra}` 与统一入口 [`uv run factorlib backtest stocks`](python/factorlib/cli/backtest.py)（完整步骤、Python 因子编写、本地 MOSEK 求解配置见 **[《A 股量化全流程用户使用手册》](docs/stocks_user_guide.md)**）：
 
 ```bash
 # 1. 下载/同步米筐 A 股日线与元数据至 data/raw/stocks/rq/
-python scripts/download_rq_stocks.py --help
+uv run factorlib data download-rq --help
 
 # 2. 单因子 DSL 探针校验 + 自动 SignalBridge(rq->barra) + 本地 MOSEK Barra QP 回测
-python scripts/run_stocks_backtest.py --factor "-ts_sum(c2c_ret, 5)" --postprocess standard --probe-only
-python scripts/run_stocks_backtest.py --factor "-ts_sum(c2c_ret, 5)" --postprocess standard --profile default
+uv run factorlib backtest stocks --factor="-ts_sum(c2c_ret, 5)" --postprocess standard --probe-only
+uv run factorlib backtest stocks --factor="-ts_sum(c2c_ret, 5)" --postprocess standard --profile default
 
 # 3. ML / DL 预测长表回测
-python scripts/run_stocks_backtest.py --pred runs/ml_xxx/predictions.parquet --profile default
+uv run factorlib backtest stocks --pred runs/ml_xxx/predictions.parquet --profile default
 
 # 4. 外部信号宽表与统一单边费率预设 (flat_fee 仅切换 0.003 单边费率，不隐式改写资金/日期/信号源)
-python scripts/run_stocks_backtest.py --signal data/raw/stocks/barra/combo/signal/signal_data/shifted_signal.parquet --align T_exec --profile flat_fee
+uv run factorlib backtest stocks --signal data/raw/stocks/barra/combo/signal/signal_data/shifted_signal.parquet --align T_exec --profile flat_fee
 
-# 5. 经典因子 Volume_Price_2_H5_2 与 FactorLab MCP 对账脚本
-python scripts/backtest_volume_price_factor.py --execution-simulation
-python scripts/backtest_multi_factors.py --execution-simulation
+# 5. 黄金因子 Volume_Price_2_H5_2 静态探针与回测
+uv run factorlib factor probe --fixture Volume_Price_2_H5_2
+uv run factorlib backtest stocks --fixture Volume_Price_2_H5_2
 ```
 
 ---
@@ -644,6 +655,8 @@ Rust 内核原生注册 **128 项**向量化与时序算子（完整覆盖 Facto
 ```text
 FactorLibrary/
 ├── python/factorlib/                      # 主 Python 算法包
+│   ├── cli/                               # 统一六域 CLI 入口
+│   ├── research/                          # 跨市场研究编排
 │   ├── core/                              # 面板容器、DSL、评估体系、组合优化、三关准入审计 (admission_audit)
 │   ├── dl/                                # PyTorch 1d 深度学习因子管线 (Dataset、Gated-MLP/GRU/TCN/ST-Attention、IC Loss、Walk-Forward Trainer)
 │   ├── gp/                                # 强类型遗传规划自动化因子挖掘系统 (原语、变异、多岛拓扑、准入漏斗)
@@ -658,7 +671,7 @@ FactorLibrary/
 │   ├── src/labels.rs                      # 双市场统一 T+1 远期收益标签与顺延平仓内核
 │   └── src/backtest/                      # 期货与 A 股实盘状态机 (futures.rs / stocks.rs / common.rs)
 ├── configs/{futures,stocks}/              # 双市场生产级 YAML 配置 (A 股含 data, barra, backtest, fees, mosek.lic)
-├── scripts/                               # 生产维护与执行脚本 (run_stocks_backtest, run_backtest, run_gp, run_dl, run_ml, verify.sh)
+├── scripts/                               # 仅保留 verify.sh
 ├── tests/python/                          # Python 自动化单元与集成测试套件 (216 项测试 + 因果摄动与跨语言对账测试)
 ├── docs/                                  # 技术文档中心
 │   ├── stocks_user_guide.md               # A 股全流程用户使用手册 (Data → 写因子 → GP/ML/DL → MOSEK 优化 → 回测)
@@ -683,7 +696,7 @@ FactorLibrary/
 
 1. **A 股 Profile 与 Rust 持仓回测 (`StocksProfile`, `rust/factorlib_core/src/backtest/stocks.rs`)**：1 手 = 100 股，乘数 1.0，无杠杆，支持真实非对称税费（买入佣金含 5 元最低消费 + 过户费、卖出印花税）与 `flat` 单边费率双模式，严格执行 `T+1` 锁仓与涨跌停/停牌阻断；
 2. **双源协同底座 (`stocks/rq` & `stocks/barra`)**：`data/derived/stocks/rq/` 覆盖 `2015-11-01 ~ 2026-11-06`（5,478 只 A 股，量价/估值/指数权重字段），加载时自动通过 `RiskView` 只读挂载 `barra` 的 `vwap_open_30m` 标签（`y_h` / `y_idio_h`）与 10 维 CNE5 风格暴露；`data/derived/stocks/barra/` 覆盖 `2016-01-06 ~ 2026-11-10`（5,642 只 A 股，含 `VwapBegin30` 与 42 因子日频协方差 `risk_store/`），所有回测统一经 `SignalBridge` 落盘至 `barra` 以 `vwap_open_30m_adj` 撮合；
-3. **本地 MOSEK 求解器与策略预设 (`configs/stocks/backtest.yaml`)**：`BarraPortfolioOptimizer` 优先读取 `configs/stocks/mosek.lic` 调用 `MOSEK`（支持 `CLARABEL` 容错降级），`scripts/run_stocks_backtest.py` 内置 `default`（Barra QP + 非对称税费）、`quantile`（分位等权基线）与 `flat_fee`（Barra QP + `0.003` 单边费率，仅改变费率）三大预设；
+3. **本地 MOSEK 求解器与策略预设 (`configs/stocks/backtest.yaml`)**：`BarraPortfolioOptimizer` 优先读取 `configs/stocks/mosek.lic` 调用 `MOSEK`（支持 `CLARABEL` 容错降级），`uv run factorlib backtest stocks` 内置 `default`（Barra QP + 非对称税费）、`quantile`（分位等权基线）与 `flat_fee`（Barra QP + `0.003` 单边费率，仅改变费率）三大预设；
 4. **黄金因子对账**（`Volume_Price_2_H5_2`）。保留表达式与后处理顺序供复现。跨时钟的历史绩效表不作为新研究基准。
    - 因子表达式：`neg(add(cs_zscore(ts_corr(close_hfq, log_amount, 20)), cs_zscore(ts_std(c2c_ret, 20))))`
    - 8 步后处理链：`baseUniMask -> trdMask -> dropNewStock:120 -> MAD:3 -> zScore -> indNeut:sector -> decay:5 -> rank`

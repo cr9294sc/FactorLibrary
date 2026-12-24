@@ -1,0 +1,288 @@
+"""因子目录、静态探针和注册入口。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from dataclasses import asdict
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from factorlib.core.panel import Panel
+    from factorlib.core.probe import FactorDefinition
+
+from .data import synthetic_panel
+
+
+def register_factor_subparser(subparsers: argparse._SubParsersAction) -> None:
+    domain = subparsers.add_parser("factor", help="因子检索、探针与注册")
+    commands = domain.add_subparsers(dest="command", required=True)
+    cat = commands.add_parser("catalog", help="研究目录和已注册因子")
+    cat.set_defaults(handler=_catalog)
+    cat.add_argument("--action", choices=["context", "stats", "search", "info", "list"])
+    cat.add_argument("--panel-dir", type=Path, default=Path("data/derived/futures/v1"))
+    cat.add_argument("--catalog", default="all")
+    for name in ("query", "category", "name"):
+        cat.add_argument("--" + name, default="")
+    cat.add_argument("--status")
+    cat.add_argument("--min-icir", type=float)
+    cat.add_argument("--limit", type=int, default=50)
+    cat.add_argument("--format", choices=["json", "table"], default="json")
+    cat.add_argument("--json", action="store_const", dest="format", const="json")
+    cat.add_argument("--market", choices=["stocks", "futures"])
+
+    probe = commands.add_parser("probe", help="静态检查 DSL 或对账夹具")
+    probe.set_defaults(handler=_probe)
+    source = probe.add_mutually_exclusive_group(required=True)
+    source.add_argument("--factor")
+    source.add_argument("--factor-file", type=Path)
+    source.add_argument("--fixture")
+    source.add_argument("--list-fixtures", action="store_true")
+    probe.add_argument("--market", choices=["stocks", "futures"])
+    probe.add_argument("--version")
+    probe.add_argument("--postprocess", help="预设、JSON 或逗号分隔流水线")
+    probe.add_argument(
+        "--compare-offline", action="store_true", help="比较夹具的五日 RankIC 与离线摘要"
+    )
+
+    seeds = commands.add_parser("init-seeds", help="评估并注册经典种子因子")
+    seeds.set_defaults(handler=_init_seeds)
+    seeds.add_argument("--run-id", default="seed_init_v1")
+    seeds.add_argument("--market", choices=["stocks", "futures"], default="futures")
+    seeds.add_argument("--log-level", choices=["DEBUG", "INFO", "WARNING", "ERROR"], default="INFO")
+    for parser in (seeds, probe):
+        parser.add_argument("--panel", type=Path)
+        parser.add_argument("--synthetic", action="store_true")
+    for parser in (cat, seeds):
+        parser.add_argument("--db", type=Path)
+    pool = commands.add_parser(
+        "register-pool", help="筛选并注册股票因子池", argument_default=argparse.SUPPRESS
+    )
+    pool.set_defaults(handler=_pool)
+    for option in ("config", "db", "out-json"):
+        pool.add_argument("--" + option, type=Path)
+    for option in ("max-corr", "min-train-icir", "min-valid-icir"):
+        pool.add_argument("--" + option, type=float)
+    pool.add_argument("--probe-only", action="store_true")
+    pool.add_argument("--no-register", action="store_true")
+
+
+def _pool(args: argparse.Namespace, root: Path) -> int:
+    from factorlib.markets.stocks.alpha_pool import run_register_alpha_pool
+
+    from .main import forwarded_options
+
+    return run_register_alpha_pool(forwarded_options(args), root=root)
+
+
+def _catalog(args: argparse.Namespace, root: Path) -> int:
+    from factorlib.core.catalog import FactorCatalog
+    from factorlib.core.registry import FactorRegistry
+
+    registry_mode = (
+        args.db
+        or args.status
+        or args.market
+        or args.min_icir is not None
+        or args.catalog == "factors"
+    )
+    action = args.action or ("list" if registry_mode else "stats")
+    if action == "list" or (registry_mode and action in ("info", "search")):
+        db = root / (args.db or "data/registry/factors.sqlite")
+        if not db.is_file():
+            raise FileNotFoundError(db)
+        factors = FactorRegistry(db_path=db).list_factors(
+            status=args.status, market=args.market, min_icir=args.min_icir
+        )
+        result = [
+            asdict(f)
+            for f in factors
+            if (not args.name or args.name == f.name)
+            and args.query.lower() in f"{f.name} {f.canon_expr}".lower()
+        ][: args.limit]
+        if action == "info":
+            if not args.name or not result:
+                raise ValueError("请指定有效因子名称 --name")
+            result = result[0]
+    else:
+        cat = FactorCatalog(panel_dir=root / args.panel_dir)
+        if action == "context":
+            result = cat.get_context()
+        elif action == "stats":
+            result = cat.stats(catalog=args.catalog)
+        elif action == "search":
+            result = cat.search(
+                query=args.query, catalog=args.catalog, category=args.category, limit=args.limit
+            )
+        else:
+            result = cat.get_entry(args.name, catalog=args.catalog) if args.name else None
+            if result is None:
+                raise ValueError(f"未找到目录条目 {args.name!r}")
+    if args.format == "json":
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+    else:
+        import csv
+        import sys
+
+        rows = result if isinstance(result, list) else [result]
+        if rows:
+            writer = csv.DictWriter(
+                sys.stdout,
+                fieldnames=list(dict.fromkeys(k for row in rows for k in row)),
+                delimiter="\t",
+            )
+            writer.writeheader()
+            writer.writerows(rows)
+    return 0
+
+
+def _load_panel(args: argparse.Namespace, root: Path, market: str) -> Panel:
+    from factorlib.core.panel import Panel
+
+    if market not in ("stocks", "futures"):
+        raise ValueError(f"未知市场 {market}")
+    if args.synthetic:
+        return synthetic_panel(market)
+    version = getattr(args, "version", None) or ("rq" if market == "stocks" else "v1")
+    if market == "stocks":
+        from factorlib.markets.profile import PanelSpec
+        from factorlib.markets.stocks.profile import StocksProfile
+
+        return StocksProfile(root=root).load_panel(
+            PanelSpec(version=version, panel_dir=root / args.panel if args.panel else None)
+        )
+    return Panel.load(root / (args.panel or f"data/derived/futures/{version}"))
+
+
+def _probe(args: argparse.Namespace, root: Path) -> int:
+    from factorlib.core.probe import FactorDefinition, parse_postprocess_pipeline, probe_factor
+    from factorlib.markets.stocks.alpha_pool import (
+        get_reconciliation_fixture,
+        list_reconciliation_fixtures,
+    )
+
+    try:
+        if args.list_fixtures:
+            print(json.dumps({"status": "ok", "fixtures": list_reconciliation_fixtures()}))
+            return 0
+        if args.compare_offline and not args.fixture:
+            raise ValueError("--compare-offline 需要 --fixture")
+        if args.fixture:
+            if args.market == "futures":
+                raise ValueError("股票对账夹具不适用于期货")
+            fixture = get_reconciliation_fixture(args.fixture)
+            definition = fixture["definition"]
+        elif args.factor_file:
+            path = root / args.factor_file
+            if path.suffix.lower() in (".txt", ".dsl"):
+                definition = FactorDefinition(
+                    name=path.stem, expression=path.read_text(encoding="utf-8").strip()
+                )
+            else:
+                definition = FactorDefinition.from_file(path)
+        else:
+            definition = FactorDefinition(expression=args.factor)
+        if args.market:
+            definition.market = args.market
+        if args.postprocess is not None:
+            definition.postprocess = parse_postprocess_pipeline(args.postprocess)
+        panel = _load_panel(args, root, definition.market)
+        report = probe_factor(definition, panel=panel)
+        if args.compare_offline and report["status"] == "ok":
+            report["offline_comparison"] = _compare(panel, definition, fixture)
+        output = json.dumps(report, ensure_ascii=False, allow_nan=False)
+    except Exception as exc:
+        report = {"status": "error", "errors": [str(exc)]}
+        output = json.dumps(report, ensure_ascii=False)
+    print(output)
+    return int(report["status"] != "ok")
+
+
+def _compare(panel: Panel, definition: FactorDefinition, fixture: dict[str, Any]) -> dict[str, Any]:
+    import math
+    from datetime import datetime
+
+    from factorlib.core.evaluate import evaluate_factor
+
+    table = next(
+        t for t in fixture["offline_summary"]["tables"] if t["id"] == "long_excess_metrics"
+    )
+    start, end = (datetime.strptime(d, "%Y%m%d").date().isoformat() for d in table["rows"][0][1:3])
+    if panel.meta.get("synthetic"):
+        start, end = str(panel.dates[0]), str(panel.dates[-1])
+    result = evaluate_factor(
+        panel, definition, horizons=[5], force_sign=1, splits={"full": (start, end)}
+    )
+    metric = next(m for m in result.all_metrics if m.horizon == 5 and m.split == "full")
+    snapshot = fixture["offline_summary"]["metrics"]
+    local = {"rankic": metric.ic_mean, "rankicIR": metric.ic_ir, "rankicWR": metric.ic_win_rate}
+    if not all(math.isfinite(v) for v in local.values()):
+        raise ValueError("本地 RankIC 样本不足")
+    return {
+        "run_id": fixture["run_id"],
+        "synthetic": bool(panel.meta.get("synthetic")),
+        "split": metric.split,
+        "date_range": [start, end],
+        "local": local,
+        "offline": snapshot,
+        "delta": {k: v - snapshot[k] for k, v in local.items() if k in snapshot},
+    }
+
+
+def _init_seeds(args: argparse.Namespace, root: Path) -> int:
+    from factorlib.core.evaluate import evaluate_factor, get_seed_factors
+    from factorlib.core.registry import ExperimentRunRecord, FactorRegistry
+
+    panel = _load_panel(args, root, args.market)
+    db = root / (
+        args.db
+        or ("data/registry/synthetic.sqlite" if args.synthetic else "data/registry/factors.sqlite")
+    )
+    registry = FactorRegistry(db_path=db)
+    version = str(panel.meta.get("panel_version", "v1"))
+    registry.record_run(
+        ExperimentRunRecord(
+            run_id=args.run_id,
+            kind="eval",
+            config_yaml="seed_factors_initialization",
+            data_version=version,
+            git_sha="p3_seed_init",
+            market=args.market,
+        )
+    )
+    seeds = get_seed_factors()
+    if args.market == "stocks":
+        # 仓单、会员持仓和展期收益只适用于期货。
+        seeds = [
+            {**s, "expr": "pct_change(close_hfq, 20)"} for s in seeds if s["name"] == "momentum_20d"
+        ]
+    count = 0
+    print("名称\t方向\t表达式\tIC均值\tICIR\t多空年化\t换手率")
+    try:
+        for seed in seeds:
+            res = evaluate_factor(panel, seed["expr"], force_sign=seed["sign"])
+            rec = res.to_factor_record(
+                source="seed",
+                source_run=args.run_id,
+                status="accepted",
+                market=args.market,
+                data_version=version,
+                name=seed["name"],
+            )
+            registry.register_factor(rec, run_id=args.run_id, upsert=True)
+            count += 1
+            m = next((m for m in res.all_metrics if m.horizon == 5), None)
+            if m is None and res.all_metrics:
+                m = res.all_metrics[0]
+            stats = (
+                f"{m.ic_mean:+.4f}\t{m.ic_ir:+.2f}\t{m.ls_annual_ret:+.2%}\t{m.turnover:.2%}"
+                if m
+                else "N/A"
+            )
+            print(seed["name"], seed["sign"], seed["expr"], stats, sep="\t")
+    except Exception:
+        registry.finish_run(args.run_id, status="failed", n_evaluated=count)
+        raise
+    registry.finish_run(args.run_id, status="completed", n_evaluated=count)
+    return 0

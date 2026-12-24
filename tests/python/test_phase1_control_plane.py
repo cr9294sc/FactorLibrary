@@ -5,7 +5,7 @@
 2. `feature_set` 与不可变 `research_recipe`（深拷贝冻结、内容哈希去重、SQLite UPDATE 触发器阻断）；
 3. `dl_alpha` 因子注册、`.npz` 物化、探针与统一后处理求值、以及 ML 合成管线加载；
 4. `MarketProfile` 扩展包挂载接口、`lag_days` / `asof_rule` 校验、1m 构建器与因果摄动零泄露；
-5. `scripts/run_gp.py --recipe <id>` 与 `scripts/run_ml.py --recipe <id>` 真实端到端执行闭环。
+5. `factorlib train gp --recipe <id>` 与 `factorlib train ml --recipe <id>` 真实端到端执行闭环。
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 import pytest
+from factorlib.cli import train
 from factorlib.core.catalog import FactorCatalog
 from factorlib.core.config import MLConfig, WalkForwardConfig
 from factorlib.core.extensions import (
@@ -46,9 +47,6 @@ from factorlib.markets.stocks.config import StockDataConfig
 from factorlib.markets.stocks.panel_loader import benchmark_metadata, write_stock_panel
 from factorlib.markets.stocks.profile import StocksProfile
 from factorlib.ml.pipeline import WalkForwardPipeline
-
-import scripts.run_gp as run_gp_mod
-import scripts.run_ml as run_ml_mod
 
 
 def _save_panel_as_parquet_dir(panel: Panel, out_dir: Path) -> Path:
@@ -556,7 +554,7 @@ def test_extension_pack_contract_mounting_and_causality(tmp_path: Path) -> None:
 
 
 def test_run_gp_and_run_ml_with_recipe_id(tmp_path: Path) -> None:
-    """验证 run_gp.py --recipe <id> 与 run_ml.py --recipe <id> 完整控制面闭环。"""
+    """验证 factorlib train gp --recipe <id> 与 factorlib train ml --recipe <id> 完整控制面闭环。"""
     panel = create_synthetic_futures_panel(n_days=580, seed=42)
     _save_panel_as_parquet_dir(panel, tmp_path / "data" / "derived" / "futures" / "v1")
     db_path = tmp_path / "data" / "registry" / "factors.sqlite"
@@ -615,7 +613,7 @@ def test_run_gp_and_run_ml_with_recipe_id(tmp_path: Path) -> None:
     )
 
     # 1. 执行 run_gp --recipe <id>
-    gp_args = run_gp_mod.parse_args(
+    gp_args = train.parse_gp_args(
         [
             "--recipe",
             gp_recipe.recipe_id,
@@ -627,7 +625,7 @@ def test_run_gp_and_run_ml_with_recipe_id(tmp_path: Path) -> None:
             "gp_rcp_test_01",
         ]
     )
-    rc_gp = run_gp_mod.run_gp_cli(gp_args, root_dir=tmp_path)
+    rc_gp = train.run_gp_cli(gp_args, root_dir=tmp_path)
     assert rc_gp == 0
 
     gp_run_rec = reg.get_run("gp_rcp_test_01")
@@ -666,7 +664,7 @@ def test_run_gp_and_run_ml_with_recipe_id(tmp_path: Path) -> None:
         },
         seed=7,
     )
-    ml_args = run_ml_mod.parse_args(
+    ml_args = train.parse_ml_args(
         [
             "--recipe",
             ml_recipe.recipe_id,
@@ -678,7 +676,7 @@ def test_run_gp_and_run_ml_with_recipe_id(tmp_path: Path) -> None:
             "ml_rcp_test_01",
         ]
     )
-    rc_ml = run_ml_mod.run_ml_cli(ml_args, root_dir=tmp_path)
+    rc_ml = train.run_ml_cli(ml_args, root_dir=tmp_path)
     assert rc_ml == 0
 
     ml_run_rec = reg.get_run("ml_rcp_test_01")
@@ -755,7 +753,7 @@ def test_run_gp_stocks_recipe_isolation(tmp_path: Path) -> None:
         seed=11,
     )
 
-    gp_args = run_gp_mod.parse_args(
+    gp_args = train.parse_gp_args(
         [
             "--recipe",
             stk_recipe.recipe_id,
@@ -767,7 +765,7 @@ def test_run_gp_stocks_recipe_isolation(tmp_path: Path) -> None:
             "gp_stk_rcp_01",
         ]
     )
-    assert run_gp_mod.run_gp_cli(gp_args, root_dir=tmp_path) == 0
+    assert train.run_gp_cli(gp_args, root_dir=tmp_path) == 0
 
     stk_cands = reg.list_factors(
         market="stocks", status="candidate", recipe_id=stk_recipe.recipe_id

@@ -1,6 +1,6 @@
 # FactorLibrary: Production-Grade Quantitative Futures Factor Mining & Backtesting Platform
 
-> The [v3.1 plan](quantenv_factorlibrary_fusion_blueprint.md) describes proposed changes. Use the current Python package and scripts. The [audit](docs/quantenv_fusion_blueprint_audit.md) documents limitations in the default stock benchmark, portfolio grouping and position feedback.
+> The [v3.1 plan](quantenv_factorlibrary_fusion_blueprint.md) describes proposed changes. Use the current Python package and six-domain CLI. The [audit](docs/quantenv_fusion_blueprint_audit.md) documents limitations in the default stock benchmark, portfolio grouping and position feedback.
 
 <div align="center">
 
@@ -37,7 +37,7 @@
   - [Scenario B: Factor Library Synthesis Backtest](#scenario-b-factor-library-synthesis-backtest)
   - [Scenario C: STGP Mining + ML Synthesis Pipeline](#scenario-c-stgp-mining--ml-synthesis-pipeline)
   - [Interpreting Experiment Artifacts](#interpreting-experiment-artifacts)
-- [Modular Production CLI Scripts](#modular-production-cli-scripts)
+- [Six-Domain CLI](#six-domain-cli)
 - [Python SDK Core API & Programming Paradigm](#python-sdk-core-api--programming-paradigm)
   - [1. Panel Memory Container (`factorlib.core.panel`)](#1-panel-memory-container-factorlibcorepanel)
   - [2. DSL Syntax Sugar & Static Checking (`factorlib.core.dsl`)](#2-dsl-syntax-sugar--static-checking-factorlibcoredsl)
@@ -193,20 +193,20 @@ The platform reads Ricequant historical futures parquet datasets stored in `expo
 
 ```bash
 # Quick audit
-python scripts/audit_data.py --quick
+uv run factorlib data audit --quick
 
 # Full audit with generated markdown report
-python scripts/audit_data.py --output data/derived/futures/audit_report.md
+uv run factorlib data audit --output data/derived/futures/audit_report.md
 ```
 
 ### 3. Building Standard Research Panels
 
 ```bash
 # Quick demo mode (builds 2024-02-01 ~ 2024-03-31)
-python scripts/build_panel.py --quick
+uv run factorlib data build-futures --quick
 
 # Full historical panel construction (2018-01-01 to 2026-08-31)
-python scripts/build_panel.py --start-date 2018-01-01 --end-date 2026-08-31 --version v1
+uv run factorlib data build-futures --start-date 2018-01-01 --end-date 2026-08-31 --version v1
 ```
 
 The processed panel is stored under `data/derived/futures/v1/` (`panel_daily.parquet`, `labels.parquet`, `rolls.parquet`, `fields.json`, `meta.json`).
@@ -215,19 +215,19 @@ The processed panel is stored under `data/derived/futures/v1/` (`panel_daily.par
 
 ## End-to-End One-Click Pipeline (CLI)
 
-`scripts/run_pipeline.py` provides a unified entrypoint for the complete research workflow:
+`uv run factorlib train pipeline` provides a unified entrypoint for the complete research workflow:
 
 ### Scenario A: Quick Single-Factor Backtest
 
 ```bash
 # Backtest 20-day momentum factor
-python scripts/run_pipeline.py --factor "pct_change(close, 20)"
+uv run factorlib train pipeline --factor "pct_change(close, 20)"
 
 # Backtest 20-day time-series Z-Score factor
-python scripts/run_pipeline.py --factor "ts_zscore(close, 20)"
+uv run factorlib train pipeline --factor "ts_zscore(close, 20)"
 
 # Backtest microstructure composite factor
-python scripts/run_pipeline.py --factor "cs_rank(ts_mean(sub(close, open), 20))"
+uv run factorlib train pipeline --factor "cs_rank(ts_mean(sub(close, open), 20))"
 ```
 
 ### Scenario B: Factor Library Synthesis Backtest
@@ -236,19 +236,19 @@ When `--factor` is omitted, the pipeline queries the SQLite factor registry for 
 
 ```bash
 # Equal-weight multi-factor synthesis
-python scripts/run_pipeline.py --ml-model equal_weight
+uv run factorlib train pipeline --ml-model equal_weight
 
 # Ridge regression walk-forward synthesis
-python scripts/run_pipeline.py --ml-model ridge
+uv run factorlib train pipeline --ml-model ridge
 
 # LightGBM tree-based ranking synthesis
-python scripts/run_pipeline.py --ml-model lgbm
+uv run factorlib train pipeline --ml-model lgbm
 ```
 
 ### Scenario C: STGP Mining + ML Synthesis Pipeline
 
 ```bash
-python scripts/run_pipeline.py \
+uv run factorlib train pipeline \
   --run-gp \
   --gp-population 200 \
   --gp-generations 10 \
@@ -266,22 +266,33 @@ Artifacts are automatically stored in `runs/pipeline_YYYYMMDD_HHMMSS/`:
 
 ---
 
-## Modular Production CLI Scripts
+## Six-Domain CLI
 
-| Script | Purpose & Example Usage |
+Run `uv run factorlib --help` to list domains. Append `--help` to a subcommand to inspect its options.
+
+| Command | Purpose & Example Usage |
 |---|---|
 | `scripts/verify.sh` | Pre-commit quality verification gate: `bash scripts/verify.sh --all` |
-| `scripts/audit_data.py` | Raw data health check: `python scripts/audit_data.py --quick` |
-| `scripts/build_panel.py` | ETL panel builder: `python scripts/build_panel.py --quick` |
-| `scripts/init_seed_factors.py` | Registers 4 canonical academic seed factors: `python scripts/init_seed_factors.py` |
-| `scripts/run_gp.py` | Standalone STGP multi-island mining (supports `--recipe <id>`): `python scripts/run_gp.py --market futures --population 500 --generations 30` |
-| `scripts/run_dl.py` | PyTorch 1d DL Alpha Purged Walk-Forward trainer (`GRU`/`ST-Attention`/`Gated-MLP`/`TCN`, supports `--recipe <id>`): `python scripts/run_dl.py --market futures --model gru` |
-| `scripts/run_ml.py` | Purged Walk-Forward ML synthesis (supports `--recipe <id>`): `python scripts/run_ml.py --start-year 2018 --end-year 2026` |
-| `scripts/run_backtest.py` | Realistic futures backtesting: `python scripts/run_backtest.py --factor "ts_zscore(close, 20)"` |
-| `scripts/run_pipeline.py` | Unified end-to-end research pipeline: `python scripts/run_pipeline.py` |
-| `scripts/download_rq_stocks.py` | Downloads Ricequant A-share daily bars and metadata into `data/raw/stocks/` |
-| `scripts/backtest_volume_price_factor.py` | Single-factor (`Volume_Price_2_H5_2`) A-share backtest & FactorLab reconciliation (`--execution-simulation` optional) |
-| `scripts/backtest_multi_factors.py` | Multi-factor A-share reconciliation across 5 canonical factors (`--execution-simulation`, `--tech-trend-high-low`) |
+| `uv run factorlib data audit` | Raw data health check: `uv run factorlib data audit --quick` |
+| `uv run factorlib data build-futures` | ETL panel builder: `uv run factorlib data build-futures --quick` |
+| `uv run factorlib data download-rq` | Downloads Ricequant A-share daily bars and metadata into `data/raw/stocks/rq/` |
+| `uv run factorlib data validate` | Validate panel fields, dates and configuration fingerprints. |
+| `uv run factorlib data build-stocks-rq` | Build the Ricequant A-share feature panel. |
+| `uv run factorlib data build-stocks-barra` | Build the Barra execution panel and risk store. |
+| `uv run factorlib data build-member-ext` | Build futures member position features. |
+| `uv run factorlib factor init-seeds` | Registers 4 canonical academic seed factors: `uv run factorlib factor init-seeds` |
+| `uv run factorlib factor probe --fixture Volume_Price_2_H5_2` | Run a static probe on the reference factor. |
+| `uv run factorlib factor catalog` | Inspect the catalog and registered factors with `--action stats`. |
+| `uv run factorlib factor register-pool` | Register the A-share factor pool or check it first with `--probe-only`. |
+| `uv run factorlib train gp` | Standalone STGP multi-island mining (supports `--recipe <id>`): `uv run factorlib train gp --market futures --population 500 --generations 30` |
+| `uv run factorlib train dl` | PyTorch 1d DL Alpha Purged Walk-Forward trainer (`GRU`/`ST-Attention`/`Gated-MLP`/`TCN`, supports `--recipe <id>`): `uv run factorlib train dl --market futures --arch gru` |
+| `uv run factorlib train ml` | Purged Walk-Forward ML synthesis (supports `--recipe <id>`): `uv run factorlib train ml --start-year 2018 --end-year 2026` |
+| `uv run factorlib train pipeline` | Unified end-to-end research pipeline: `uv run factorlib train pipeline` |
+| `uv run factorlib backtest futures` | Realistic futures backtesting: `uv run factorlib backtest futures --factor "ts_zscore(close, 20)"` |
+| `uv run factorlib backtest stocks --fixture Volume_Price_2_H5_2` | Backtest the same reference factor on A-shares. |
+| `uv run factorlib audit overfitting` | Run DSR and CSCV/PBO checks with `--returns-csv`, `--returns-parquet` or `--runs`. |
+| `uv run factorlib research stocks` | Run the A-share research suite. |
+| `uv run factorlib research futures` | Run the futures CTA research suite. |
 
 ---
 
@@ -392,6 +403,8 @@ generate_html_report(result, output_path="runs/report.html")
 ```text
 FactorLibrary/
 ├── python/factorlib/             # Main Python scientific algorithm package
+│   ├── cli/                      # Six-domain CLI
+│   ├── research/                 # Cross-market research workflows
 │   ├── core/                     # Panel, DSL, evaluation, portfolio, backtesting, registry
 │   ├── gp/                       # Strongly-Typed Genetic Programming (STGP) engine
 │   ├── ml/                       # Purged Walk-Forward machine learning synthesis
@@ -402,7 +415,7 @@ FactorLibrary/
 │   ├── src/metrics/              # Fast metrics (RankIC, quantile returns, turnover, correlation)
 │   └── src/backtest/             # Futures realistic discrete execution state machine
 ├── configs/futures/              # Production YAML configurations
-├── scripts/                      # Maintenance and execution scripts (verify.sh, audit, pipeline, stock backtests...)
+├── scripts/                      # verify.sh only
 ├── tests/python/                 # Automated pytest suite (139 tests + 2 perturbation tests)
 ├── docs/                         # Technical documentation, code audit report & API reference
 └── pyproject.toml                # Project metadata and dependencies

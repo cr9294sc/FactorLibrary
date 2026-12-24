@@ -1,8 +1,8 @@
-#!/usr/bin/env python3
-"""
-FactorLibrary 期货数据资产深度审计脚本 (scripts/audit_data.py)
+"""FactorLibrary 期货原始数据健康度审计。
 
-该脚本负责对 exports/ 下由米筐 (Ricequant) 导出的全量期货历史数据资产（约 12.7GB）进行全面、深度、定量的工程自检，
+
+
+
 覆盖行情类、合约映射与复权、微观衍生与龙虎榜、静态元数据等 12 个核心数据集。
 
 核心审计目标：
@@ -21,8 +21,10 @@ FactorLibrary 期货数据资产深度审计脚本 (scripts/audit_data.py)
 import argparse
 import sys
 import time
+from collections.abc import Sequence
 from datetime import date, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import polars as pl
@@ -41,7 +43,7 @@ def format_bytes(size: float) -> str:
 class FuturesDataAuditor:
     def __init__(
         self, exports_dir: Path, output_file: Path, quick_mode: bool = False, verbose: bool = True
-    ):
+    ) -> None:
         self.exports_dir = exports_dir
         self.output_file = output_file
         self.quick_mode = quick_mode
@@ -51,17 +53,19 @@ class FuturesDataAuditor:
         self.risk_findings: dict[str, dict[str, Any]] = {}
         self.audit_start_time = 0.0
 
-    def log(self, msg: str):
+    def log(self, msg: str) -> None:
         if self.verbose:
             now_str = datetime.now().strftime("%H:%M:%S")
-            print(f"[{now_str}] {msg}")
+            print(f"[{now_str}] {msg}", file=sys.stderr)
 
-    def audit_all(self):
+    def audit_all(self) -> None:
         """执行全套审计流程"""
         self.audit_start_time = time.time()
         self.log(f"开始期货数据资产深度审计，源目录: {self.exports_dir}")
+        if self.quick_mode:
+            self._audit_metadata()
+            return
 
-        # 1. 扫描与元数据审计
         self.audit_calendar()
         inst_df = self.audit_instruments_info()
         self.audit_industry_mapping(inst_df)
@@ -80,7 +84,45 @@ class FuturesDataAuditor:
         # 3. 生成 Markdown 报告
         self.generate_report()
         elapsed = time.time() - self.audit_start_time
-        self.log(f"全量数据审计圆满完成，耗时: {elapsed:.2f} 秒，报告已写入: {self.output_file}")
+        self.log(f"全量数据审计完成，耗时: {elapsed:.2f} 秒，报告已写入: {self.output_file}")
+
+    def _write_report(self, lines: list[str]) -> None:
+        self.output_file.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=self.output_file.parent) as directory:
+            tmp = Path(directory) / self.output_file.name
+            tmp.write_text("\n".join(lines), encoding="utf-8")
+            tmp.replace(self.output_file)
+
+    def _audit_metadata(self) -> None:
+        """快审只读 Parquet 文件尾，避免对分钟数据做全列扫描。"""
+        lines = [
+            "# 期货数据资产快速审计",
+            "",
+            f"数据目录 `{self.exports_dir}`",
+            "仅检查 Parquet 元数据，未执行逐行校验及 R1–R7 专项审计。",
+            "",
+            "| 数据集 | 文件数 | 行数 | 大小 | 字段 |",
+            "|---|---:|---:|---:|---|",
+        ]
+        for directory in sorted(
+            {p.parent for p in self.exports_dir.rglob("*.parquet") if p.is_file()}
+        ):
+            name = str(directory.relative_to(self.exports_dir))
+            files, size, rows, nulls, types, _, _ = self._scan_parquet_dir_metadata(directory)
+            self.dataset_stats[name] = {
+                "files": files,
+                "size": size,
+                "rows": rows,
+                "nulls": nulls,
+                "col_types": types,
+            }
+            lines.append(
+                f"| {name} | {files} | {rows:,} | {format_bytes(size)} | {', '.join(types)} |"
+            )
+        if not self.dataset_stats:
+            lines.append("未发现 Parquet 文件。")
+        self._write_report(lines)
+        self.log(f"快速审计报告已写入 {self.output_file}")
 
     def _scan_parquet_dir_metadata(
         self, dir_path: Path, pattern: str = "*.parquet", date_col: str | None = None
@@ -108,7 +150,7 @@ class FuturesDataAuditor:
                         null_counts[name] = null_counts.get(name, 0) + (
                             col.statistics.null_count or 0
                         )
-                        if date_col and name == date_col:
+                        if date_col and name == date_col and col.statistics.has_min_max:
                             c_min = str(col.statistics.min)
                             c_max = str(col.statistics.max)
                             if global_min_date is None or c_min < global_min_date:
@@ -125,13 +167,14 @@ class FuturesDataAuditor:
             global_max_date,
         )
 
-    def audit_calendar(self):
+    def audit_calendar(self) -> None:
         self.log("正在审计交易日历 [calendar]...")
         fpath = self.exports_dir / "calendar" / "calendar.parquet"
         if not fpath.exists():
             raise FileNotFoundError(f"未找到日历文件: {fpath}")
 
-        cal = pl.read_parquet(fpath)
+        cal = pl.read_parquet(fpath, columns=["trading_date"])
+
         min_date = cal["trading_date"].min()
         max_date = cal["trading_date"].max()
         n_days = len(cal)
@@ -167,9 +210,6 @@ class FuturesDataAuditor:
             cnt = inst[c].null_count()
             null_summary[c] = cnt
 
-        mult_stats = inst["contract_multiplier"].describe()
-        margin_stats = inst["margin_rate"].describe()
-
         self.dataset_stats["instruments_info"] = {
             "name": "instruments_info",
             "files": 1,
@@ -190,14 +230,14 @@ class FuturesDataAuditor:
         }
         return inst
 
-    def audit_industry_mapping(self, inst_df: pl.DataFrame):
+    def audit_industry_mapping(self, inst_df: pl.DataFrame) -> None:
         self.log("正在审计行业板块映射 [industry_mapping]...")
         fpath = self.exports_dir / "industry_mapping" / "industry_mapping.parquet"
         ind = pl.read_parquet(fpath)
 
         inst_syms = set(inst_df["underlying_symbol"].unique().to_list())
         ind_syms = set(ind["underlying_symbol"].unique().to_list())
-        missing_in_ind = sorted(list(inst_syms - ind_syms))
+        missing_in_ind = sorted(inst_syms - ind_syms)
 
         l1_counts = (
             ind.group_by("level1_industry").agg(pl.len()).sort("len", descending=True).to_dicts()
@@ -215,7 +255,7 @@ class FuturesDataAuditor:
             "level1_industries": l1_counts,
         }
 
-    def audit_dominant_mapping(self):
+    def audit_dominant_mapping(self) -> None:
         self.log("正在审计主力映射表 [dominant_mapping]...")
         pdir = self.exports_dir / "dominant_mapping" / "full"
         files, size, rows, nulls, _, min_date, max_date = self._scan_parquet_dir_metadata(
@@ -253,7 +293,7 @@ class FuturesDataAuditor:
             "nulls": nulls,
         }
 
-    def audit_bar_1d(self):
+    def audit_bar_1d(self) -> None:
         self.log("正在审计日线行情 [bar_1d]...")
         pdir = self.exports_dir / "bar_1d" / "full"
         files, size, rows, nulls, _, min_date, max_date = self._scan_parquet_dir_metadata(
@@ -319,7 +359,7 @@ class FuturesDataAuditor:
             "nulls": nulls,
         }
 
-    def audit_dominant_bar_1m(self):
+    def audit_dominant_bar_1m(self) -> None:
         self.log("正在审计主力连续分钟线 [dominant_bar_1m]...")
         pdir = self.exports_dir / "dominant_bar_1m" / "full"
         files, size, rows, nulls, _, min_date, max_date = self._scan_parquet_dir_metadata(
@@ -356,23 +396,28 @@ class FuturesDataAuditor:
             "nulls": nulls,
         }
 
-    def audit_bar_1m(self):
-        self.log("正在审计全合约分钟线 [bar_1m] (约 9.5GB，秒级元数据扫描)...")
+    def audit_bar_1m(self) -> None:
+        self.log("正在审计全合约分钟线 [bar_1m]...")
         pdir = self.exports_dir / "bar_1m" / "full"
         files, size, rows, nulls, col_types, min_date, max_date = self._scan_parquet_dir_metadata(
             pdir, date_col="trading_date"
         )
 
         # 采样 2010 年抽样检测成交额置零情况
+        sample_files = sorted(pdir.glob("bar_1m_2010_*.parquet"))
         sample_2010 = (
-            pl.scan_parquet(str(pdir / "bar_1m_2010_*.parquet"))
-            .filter(
-                (pl.col("volume") > 0)
-                & ((pl.col("total_turnover") == 0) | pl.col("total_turnover").is_null())
+            (
+                pl.scan_parquet(sample_files)
+                .filter(
+                    (pl.col("volume") > 0)
+                    & ((pl.col("total_turnover") == 0) | pl.col("total_turnover").is_null())
+                )
+                .select(pl.len())
+                .collect()
+                .item()
             )
-            .select(pl.len())
-            .collect()
-            .item()
+            if sample_files
+            else None
         )
 
         self.dataset_stats["bar_1m"] = {
@@ -387,7 +432,7 @@ class FuturesDataAuditor:
             "sample_2010_zero_turnover": sample_2010,
         }
 
-    def audit_ex_factors(self):
+    def audit_ex_factors(self) -> None:
         self.log("正在审计复权因子 [dominant_ex_factor & ex_factor]...")
         # dominant_ex_factor
         pdir_def = self.exports_dir / "dominant_ex_factor" / "full"
@@ -427,7 +472,7 @@ class FuturesDataAuditor:
             "nulls": nulls_ef,
         }
 
-    def audit_member_rank(self):
+    def audit_member_rank(self) -> None:
         self.log("正在审计龙虎榜持仓排名 [member_rank]...")
         pdir = self.exports_dir / "member_rank" / "full"
         files, size, rows, nulls, _, _, _ = self._scan_parquet_dir_metadata(
@@ -454,7 +499,7 @@ class FuturesDataAuditor:
             "nulls": nulls,
         }
 
-    def audit_roll_yield(self):
+    def audit_roll_yield(self) -> None:
         self.log("正在审计展期收益率 [roll_yield]...")
         pdir = self.exports_dir / "roll_yield" / "full"
         files, size, rows, nulls, _, _, _ = self._scan_parquet_dir_metadata(
@@ -493,7 +538,7 @@ class FuturesDataAuditor:
             "nulls": nulls,
         }
 
-    def audit_warehouse_stocks(self):
+    def audit_warehouse_stocks(self) -> None:
         self.log("正在审计仓单库存数据 [warehouse_stocks]...")
         pdir = self.exports_dir / "warehouse_stocks" / "full"
         files, size, rows, nulls, _, _, _ = self._scan_parquet_dir_metadata(
@@ -518,7 +563,7 @@ class FuturesDataAuditor:
             "nulls": nulls,
         }
 
-    def audit_risk_matrix(self):
+    def audit_risk_matrix(self) -> None:
         """深度定量验证技术白皮书 16.1 节定义的 7 项风险 (R1 ~ R7)"""
         self.log("正在执行 7 项核心架构风险专项审计 (R1 ~ R7)...")
 
@@ -530,14 +575,14 @@ class FuturesDataAuditor:
         self.risk_findings["R1"] = {
             "risk_id": "R1",
             "title": "dominant_mapping 缺失 rule=3 (跳过最后交易日) 风险",
-            "status": "PASS (已原生完备支持)",
+            "status": "PASS" if has_rule3 and dm_stat["r3_r1_count"] else "FAIL",
             "severity": "高 (若缺失需 ETL 自建)",
-            "details": f"经审计，dominant_mapping 原生完备包含 rule=0, 1, 2, 3 全规则。其中 rule=3 规则历史记录达 {r3_count:,} 行，主力 (rule=3, rank=1) 记录达 {dm_stat['r3_r1_count']:,} 行。无需自建主力连续映射，可直接使用米筐原生 rule=3。",
+            "details": f"规则 {dm_stat['rules']}，rule=3 共 {r3_count:,} 行，其中 rank=1 共 {dm_stat['r3_r1_count']:,} 行。",
             "action": "ETL 管道直接按 rule=3, rank=1 进行滤取，完全契合防交割月流动性枯竭需求。",
         }
 
         # R2: dominant_mapping date 含义（是否存在未来函数）
-        # 审计螺纹钢 RB 和 铜 CU 换月切换日的持仓量反转点
+        # 展示 RB 切换样本，单凭映射表不能推断数据发布时间。
         dm_rb = (
             pl.scan_parquet(str(self.exports_dir / "dominant_mapping/full/*.parquet"))
             .filter(
@@ -558,10 +603,10 @@ class FuturesDataAuditor:
         self.risk_findings["R2"] = {
             "risk_id": "R2",
             "title": "dominant_mapping 日期字段含义歧义（T日执行还是T日盘后选定）",
-            "status": "VERIFIED (无未来函数，无需向后平移)",
+            "status": "需核实数据发布时间",
             "severity": "致命 (若语义理解错位将引入严重前瞻偏差)",
-            "details": "核验案例：2010-07-20 螺纹钢发生主力切换 (RB1010 -> RB1101)。查验 bar_1d 历史持仓量：在前一交易日 (2010-07-19) 收盘时，新合约 RB1101 持仓量 (415,275手) 已首次超越旧主力 RB1010 (288,634手) 的 1.1 倍。米筐记录的切换日期 date=2010-07-20 恰好是【新主力合约正式生效交易的交易日】。这表明 dominant_mapping[T] 的数据是在 T-1 日盘后依据当时已知持仓量选定的，在 T 日开盘前完全可知，天然杜绝未来函数。",
-            "action": "在 ETL 构建时，T 日特征与仓位映射直接读取 date == T 的映射记录，严禁错误地再次向前或向后平移日期。",
+            "details": f"螺纹钢主力切换样本 {switch_sample}。映射表本身无法证明信号在交易前已知。",
+            "action": "对照前一交易日持仓量与数据商规则，核实映射生效日。",
         }
 
         # R3: 郑商所成交额 turnover 置零异常与 VWAP 防坑
@@ -570,9 +615,9 @@ class FuturesDataAuditor:
         self.risk_findings["R3"] = {
             "risk_id": "R3",
             "title": "郑商所历史成交额 total_turnover 置零异常",
-            "status": "CONFIRMED & MITIGATED (已确认该异常普遍存在，必须采用规避算法)",
+            "status": "发现异常" if dom1m_zero or b1d_zero else "未发现异常",
             "severity": "高 (若直接用 turnover / volume 计算 VWAP 将导致致命除零或极端错误)",
-            "details": f"定量排查：在 dominant_bar_1m 中，存在高达 {dom1m_zero:,} 根 1 分钟 Bar 满足成交量 volume > 0 但成交额 total_turnover == 0。该现象广泛出现在郑商所早期品种（菜油 RO/OI、白糖 SR、棉花 CF、PTA 等）。若采用 turnover / volume 计算均价，将直接算得价格为 0.0。",
+            "details": f"正成交量下，主力分钟成交额为零或缺失 {dom1m_zero:,} 行，日线成交额为零 {b1d_zero:,} 行。",
             "action": "平台已确立强制数学标准：所有 VWAP 计算必须采用 sum(close * volume) / sum(volume)，严禁以任何形式除以 total_turnover。",
         }
 
@@ -584,9 +629,9 @@ class FuturesDataAuditor:
         self.risk_findings["R4"] = {
             "risk_id": "R4",
             "title": "合约元数据缺少真实动态历史保证金率与手续费",
-            "status": "CONFIRMED & MITIGATED (依赖静态配置补偿)",
+            "status": "存在费率字段，需核验" if has_fees else "缺失费率字段",
             "severity": "中 (影响回测资金占用与交易摩擦精确度)",
-            "details": f"instruments_info 表为合约静态快照表（共 11,265 合约）。虽然其 margin_rate 字段无空值（均值 {inst_stat['margin_mean']:.1%}），但每个合约仅有一行固定数值，未记录交易所历史保证金率动态上调（如节假日、临近交割月提高保证金），且完全未提供任何手续费/佣金费率字段。",
+            "details": f"合约记录 {inst_stat['rows']:,} 行，平均保证金率 {inst_stat['margin_mean']}。静态快照无法证明历史费率。",
             "action": "平台通过 configs/futures/fees.yaml 维护各品种工业标准基准费率表，并在回测中引入 margin_safety_multiplier = 1.1 (10% 安全垫) 和平今加倍惩罚机制。",
         }
 
@@ -624,16 +669,14 @@ class FuturesDataAuditor:
         self.risk_findings["R5"] = {
             "risk_id": "R5",
             "title": "2010-2012 年商品期货上市品种过少风险",
-            "status": "PASS (全历史 100% 达标 min_names >= 10)",
+            "status": "FAIL" if days_below_10 else "PASS",
             "severity": "中 (品种过少会导致截面 RankIC 失真)",
-            "details": f"全历史 4,045 个交易日中，单日上市品种数历史最低为 {min_syms_history} 个（出现在 2010 年初），最高达 {max_syms_history} 个（2026 年），单日品种数少于 10 个的天数为 0。2010 年均有 23.7 个品种，2011 年有 25.7 个品种，2012 年有 30.0 个品种，均大幅高于 10 品种评估门槛。",
+            "details": f"每日品种数 {min_syms_history} 至 {max_syms_history}，少于 10 个的交易日共 {days_below_10} 天。",
             "action": "保留 universe.yaml 中 min_names_per_day = 10 的截面安全门槛作为双重保险防护。",
             "yearly_stats": by_year,
         }
 
         # R6: 样本切分与防未来穿越 (Data Snooping)
-        cal_stat = self.dataset_stats["calendar"]
-        total_dates = self.dataset_stats["bar_1d"]["unique_dates"]
 
         # 统计训练、验证、测试集交易日数
         b1d_dates = (
@@ -645,6 +688,12 @@ class FuturesDataAuditor:
         )
         d_list = b1d_dates["trading_date"].to_list()
 
+        calendar = pl.read_parquet(
+            self.exports_dir / "calendar/calendar.parquet", columns=["trading_date"]
+        )
+        self.dataset_stats["calendar"]["unaligned"] = len(
+            set(d_list) - set(calendar["trading_date"])
+        )
         pre_days = len([d for d in d_list if d < date(2011, 1, 1)])
         train_days = len([d for d in d_list if date(2011, 1, 1) <= d <= date(2018, 12, 31)])
         valid_days = len([d for d in d_list if date(2019, 1, 1) <= d <= date(2021, 12, 31)])
@@ -653,9 +702,9 @@ class FuturesDataAuditor:
         self.risk_findings["R6"] = {
             "risk_id": "R6",
             "title": "遗传规划与机器学习过拟合 (Data Snooping) 风险",
-            "status": "PASS (时序切分清晰完备)",
+            "status": "已统计样本分布",
             "severity": "致命 (若触碰测试集将造成研究结论完全不可信)",
-            "details": f"全样本 4,045 交易日已精准划分为四段：\n  1. 特征预热与冷启动区 (2010): {pre_days} 交易日 (6.0%)\n  2. 遗传规划与模型训练集 (2011-2018): {train_days} 交易日 (48.1%)\n  3. 因子准入验证集 (2019-2021): {valid_days} 交易日 (18.0%)\n  4. 最终实盘严格封存测试集 (2022-2026.08): {test_days} 交易日 (27.9%)",
+            "details": f"共 {len(d_list)} 个交易日，预热 {pre_days} 天，训练 {train_days} 天，验证 {valid_days} 天，测试 {test_days} 天。",
             "action": "在 Python STGP 演化与准入管线中，严格封存 2022-2026.08 数据；Purged Walk-Forward 必须强制设置 purge_window = 5 (等于预测标签周期 h=5)。",
         }
 
@@ -666,16 +715,15 @@ class FuturesDataAuditor:
         self.risk_findings["R7"] = {
             "risk_id": "R7",
             "title": "高频分钟线全量加载导致内存溢出 (OOM) 风险",
-            "status": "PASS (流式架构天然安全)",
-            "severity": "高 (bar_1m 高达 9.68GB，全量载入将耗尽内存)",
-            "details": f"bar_1m 共 200 个按月切分的 Parquet 文件，单文件大小仅在 2.8 MB ~ 82 MB 之间（平均 {avg_fsize:.1f} MB）。在 Polars Lazy API 下按月流式读取，单月高频数据内存占用仅约 150~300 MB，提取 10 项微结构特征后即刻释放原始分钟数据，峰值常驻内存控制在 1.5 GB 以内，远低于 4 GB 安全警戒线。",
+            "status": "建议按月流式处理",
+            "severity": "高 (全量载入可能耗尽内存)",
+            "details": f"共 {f_count} 个文件，大小 {format_bytes(b1m_stat['size'])}，平均 {avg_fsize:.1f} MB。",
             "action": "ETL 管道严格按照按月迭代器 (monthly streaming iterator) 处理分钟线，杜绝任何一次性 read_parquet('bar_1m/**/*.parquet') 操作。",
         }
 
-    def generate_report(self):
+    def generate_report(self) -> None:
         """将审计结果汇编为详细的 Markdown 技术报告"""
         self.log(f"正在汇编 Markdown 技术报告至 {self.output_file}...")
-        self.output_file.parent.mkdir(parents=True, exist_ok=True)
 
         total_assets_size = sum(s["size"] for s in self.dataset_stats.values())
         total_assets_rows = sum(s.get("rows", 0) for s in self.dataset_stats.values())
@@ -699,7 +747,7 @@ class FuturesDataAuditor:
         lines.append(f"> **数据资产根目录**：`{self.exports_dir.resolve()}`  ")
         lines.append("> **审计模式**：全量 Parquet 元数据高速扫描 + 核心业务字段逐项对账  ")
         lines.append(
-            f"> **资产规模总览**：**{format_bytes(total_assets_size)}** | **{total_files} 个文件** | **{total_assets_rows:,} 行数据 (约 11.4 亿行)**  "
+            f"> **资产规模总览**：**{format_bytes(total_assets_size)}** | **{total_files} 个文件** | **{total_assets_rows:,} 行数据**  "
         )
         lines.append(
             f"> **历史跨度**：**{b1d['min_date']} ~ {b1d['max_date']} (共 {b1d['unique_dates']:,} 个交易日)**  "
@@ -710,7 +758,7 @@ class FuturesDataAuditor:
         lines.append("## 1. 资产总览与全数据集定量清单")
         lines.append("")
         lines.append(
-            "本地存储的米筐（Ricequant）期货历史数据资产已完成逐一清点，全量 12 个数据集均无损坏，格式均为标准 Apache Parquet。详细统计如下："
+            "本地存储的米筐（Ricequant）期货历史数据资产已完成逐一清点，统计来源为 Parquet 元数据及字段扫描。详细统计如下："
         )
         lines.append("")
         lines.append(
@@ -799,9 +847,7 @@ class FuturesDataAuditor:
         lines.append(f"- **全量跨度**：{cal['min_date']} ~ {cal['max_date']}")
         lines.append(f"- **时序单调性**：{'严格单调递增' if cal['is_sorted'] else '存在乱序'}")
         lines.append(f"- **重复记录**：{cal['duplicates']} 条")
-        lines.append(
-            f"- **与行情对齐验证**：经交叉对账，`bar_1d` 中出现的全部 {b1d['unique_dates']} 个交易日均 100% 落在交易日历中，无任何游离交易日。"
-        )
+        lines.append(f"- **与行情对齐验证**：不在交易日历中的行情日期共 {cal['unaligned']} 个。")
         lines.append("")
 
         lines.append("### 3.2 合约静态属性 (`instruments_info`) 与板块归属 (`industry_mapping`)")
@@ -813,7 +859,7 @@ class FuturesDataAuditor:
             f"- **基础保证金率分布**：均值 {inst['margin_mean']:.2%}，最低 {inst['margin_min']:.2%}，最高 {inst['margin_max']:.2%}"
         )
         lines.append(
-            f"- **行业覆盖对齐**：`industry_mapping` 包含 {ind['underlyings_count']} 个品种，与 `instruments_info` 的 98 个品种对比，仅历史已退市 20 年的早期大豆品种 `{ind['missing_in_ind']}` 未在现行行业表中，2010 年以后的全量活跃交易品种覆盖率为 **100%**。"
+            f"- **行业覆盖对齐**：行业表包含 {ind['underlyings_count']} 个品种，缺失品种 {ind['missing_in_ind']}。"
         )
         lines.append("")
 
@@ -840,7 +886,7 @@ class FuturesDataAuditor:
         lines.append(
             f"- **记录总数**：{b1d['rows']:,} 行（真实合约 {b1d['real_rows']:,} 行，Ricequant 合成衍生指数 {b1d['synthetic_rows']:,} 行）"
         )
-        lines.append("- **关键字段空值率**：")
+        lines.append("- **关键字段空值数**：")
         for col_name in [
             "open",
             "high",
@@ -854,44 +900,28 @@ class FuturesDataAuditor:
             "limit_up",
             "limit_down",
         ]:
-            n_cnt = b1d["nulls"].get(col_name, 0)
-            lines.append(f"  - `{col_name}`：**{n_cnt} 个空值 (0.000%)**")
+            n_cnt = b1d["nulls"].get(col_name, "未知")
+            lines.append(f"  - `{col_name}`：**{n_cnt} 个空值**")
         lines.append(
-            f"- **负价格合约诊断**：全量数据中共存在 {b1d['neg_price_count']:,} 条价格 <= 0 的记录，经证实**全部属于米筐生成的价差调整连续指数（以 888 结尾，如 J888, M888, RB888 等）**，系向后累减展期价差所致。**真实可交易合约价格全部大于零（无任何负价格）**。"
+            f"- **负价格合约诊断**：收盘价非正 {b1d['neg_price_count']:,} 行，涉及 {b1d['neg_contracts']}。"
         )
-        lines.append(
-            f"- **价格形态检验**：真实合约中出现极低频度的收盘价与最高最低价不一致（{b1d['real_violations']} 行），核查证实全部为交割月或极度不活跃合约单边市（`is_unilateral == True`），在流动性筛选中会被自然过滤。"
-        )
+        lines.append(f"- **价格形态检验**：真实合约高低价异常 {b1d['real_violations']} 行。")
         lines.append("")
 
         lines.append("### 3.5 分钟线数据 (`bar_1m` & `dominant_bar_1m`) 规模与交易时段")
+        lines.append(f"- **全量分钟线总记录**：{b1m['rows']:,} 行，{format_bytes(b1m['size'])}。")
         lines.append(
-            f"- **全量分钟线总记录**：**{b1m['rows']:,} 行 (约 8.83 亿行)**，物理体积 9.68 GB"
+            f"- **主力分钟线总记录**：{dom1m['rows']:,} 行，{format_bytes(dom1m['size'])}。"
         )
-        lines.append(
-            f"- **主力分钟线总记录**：**{dom1m['rows']:,} 行 (约 2.07 亿行)**，物理体积 2.79 GB"
-        )
-        lines.append("- **交易时段完备性**：")
-        lines.append("  - 完整涵盖夜盘时段（21:00 ~ 02:30）与日盘时段（09:00 ~ 15:00）")
-        lines.append(
-            "  - 夜盘交易的 `trading_date` 准确归属于下一个有效交易日（如周五夜盘自动归属于下周一）"
-        )
-        lines.append(
-            "- **基础字段空值率**：`datetime`, `open`, `high`, `low`, `close`, `volume`, `total_turnover`, `open_interest` 均为 **0 空值 (100% 完整)**"
-        )
-        lines.append("")
-
+        lines.append(f"- 分钟线空值统计 {b1m['nulls']}")
+        lines.append(f"- 主力分钟线空值统计 {dom1m['nulls']}")
         lines.append(
             "### 3.6 龙虎榜 (`member_rank`)、展期收益率 (`roll_yield`) 与仓单 (`warehouse_stocks`)"
         )
+        lines.append(f"- **member_rank 龙虎榜**：{mr['rows']:,} 行，排名类型 {mr['rank_types']}。")
+        lines.append(f"- **roll_yield 展期收益率**：{ry['rows']:,} 行，统计 {ry['stats']}。")
         lines.append(
-            f"- **member_rank 龙虎榜**：共 {mr['rows']:,} 行，覆盖 2012-01 至 2026-08。包含持买仓量 (`long`)、持卖仓量 (`short`) 与成交量 (`volume`) 前 20 名（排名 1~20 严格对齐），可精确提取多空力量对比指标。"
-        )
-        lines.append(
-            f"- **roll_yield 展期收益率**：共 {ry['rows']:,} 行。包含主力-次主力 (`main_sub`) 与近月-主力 (`near_main`)。年化展期收益率均值落在合理金融区间。"
-        )
-        lines.append(
-            f"- **warehouse_stocks 仓单**：共 {ws['rows']:,} 行，覆盖 {ws['underlyings_count']} 个品种。注册仓单量 (`on_warrant`) 仅 4 个空值（99.998% 完备）；有效预报与单位仅郑商所披露，可交割量仅上期所披露，属于不同交易所标准口径差异，非数据缺失。"
+            f"- **warehouse_stocks 仓单**：{ws['rows']:,} 行，覆盖 {ws['underlyings_count']} 个品种。"
         )
         lines.append("")
 
@@ -909,7 +939,7 @@ class FuturesDataAuditor:
         lines.append("|:---:|:---:|:---:|:---:|:---:|")
         for y_stat in self.risk_findings["R5"]["yearly_stats"]:
             lines.append(
-                f"| {y_stat['year']} | {y_stat['min_n']} | {y_stat['avg_n']:.1f} | {y_stat['max_n']} | 充足 (远超阈值) |"
+                f"| {y_stat['year']} | {y_stat['min_n']} | {y_stat['avg_n']:.1f} | {y_stat['max_n']} | {'达标' if y_stat['min_n'] >= 10 else '不足'} |"
             )
 
         lines.append("")
@@ -942,37 +972,45 @@ class FuturesDataAuditor:
         )
         lines.append("")
         lines.append("---")
-        lines.append("*本报告由 `scripts/audit_data.py` 自动执行生成，全部数字具备完整可复现性。*")
+        lines.append("*本报告由 factorlib.markets.futures.audit 生成。*")
+        self._write_report(lines)
 
-        self.output_file.write_text("\n".join(lines), encoding="utf-8")
         self.log(f"Markdown 报告写入成功，总计 {len(lines)} 行。")
 
 
-def main():
+def run_futures_data_audit(
+    argv: Sequence[str] | None = None,
+    *,
+    root: Path | None = None,
+    exports_dir: Path | None = None,
+    output_file: Path | None = None,
+) -> int:
+    """解析 CLI 参数并返回退出码，显式命令行选项优先于路径默认值。"""
+    root = (root or Path.cwd()).resolve()
     parser = argparse.ArgumentParser(description="FactorLibrary 期货数据资产深度自检与审计工具")
     parser.add_argument(
         "--exports-dir",
-        type=str,
-        default="./exports",
+        type=Path,
+        default=exports_dir or Path("exports"),
         help="原始 Parquet 数据资产目录 (默认: ./exports)",
     )
     parser.add_argument(
         "--output",
-        type=str,
-        default="./data/derived/futures/audit_report.md",
+        type=Path,
+        default=output_file or Path("data/derived/futures/audit_report.md"),
         help="输出 Markdown 报告路径 (默认: ./data/derived/futures/audit_report.md)",
     )
     parser.add_argument("--quick", action="store_true", help="启用快速审计模式")
-    parser.add_argument("--verbose", action="store_true", default=True, help="详细输出审计日志")
+    parser.add_argument(
+        "--verbose", action=argparse.BooleanOptionalAction, default=True, help="详细输出审计日志"
+    )
 
-    args = parser.parse_args()
-
-    exports_dir = Path(args.exports_dir)
-    output_file = Path(args.output)
-
-    if not exports_dir.exists():
-        print(f"错误: 数据目录不存在: {exports_dir}")
-        sys.exit(1)
+    args = parser.parse_args(argv)
+    exports_dir = root / args.exports_dir
+    output_file = root / args.output
+    if not exports_dir.is_dir():
+        print(f"错误: 数据目录不存在: {exports_dir}", file=sys.stderr)
+        return 1
 
     auditor = FuturesDataAuditor(
         exports_dir=exports_dir,
@@ -981,7 +1019,4 @@ def main():
         verbose=args.verbose,
     )
     auditor.audit_all()
-
-
-if __name__ == "__main__":
-    main()
+    return 0

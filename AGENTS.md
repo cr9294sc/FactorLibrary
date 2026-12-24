@@ -31,7 +31,7 @@
 | **3. Predictions**<br>（横截面收益预测与合成） | Investment Research | • **双轨预测目标**：同时支持总收益标签（`y_1/2/5/10`）与剥离市场/行业/风格后的**纯特质收益标签**（`y_idio_1/2/5/10`）；<br>• **多因子合成与外部信号接入**：支持 Purged Walk-Forward ML（LightGBM/Ridge）、PyTorch DL Alpha 合成，以及通过 `SignalBridge` 导入外部预合成信号（如 `shifted_signal.parquet`）。 | • `python/factorlib/ml/`<br>• `python/factorlib/dl/`<br>• `python/factorlib/markets/stocks/bridge.py`<br>• `configs/{futures,stocks}/ml_default.yaml` |
 | **4. Positions**<br>（模块化组合优化器） | Investment Research | • **三层模块化融合架构（`optimizer/`）**：<br>  1. **信号塑形层（SignalShaper）**：截面排序归一化、软行业中性化（`ind_neutral_weight`）、低波因子倾斜（`-vol_weight * RESVOL`）、非线性头部幂次放大（`power`）与 EMA 慢速记忆（`memory`）；<br>  2. **动态风控守卫（DynamicRiskGuard）**：监测 Barra `FactorRet['SIZE']` 等风格短期异动，在微盘流动性危机期自适应收紧风格敞口与低波惩罚；<br>  3. **凸优化求解层（ConvexOptimizer）**：A 股生产路径使用单期 Barra 42 因子低秩协方差优化，内嵌非对称买卖换手惩罚（`asymmetric_trade_penalty`）与防追高跳升门槛（`buy_hurdle`），支持 `MOSEK`/`CLARABEL` 双轨求解；<br>• **逐日真实成交持仓反馈闭环**（Rust `StockLedger` 实时递推 `shares × valuation_price / equity`，严禁目标权重冒充持仓或强制归一）。 | • `python/factorlib/markets/stocks/optimizer/`<br>• `python/factorlib/markets/stocks/portfolio.py`<br>• `python/factorlib/core/portfolio.py`<br>• `configs/stocks/{barra,backtest}.yaml` |
 | **5. Orders**<br>（实盘语义订单与撮合） | Execution | • **严格因果执行时钟**：A 股所有回测统一落盘至 `barra` 域以 $T+1$ `vwap_open_30m_adj` 执行（严禁静默回退全天 VWAP）；<br>• **市场微观约束与双费率模式**：A 股 T+1 锁仓、100 股整手、停牌与涨跌停阻断（`blocked_orders`）、期货换月平旧开新；同时支持「A 股真实非对称佣金/印花税/过户费/滑点」与「统一单边费率（如 `fee_rate: 0.003` 对账模式）」。 | • `rust/factorlib_core/src/backtest/{stocks,futures}.rs`<br>• `python/factorlib/markets/stocks/backtest.py`<br>• `configs/{futures,stocks}/fees.yaml` |
-| **6. Returns & Adjustment**<br>（绩效归因与反馈调优） | Monitor & Feedback | • **多维绩效监控与 Barra 归因**：输出分年度/全周期净值、Sharpe、最大回撤、特质 RankIC，以及 Barra 42 因子（国家 + 10 风格 + 31 行业 + 特质 Alpha + 交易成本）收益与风险归因；<br>• **Adjustment 反馈调优闭环**：针对特定极端行情段（如 2024 年初微盘股回撤段）定位风险暴露源，通过声明式 YAML 参数与 `--profile` 预设调节 **Predictions**（标签/中性化）、**Positions**（`power`/`ind_neutral_weight`/`vol_weight`/`adaptive_stress_guard`/`asymmetric_trade_penalty`）与 **Orders**（`reserve_cash`/换手阈值）。 | • `rust/factorlib_core/src/metrics/`<br>• `python/factorlib/core/{evaluate,report,registry}.py`<br>• `scripts/run_stocks_backtest.py`、`scripts/run_backtest.py` |
+| **6. Returns & Adjustment**<br>（绩效归因与反馈调优） | Monitor & Feedback | • **多维绩效监控与 Barra 归因**：输出分年度/全周期净值、Sharpe、最大回撤、特质 RankIC，以及 Barra 42 因子（国家 + 10 风格 + 31 行业 + 特质 Alpha + 交易成本）收益与风险归因；<br>• **Adjustment 反馈调优闭环**：针对特定极端行情段（如 2024 年初微盘股回撤段）定位风险暴露源，通过声明式 YAML 参数与 `--profile` 预设调节 **Predictions**（标签/中性化）、**Positions**（`power`/`ind_neutral_weight`/`vol_weight`/`adaptive_stress_guard`/`asymmetric_trade_penalty`）与 **Orders**（`reserve_cash`/换手阈值）。 | • `rust/factorlib_core/src/metrics/`<br>• `python/factorlib/core/{evaluate,report,registry}.py`<br>• `uv run factorlib backtest stocks`、`uv run factorlib backtest futures` |
 
 ---
 
@@ -195,7 +195,7 @@ bash scripts/verify.sh --fast
   - 严格限制单文件提交大小：任何单个暂存文件不得超过 **1MB**（1,048,576 字节）。
 
 #### 7. 脚本与 CLI 工具健壮性校验（CLI & Scripts Gate）
-- 针对 `scripts/` 目录中的维护与生产脚本（如 `build_panel.py`、`audit_data.py`），验证其 `--help` 命令行入口可正常解析并返回状态码 0，确保生产调用入口健康。
+- 验证统一六域 CLI（`data`、`factor`、`train`、`backtest`、`audit`、`research`）下每个子命令的 `uv run factorlib <domain> <leaf> --help` 均能正常解析并返回状态码 0。
 
 #### 8. 文档与白皮书同步规范（Documentation Consistency Gate）
 - 任何架构升级、算子扩充或配置变更，必须同步更新技术白皮书 `docs/futures_platform_plan.md`；

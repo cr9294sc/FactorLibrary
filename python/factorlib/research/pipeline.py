@@ -1,5 +1,4 @@
-#!/usr/bin/env python3
-"""FactorLibrary 端到端全流程一键执行流水线 (scripts/run_pipeline.py)。
+"""FactorLibrary 端到端全流程一键执行流水线。
 
 按白皮书第 3 节与 P7 验收规范设计，串通量化因子研发全链路：
 1. 数据面板加载与时空坐标校验 (Panel Load & Validation)
@@ -9,16 +8,6 @@
 5. 风险平价与波动率倒数加权组合构建 (Portfolio Optimization & Buffer Rebalancing)
 6. Rust 极速实盘语义向量化回测 (Discrete Lots, Margin MTM, Roll-over Costs)
 7. 交互式 HTML 诊断报告与全生命周期资产落盘 (Interactive Report & Asset Archiving)
-
-用法示例:
-    # 1. 默认全流程运行 (以种子因子与 ML 合成执行全闭环回测)
-    python scripts/run_pipeline.py
-
-    # 2. 单因子直接全流程快速串通
-    python scripts/run_pipeline.py --factor "ts_zscore(close, 20)"
-
-    # 3. 启用 GP 批量挖掘与全流程合成回测
-    python scripts/run_pipeline.py --run-gp --gp-population 100 --gp-generations 5
 """
 
 from __future__ import annotations
@@ -27,14 +16,10 @@ import argparse
 import datetime as dt
 import json
 import logging
-import sys
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-
-# 将 python/ 目录加入 sys.path
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 
 from factorlib.core.backtest import BacktestResult, run_backtest
 from factorlib.core.config import load_gp_config, load_ml_config
@@ -47,11 +32,11 @@ from factorlib.core.runs import RunTracker
 from factorlib.gp.engine import GPEngine
 from factorlib.markets.futures.adapter import FuturesMarketAdapter
 from factorlib.markets.futures.config import BacktestConfig, load_backtest_config
-from factorlib.markets.registry import get_profile
+from factorlib.markets.futures.profile import FuturesProfile
 from factorlib.ml.pipeline import WalkForwardPipeline
 
 
-def parse_args(args: list[str] | None = None) -> argparse.Namespace:
+def build_pipeline_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="FactorLibrary 端到端全流程一键执行流水线 (P7 整体验收)",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
@@ -140,7 +125,7 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
         help="日志记录级别",
     )
-    return parser.parse_args(args)
+    return parser
 
 
 def run_pipeline(
@@ -158,25 +143,29 @@ def run_pipeline(
     skip_seed: bool = False,
     output_dir: Path | str | None = None,
     panel: Panel | None = None,
+    *,
+    root: Path | None = None,
 ) -> dict[str, Any]:
     """端到端执行全流程量化研发流水线。
 
     Returns:
         包含回测指标摘要、输出文件路径与运行状态的字典。
     """
-    panel_dir = Path(panel_dir)
-    db_path = Path(db_path)
-    backtest_config_path = Path(backtest_config_path)
-    fees_config_path = Path(fees_config_path)
-    gp_config_path = Path(gp_config_path)
-    ml_config_path = Path(ml_config_path)
+    root = (root or Path.cwd()).resolve()
+    profile = FuturesProfile(root=root)
+    panel_dir = root / panel_dir
+    db_path = root / db_path
+    backtest_config_path = root / backtest_config_path
+    fees_config_path = root / fees_config_path
+    gp_config_path = root / gp_config_path
+    ml_config_path = root / ml_config_path
 
     # 1. 确定输出目录
     now_str = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     if output_dir is None:
-        out_dir = Path("runs") / f"pipeline_{now_str}"
+        out_dir = root / "runs" / f"pipeline_{now_str}"
     else:
-        out_dir = Path(output_dir)
+        out_dir = root / output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -226,7 +215,7 @@ def run_pipeline(
                 else:
                     s_name = str(s_item)
                     s_expr = str(s_item)
-                eval_res = evaluate_factor(panel, s_expr, profile=get_profile("futures"))
+                eval_res = evaluate_factor(panel, s_expr, profile=profile)
                 rec = eval_res.to_factor_record(
                     source="seed",
                     source_run="pipeline_seed_init",
@@ -306,6 +295,7 @@ def run_pipeline(
                 pipeline_ml = WalkForwardPipeline.from_registry(
                     panel=panel,
                     config=ml_cfg,
+                    profile=profile,
                     registry=registry,
                 )
                 wf_result = pipeline_ml.run(strict_min_years=False)
@@ -346,7 +336,7 @@ def run_pipeline(
     close_field = panel.get_field("close")
     returns = compute_daily_returns_from_prices(close_field)
     weights = build_portfolio_weights(
-        scores, returns, panel.mask, bt_cfg.portfolio, profile=get_profile("futures")
+        scores, returns, panel.mask, bt_cfg.portfolio, profile=profile
     )
 
     valid_weight_days = np.sum(np.any(~np.isnan(weights) & (weights != 0.0), axis=1))
@@ -356,9 +346,9 @@ def run_pipeline(
 
     # 7. Stage 6: 执行 Rust 实盘口径向量化回测
     logging.info("[Stage 6/6] 调用 Rust 极速计算内核执行期货实盘语义回测...")
-    adapter = FuturesMarketAdapter(fees_config_path=fees_config_path)
+    adapter = FuturesMarketAdapter(raw_dir=root / "exports", fees_config_path=fees_config_path)
     bt_result: BacktestResult = run_backtest(
-        panel, weights, config=bt_cfg, adapter=adapter, profile=get_profile("futures")
+        panel, weights, config=bt_cfg, adapter=adapter, profile=profile
     )
 
     # 8. 产出报告与诊断汇总
@@ -416,8 +406,8 @@ def run_pipeline(
     }
 
 
-def main(cli_args: list[str] | None = None) -> int:
-    args = parse_args(cli_args)
+def run_pipeline_cli(argv: list[str] | None = None, *, root: Path | None = None) -> int:
+    args = build_pipeline_parser().parse_args(argv)
 
     logging.basicConfig(
         level=getattr(logging, args.log_level),
@@ -427,6 +417,7 @@ def main(cli_args: list[str] | None = None) -> int:
 
     try:
         run_pipeline(
+            root=root,
             panel_dir=args.panel_dir,
             db_path=args.db,
             backtest_config_path=args.backtest_config,
@@ -445,7 +436,3 @@ def main(cli_args: list[str] | None = None) -> int:
     except Exception as exc:
         logging.exception("流水线执行失败: %s", exc)
         return 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())

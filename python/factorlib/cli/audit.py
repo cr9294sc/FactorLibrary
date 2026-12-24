@@ -1,26 +1,14 @@
-#!/usr/bin/env python3
-"""FactorLibrary 多重检验与回测过拟合统计审计 CLI (scripts/audit_overfitting.py)。
-
-支持从宽表 CSV/Parquet 收益率矩阵或一组回测输出目录 (`runs/*/daily_equity.csv`)
-对齐样本日期，计算 DSR、有效独立试验数 $N_{\\text{eff}}$ 与 CSCV/PBO 过拟合概率，
-并导出 JSON / Markdown / 自包含 SVG HTML 报告。
-"""
+"""多重检验与回测过拟合审计。"""
 
 from __future__ import annotations
 
 import argparse
 import json
-import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import polars as pl
-
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT / "python") not in sys.path:
-    sys.path.insert(0, str(ROOT / "python"))
-
-from factorlib.core.overfitting_audit import run_overfitting_audit  # noqa: E402
 
 _DATE_COL_ALIASES = {"date", "trading_date", "datetime", "time", "timestamp"}
 
@@ -98,10 +86,15 @@ def _parse_selected(raw: str | None) -> int | str | None:
         return raw
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="运行 FactorLibrary 多重检验 (DSR) 与回测过拟合概率 (CSCV/PBO) 统计审计。",
+def register_audit_subparser(subparsers: argparse._SubParsersAction) -> None:
+    audit = subparsers.add_parser("audit", help="统计审计")
+    commands = audit.add_subparsers(dest="command", required=True)
+    parser = commands.add_parser("overfitting", help="DSR 与 CSCV/PBO 过拟合审计")
+    parser.set_defaults(handler=_overfitting)
+    parser.add_argument(
+        "--output-dir", type=Path, help="同时生成 audit.json、audit.md 和 audit.html"
     )
+    parser.add_argument("--json", action="store_true", help="向标准输出写入 JSON")
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--returns-csv", type=Path, help="宽表日频收益率 CSV 路径（每列为一个试验）。")
     src.add_argument("--returns-parquet", type=Path, help="宽表日频收益率 Parquet 路径。")
@@ -133,19 +126,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out-json", type=Path, default=None, help="输出 JSON 路径。")
     parser.add_argument("--out-md", type=Path, default=None, help="输出 Markdown 路径。")
     parser.add_argument("--out-html", type=Path, default=None, help="输出 HTML 路径。")
-    return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+def _overfitting(args: argparse.Namespace, root: Path) -> int:
+    from factorlib.core.overfitting_audit import run_overfitting_audit
 
     if args.returns_csv is not None:
-        mat, names = _load_wide_table(args.returns_csv, is_parquet=False)
+        mat, names = _load_wide_table(root / args.returns_csv, is_parquet=False)
     elif args.returns_parquet is not None:
-        mat, names = _load_wide_table(args.returns_parquet, is_parquet=True)
+        mat, names = _load_wide_table(root / args.returns_parquet, is_parquet=True)
     else:
-        mat, names = _load_runs_dirs(args.runs, excess=bool(args.excess))
+        mat, names = _load_runs_dirs([root / path for path in args.runs], excess=bool(args.excess))
 
     report = run_overfitting_audit(
         mat,
@@ -158,6 +149,28 @@ def main(argv: list[str] | None = None) -> int:
         annualization_factor=args.annualization,
         title=args.title,
     )
+
+    payload = json.dumps(
+        report.to_dict(include_series=True), ensure_ascii=False, indent=2, allow_nan=False
+    )
+    for suffix, path, render in (
+        ("json", args.out_json, lambda: payload),
+        ("md", args.out_md, report.to_markdown),
+        ("html", args.out_html, report.to_html),
+    ):
+        if path is None:
+            if args.output_dir is None:
+                continue
+            path = args.output_dir / f"audit.{suffix}"
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=target.parent) as directory:
+            tmp = Path(directory) / target.name
+            tmp.write_text(render(), encoding="utf-8")
+            tmp.replace(target)
+    if args.json:
+        print(payload)
+        return 0
 
     d = report.dsr
     print(f"=== {report.title} ===")
@@ -182,21 +195,4 @@ def main(argv: list[str] | None = None) -> int:
             f"P(OOS<=0): {c.prob_loss_oos * 100:.2f}% | Mean OOS Rank: {c.mean_oos_rank:.3f}"
         )
 
-    if args.out_json is not None:
-        args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(
-            json.dumps(report.to_dict(include_series=True), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-    if args.out_md is not None:
-        args.out_md.parent.mkdir(parents=True, exist_ok=True)
-        args.out_md.write_text(report.to_markdown(), encoding="utf-8")
-    if args.out_html is not None:
-        args.out_html.parent.mkdir(parents=True, exist_ok=True)
-        args.out_html.write_text(report.to_html(), encoding="utf-8")
-
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

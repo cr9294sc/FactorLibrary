@@ -1,6 +1,5 @@
-#!/usr/bin/env python3
 """
-米筐 RQData A 股历史日频数据本地化导出与限额断点续传工具 (scripts/download_rq_stocks.py)
+米筐 RQData A 股历史日频数据本地化导出与限额断点续传工具
 
 核心特性:
 1. 双环境自举: `--help` 零第三方依赖响应; 实际下载时若当前环境未安装 rqdatac,
@@ -15,11 +14,6 @@
    - 实时监测 `rqdatac.user.get_quota()`, 根据实测单股单日压缩流量动态预估下一完整年份所需配额;
    - 若剩余配额不足以完成下一整年, 主动在上一完整自然年年末 (如 2024-12-31) 安全停机;
    - 次日再次执行同一命令即可从 `_state/export_tasks.json` 自动断点续传。
-
-用法:
-    python scripts/download_rq_stocks.py
-    python scripts/download_rq_stocks.py --status
-    python scripts/download_rq_stocks.py --start-year 2010 --end-date 2026-11-07
 """
 
 from __future__ import annotations
@@ -28,14 +22,13 @@ import argparse
 import json
 import logging
 import os
+import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-RQSDK_VENV_PYTHON = REPO_ROOT / ".venv-rqsdk" / "bin" / "python"
 
 BENCHMARK_INDICES: tuple[tuple[str, str], ...] = (
     ("000300.XSHG", "2005-04-08"),  # 沪深300
@@ -72,7 +65,7 @@ FACTOR_FIELDS: list[str] = [
 ]
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="米筐 RQData A 股历史日频数据本地化采集与整年断点续传工具"
     )
@@ -140,36 +133,27 @@ def parse_args() -> argparse.Namespace:
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
         help="日志级别 (默认: INFO)",
     )
-    return parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.batch_size <= 0 or args.safety_margin_mb < 0:
+        parser.error("batch-size 必须为正数，safety-margin-mb 不得为负数")
+    return args
 
 
-def _ensure_rqsdk_runtime() -> None:
-    """若当前解释器缺少 rqdatac 且存在独立虚拟环境 .venv-rqsdk, 自动切换执行。"""
+def _ensure_rqsdk_runtime(root: Path, argv: Sequence[str]) -> int | None:
+    """隔离环境仅运行本次下载，不替换调用方进程。"""
     try:
         import rqdatac  # noqa: F401
-
-        return
-    except ImportError:
-        pass
-
-    if (
-        RQSDK_VENV_PYTHON.exists()
-        and Path(sys.prefix).resolve() != (REPO_ROOT / ".venv-rqsdk").resolve()
-        and os.environ.get("_FACTORLIB_RQSDK_REEXEC") != "1"
-    ):
-        env = os.environ.copy()
-        env["_FACTORLIB_RQSDK_REEXEC"] = "1"
-        os.execve(
-            str(RQSDK_VENV_PYTHON),
-            [str(RQSDK_VENV_PYTHON), *sys.argv],
-            env,
-        )
-
-    raise RuntimeError(
-        "当前 Python 环境未安装 rqdatac，且未找到 .venv-rqsdk/bin/python。"
-        "请先执行: uv venv .venv-rqsdk --python 3.12 && "
-        "uv pip install --python .venv-rqsdk/bin/python rqdatac pyarrow polars tqdm pyyaml"
-    )
+    except ModuleNotFoundError as exc:
+        if exc.name != "rqdatac":
+            raise
+        sdk = root / ".venv-rqsdk"
+        python = sdk / "bin" / "python"
+        if python.is_file() and Path(sys.prefix).resolve() != sdk.resolve():
+            return subprocess.run(
+                [str(python), str(Path(__file__).resolve()), *argv], cwd=root, check=False
+            ).returncode
+        raise RuntimeError("请在当前环境或 .venv-rqsdk 中安装 rqdatac") from exc
+    return None
 
 
 def _load_dotenv(dotenv_path: Path) -> None:
@@ -187,11 +171,11 @@ def _load_dotenv(dotenv_path: Path) -> None:
             os.environ[key] = val
 
 
-def _init_rqdatac(enable_bjse: bool = False) -> Any:
+def _init_rqdatac(enable_bjse: bool = False, *, root: Path | None = None) -> Any:
     """安全初始化 rqdatac 并开启 Zstd 压缩。"""
     import rqdatac
 
-    _load_dotenv(REPO_ROOT / ".env")
+    _load_dotenv((root or Path.cwd()) / ".env")
     license_key = os.environ.get("RQSDK_LICENSE", "").strip()
     conf_uri = os.environ.get("RQDATAC2_CONF") or os.environ.get("RQDATAC_CONF")
 
@@ -347,8 +331,11 @@ def _atomic_write_parquet(df: Any, target_path: Path) -> int:
         pl_df = df
     else:
         pl_df = pl.from_pandas(df)
-    pl_df.write_parquet(tmp_path, compression="zstd", compression_level=3)
-    tmp_path.replace(target_path)
+    try:
+        pl_df.write_parquet(tmp_path, compression="zstd", compression_level=3)
+        tmp_path.replace(target_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     return len(pl_df)
 
 
@@ -440,7 +427,7 @@ def _export_global_metadata(
         )
         logging.info("已导出交易日历: %d 个交易日 (流量 %s)", n_rows, _format_mb(b1 - b0))
     else:
-        cal_df = pl.read_parquet(cal_path)
+        cal_df = pl.read_parquet(cal_path, columns=["trading_date"])
 
     all_trading_dates: list[date] = cal_df["trading_date"].sort().to_list()
 
@@ -900,21 +887,30 @@ def _print_status_summary(raw_dir: Path, state: StateStore, q: dict[str, Any]) -
     total_disk = sum(f.stat().st_size for f in raw_dir.rglob("*.parquet") if f.is_file())
     limit_str = _format_mb(q["bytes_limit"]) if q["bytes_limit"] > 0 else "不受限"
     rem_str = _format_mb(q["bytes_remaining"]) if q["bytes_limit"] > 0 else "不受限"
-    print("\n" + "=" * 68)
-    print("  FactorLibrary 米筐股票日频数据仓库状态与配额摘要")
-    print("=" * 68)
-    print(f"  许可证类型:         {q['license_type']} (剩余有效期: {q['remaining_days']} 天)")
-    print(f"  今日流量已用/上限:  {_format_mb(q['bytes_used'])} / {limit_str} (剩余: {rem_str})")
-    print(f"  本地原始目录:       {raw_dir.resolve()}")
-    print(f"  Parquet 落盘总计:   {_format_mb(total_disk)}")
-    print(f"  已完成年份列表:     {state.watermarks.get('completed_years', [])}")
-    print(f"  连续完整年份水位:   {state.watermarks.get('last_complete_year')}")
-    print(f"  最新覆盖交易日:     {state.watermarks.get('max_trading_date')}")
-    print("=" * 68 + "\n")
+    print("\n" + "=" * 68, file=sys.stderr)
+    print("  FactorLibrary 米筐股票日频数据仓库状态与配额摘要", file=sys.stderr)
+    print("=" * 68, file=sys.stderr)
+    print(
+        f"  许可证类型:         {q['license_type']} (剩余有效期: {q['remaining_days']} 天)",
+        file=sys.stderr,
+    )
+    print(
+        f"  今日流量已用/上限:  {_format_mb(q['bytes_used'])} / {limit_str} (剩余: {rem_str})",
+        file=sys.stderr,
+    )
+    print(f"  本地原始目录:       {raw_dir.resolve()}", file=sys.stderr)
+    print(f"  Parquet 落盘总计:   {_format_mb(total_disk)}", file=sys.stderr)
+    print(f"  已完成年份列表:     {state.watermarks.get('completed_years', [])}", file=sys.stderr)
+    print(f"  连续完整年份水位:   {state.watermarks.get('last_complete_year')}", file=sys.stderr)
+    print(f"  最新覆盖交易日:     {state.watermarks.get('max_trading_date')}", file=sys.stderr)
+    print("=" * 68 + "\n", file=sys.stderr)
 
 
-def main() -> int:
-    args = parse_args()
+def run_download_rq(argv: Sequence[str] | None = None, *, root: Path | None = None) -> int:
+    root = (root or Path.cwd()).resolve()
+    argv = sys.argv[1:] if argv is None else argv
+    args = parse_args(argv)
+    end_dt = date.fromisoformat(args.end_date)
 
     logging.basicConfig(
         level=getattr(logging, args.log_level),
@@ -922,14 +918,14 @@ def main() -> int:
         datefmt="%H:%M:%S",
     )
 
-    _ensure_rqsdk_runtime()
-    rqdatac = _init_rqdatac(enable_bjse=args.include_bjse)
-    from rqdatac.share.errors import QuotaExceeded
+    result = _ensure_rqsdk_runtime(root, argv)
+    if result is not None:
+        return result
+    rqdatac = _init_rqdatac(enable_bjse=args.include_bjse, root=root)
 
-    raw_dir = args.raw_dir if args.raw_dir.is_absolute() else (REPO_ROOT / args.raw_dir)
+    raw_dir = root / args.raw_dir
     raw_dir.mkdir(parents=True, exist_ok=True)
     state = StateStore(raw_dir)
-    end_dt = date.fromisoformat(args.end_date)
     state.watermarks["target_start_date"] = f"{args.start_year}-01-01"
     state.watermarks["target_end_date"] = end_dt.isoformat()
 
@@ -945,6 +941,8 @@ def main() -> int:
         _format_mb(q_init["bytes_remaining"]) if q_init["bytes_limit"] > 0 else "不限",
         _format_mb(q_init["bytes_limit"]) if q_init["bytes_limit"] > 0 else "不限",
     )
+
+    from rqdatac.share.errors import QuotaExceeded
 
     t0 = time.time()
     safety_bytes = int(args.safety_margin_mb * 1024 * 1024)
@@ -1001,7 +999,7 @@ def main() -> int:
                 if q_curr["bytes_remaining"] < (est_bytes + safety_bytes):
                     logging.warning(
                         "触发整年边界流量保护! 剩余配额 %s 小于 %d 年度预计所需 %s + 安全垫 %s。"
-                        "已完整保留截至 %s 年末的数据，明日再次执行 `python scripts/download_rq_stocks.py` 即可自动续传!",
+                        "已完整保留截至 %s 年末的数据，明日再次执行相同命令即可自动续传!",
                         _format_mb(q_curr["bytes_remaining"]),
                         year,
                         _format_mb(est_bytes),
@@ -1038,4 +1036,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_download_rq())

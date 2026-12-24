@@ -22,8 +22,6 @@ from factorlib.core.overfitting_audit import (
 )
 from scipy import stats
 
-ROOT = Path(__file__).resolve().parents[2]
-
 
 def _naive_cscv_reference(
     returns_matrix: np.ndarray,
@@ -239,18 +237,19 @@ def test_audit_report_and_cli_execution(tmp_path: Path) -> None:
     out_md = tmp_path / "audit.md"
     out_html = tmp_path / "audit.html"
 
+    cmd = [Path(sys.executable).with_name("factorlib"), "audit", "overfitting"]
     help_proc = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "audit_overfitting.py"), "--help"],
+        [*cmd, "--help"],
         capture_output=True,
         text=True,
         check=False,
     )
-    assert help_proc.returncode == 0
+    assert help_proc.returncode == 0, help_proc.stderr
+    assert "--returns-csv" in help_proc.stdout
 
     cli_proc = subprocess.run(
         [
-            sys.executable,
-            str(ROOT / "scripts" / "audit_overfitting.py"),
+            *cmd,
             "--returns-csv",
             str(csv_path),
             "--n-splits",

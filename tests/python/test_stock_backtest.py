@@ -443,7 +443,7 @@ def test_benchmark_required_and_absolute_mode() -> None:
 def test_benchmark_override_window_and_reports(tmp_path: Path) -> None:
     import json
 
-    from scripts.run_stocks_research_suite import _summarize_backtest_with_excess
+    from factorlib.research.stocks_suite import _summarize_backtest_with_excess
 
     panel = _make_synthetic_stock_panel_data(7, 3).to_panel()
     panel.dates = np.array(
@@ -533,8 +533,7 @@ def test_invalid_benchmark_axes_and_gaps() -> None:
 
 def test_official_benchmark_loader_does_not_fill_gaps(tmp_path: Path) -> None:
     import polars as pl
-
-    from scripts.run_stocks_research_suite import _load_official_index_returns
+    from factorlib.research.stocks_suite import _load_official_index_returns
 
     days = np.array(["20231228", "20231229", "20240102", "20240103", "20240104"])
     path = tmp_path / "benchmark.parquet"

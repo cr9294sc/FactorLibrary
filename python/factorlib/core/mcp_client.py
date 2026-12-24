@@ -1,6 +1,7 @@
 """FactorLab 线上平台 MCP JSON-RPC 轻量客户端辅助模块 (core/mcp_client.py)。
 
-用于本地对账脚本 (`scripts/backtest_multi_factors.py` 等) 按需拉取线上因子定义与回测基准摘要。
+供 `factorlib factor probe` 和 `factorlib.markets.stocks.alpha_pool` 按需拉取
+线上因子定义与回测基准摘要。
 认证凭证从仓库根目录 `.env`（已 gitignore）或环境变量 `FACTORLAB_MCP_TOKEN` 读取。
 """
 

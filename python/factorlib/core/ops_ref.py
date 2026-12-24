@@ -3089,3 +3089,97 @@ OPS_REF_REGISTRY.update(
         "ts_multi_wls_resi": ts_multi_wls_resi,
     }
 )
+
+
+# 共享预处理的独立 float64 对账基准，不参与 Rust 算子注册。
+def ref_cs_mad_winsorize_f64(
+    mat: np.ndarray, mask: np.ndarray | None = None, *, n_mad: float = 5.0, min_names: int = 3
+) -> np.ndarray:
+    out = _clean(mat)
+    if mask is not None:
+        out[~mask] = np.nan
+    for row in out:
+        x = row[np.isfinite(row)]
+        if x.size >= min_names:
+            center = np.median(x)
+            mad = np.median(np.abs(x - center))
+            if mad > 1e-12:
+                limit = n_mad * 1.4826 * mad
+                row[:] = np.clip(row, center - limit, center + limit)
+    return out
+
+
+def ref_cs_zscore_f64(
+    mat: np.ndarray,
+    mask: np.ndarray | None = None,
+    *,
+    clip: float | None = None,
+    min_names: int = 2,
+    ddof: int = 0,
+) -> np.ndarray:
+    out = _clean(mat)
+    if mask is not None:
+        out[~mask] = np.nan
+    for row in out:
+        valid = np.isfinite(row)
+        x = row[valid]
+        if x.size < min_names:
+            row[:] = np.nan
+            continue
+        mean = np.mean(x)
+        std = np.std(x, ddof=ddof) if x.size > 1 else 0.0
+        row[valid] = 0.0 if std <= 1e-12 * max(1.0, abs(mean)) else (x - mean) / std
+    return out if clip is None else np.clip(out, -clip, clip)
+
+
+def ref_cs_rank_gauss_f64(
+    mat: np.ndarray,
+    mask: np.ndarray | None = None,
+    *,
+    min_names: int = 1,
+    clip: float | None = None,
+    eps: float | None = None,
+) -> np.ndarray:
+    from statistics import NormalDist
+
+    normal = NormalDist()
+    out = _clean(mat)
+    if mask is not None:
+        out[~mask] = np.nan
+    for row in out:
+        valid = np.isfinite(row)
+        x = row[valid]
+        if x.size < min_names:
+            row[:] = np.nan
+            continue
+        # 小样本直接计数，以半个并列组的质量定位分位数。
+        for j in np.flatnonzero(valid):
+            q = (np.count_nonzero(x < row[j]) + 0.5 * np.count_nonzero(x == row[j])) / x.size
+            if eps is not None:
+                q = min(1.0 - eps, max(eps, q))
+            row[j] = normal.inv_cdf(q)
+    return out if clip is None else np.clip(out, -clip, clip)
+
+
+def ref_causal_rolling_zscore_f64(
+    mat: np.ndarray,
+    mask: np.ndarray | None = None,
+    *,
+    window: int = 20,
+    min_periods: int = 5,
+    clip: float | None = 5.0,
+    ddof: int = 0,
+) -> np.ndarray:
+    data = _clean(mat)
+    if mask is not None:
+        data[~mask] = np.nan
+    out = np.full_like(data, np.nan)
+    for t, j in zip(*np.nonzero(np.isfinite(data)), strict=True):
+        history = data[max(0, t + 1 - window) : t + 1, j]
+        x = history[np.isfinite(history)]
+        if x.size < min_periods:
+            continue
+        mean = np.mean(x)
+        std = np.std(x, ddof=ddof) if x.size > 1 else 0.0
+        out[t, j] = 0.0 if std <= 1e-12 * max(1.0, abs(mean)) else (data[t, j] - mean) / std
+    return out if clip is None else np.clip(out, -clip, clip)

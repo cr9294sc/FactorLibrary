@@ -11,7 +11,7 @@
 3. **标签去 Beta**：支持逐日截面 `demean`（去均值）与 `sector`（去行业/板块均值）中性化；
 4. **Purged & Embargoed 切分与嵌套 Lockbox**：复用 `ml/splits.PurgedWalkForwardSplitter`，
    并在短样本/显式折数模式下核对标签成熟日早于下一阶段首日；
-5. **高内存效率滑窗采样**：仅缓存 Fold 缩放后的 `(T, N, C)` float32 立方体，按日批（Day Batch）或
+5. **高内存效率滑窗采样**：仅缓存跨折共享的 `(T, N, C)` float32 立方体，按日批（Day Batch）或
    池化（Pooled）动态切片 `[t - L + 1 .. t]` 滑窗，支持大截面 A 股训练而不爆显存。
 """
 
@@ -19,13 +19,11 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
-from scipy.special import ndtri
-from scipy.stats import rankdata
 
 from factorlib.core.labels import (
     assert_label_maturity,
@@ -34,8 +32,15 @@ from factorlib.core.labels import (
     validate_trading_dates,
 )
 from factorlib.core.panel import Panel
-from factorlib.core.preprocess import build_ex_ante_mask, loss_mask
-from factorlib.ml.dataset import mad_winsorize
+from factorlib.core.preprocess import (
+    CausalRollingZScore,
+    build_ex_ante_mask,
+    causal_rolling_zscore,
+    loss_mask,
+    preprocess_feature_matrix,
+    resolve_preprocessing_steps,
+)
+from factorlib.ml.dataset import check_chunk_days
 from factorlib.ml.splits import PurgedWalkForwardSplitter, WalkForwardFold
 
 logger = logging.getLogger(__name__)
@@ -65,32 +70,24 @@ def causal_rolling_ts_zscore(
     clip: float = 5.0,
 ) -> np.ndarray:
     """严格因果历史滚动时序 Z-Score：t 日仅依赖 `[max(0, t-W+1) .. t]` 历史观测。"""
-    arr = np.array(mat, dtype=np.float64, copy=True)
-    arr[~np.isfinite(arr)] = np.nan
-    arr[~np.asarray(valid_mask, dtype=bool)] = np.nan
-    t_len, n_cols = arr.shape
-    out = np.full((t_len, n_cols), np.nan, dtype=np.float64)
     w = max(2, int(window))
-    mp = max(2, min(w, int(min_periods)))
+    return causal_rolling_zscore(
+        mat,
+        np.asarray(valid_mask, dtype=bool),
+        window=w,
+        min_periods=max(2, min(w, int(min_periods))),
+        clip=clip,
+        dtype=np.float64,
+    )
 
-    for j in range(n_cols):
-        col = arr[:, j]
-        for t in range(t_len):
-            v = col[t]
-            if not np.isfinite(v):
-                continue
-            s = max(0, t - w + 1)
-            hist = col[s : t + 1]
-            fin = hist[np.isfinite(hist)]
-            if len(fin) < mp:
-                continue
-            mu = float(np.mean(fin))
-            sd = float(np.std(fin))
-            if sd > 1e-12:
-                out[t, j] = float(np.clip((v - mu) / sd, -clip, clip))
-            else:
-                out[t, j] = 0.0
-    return out
+
+def _normalization_steps(method: str) -> tuple[str, ...]:
+    mode = str(method).strip().lower()
+    if mode == "none":
+        return ()
+    if mode not in ("rank_gauss", "cs_zscore"):
+        raise ValueError(f"不支持的 DL 特征截面归一化模式: {method!r}")
+    return ("mad_winsorize", mode)
 
 
 def cross_sectional_normalize_feature(
@@ -104,43 +101,20 @@ def cross_sectional_normalize_feature(
     causal_ts_window: int | None = None,
 ) -> np.ndarray:
     """单特征严格逐日因果归一化（绝不读取未来交易日）。"""
-    clean = np.array(mat, dtype=np.float64, copy=True)
-    clean[~np.isfinite(clean)] = np.nan
     mask = np.asarray(valid_mask, dtype=bool)
-    clean[~mask] = np.nan
-
     if causal_ts_window is not None and causal_ts_window > 1:
-        clean = causal_rolling_ts_zscore(clean, mask, window=int(causal_ts_window))
-
-    mode = str(method).strip().lower()
-    if mode == "none":
-        return np.asfortranarray(clean, dtype=np.float64)
-
-    wins = mad_winsorize(clean, mask=mask, n_mad=n_mad)
-    t_len, n_cols = wins.shape
-    out = np.full((t_len, n_cols), np.nan, dtype=np.float64, order="F")
-
-    for t in range(t_len):
-        vm = mask[t, :] & np.isfinite(wins[t, :])
-        idx = np.where(vm)[0]
-        m = len(idx)
-        if m < min_names:
-            continue
-        vals = wins[t, idx]
-        if mode == "rank_gauss":
-            if float(np.std(vals)) <= 1e-12:
-                out[t, idx] = 0.0
-            else:
-                ranks = rankdata(vals, method="average")
-                q = np.clip((ranks - 0.5) / m, 1e-4, 1.0 - 1e-4)
-                out[t, idx] = np.clip(ndtri(q), -clip, clip)
-        elif mode == "cs_zscore":
-            mu = float(np.mean(vals))
-            sd = float(np.std(vals))
-            out[t, idx] = np.clip((vals - mu) / sd, -clip, clip) if sd > 1e-12 else 0.0
-        else:
-            raise ValueError(f"不支持的 DL 特征截面归一化模式: {method!r}")
-    return out
+        mat = causal_rolling_ts_zscore(mat, mask, window=causal_ts_window)
+    out, _ = preprocess_feature_matrix(
+        mat,
+        mask,
+        steps=_normalization_steps(method),
+        n_mad=n_mad,
+        clip=clip,
+        min_names=min_names,
+        eps=1e-4,
+        dtype=np.float64,
+    )
+    return np.asfortranarray(out)
 
 
 def neutralize_label_cross_section(
@@ -193,9 +167,93 @@ def neutralize_label_cross_section(
     return out
 
 
+_EXACT_LIMIT = 2_000_000
+_HIST_BINS = 4096
+
+
+def _training_blocks(
+    channel: np.ndarray,
+    mask: np.ndarray,
+    rows: np.ndarray,
+    chunk_days: int,
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    for start in range(0, rows.size, chunk_days):
+        days = rows[start : start + chunk_days]
+        block = channel[days]
+        yield block, mask[days] & np.isfinite(block)
+
+
+def _channel_bounds(
+    channel: np.ndarray,
+    mask: np.ndarray,
+    rows: np.ndarray,
+    chunk_days: int,
+    percentiles: tuple[float, float],
+) -> tuple[float, float] | None:
+    """小样本保留单通道精确值，大样本用同一全局范围分桶。"""
+    buffer = np.empty(min(rows.size * channel.shape[1], _EXACT_LIMIT), dtype=np.float64)
+    count = 0
+    minimum, maximum = np.inf, -np.inf
+    for block, valid in _training_blocks(channel, mask, rows, chunk_days):
+        values = block[valid]
+        if not values.size:
+            continue
+        minimum = min(minimum, float(values.min()))
+        maximum = max(maximum, float(values.max()))
+        if count + values.size <= _EXACT_LIMIT:
+            buffer[count : count + values.size] = values
+        count += values.size
+    if count < 4:
+        return None
+    if minimum == maximum:
+        return minimum, maximum
+    if count <= _EXACT_LIMIT:
+        lo, hi = np.percentile(buffer[:count], percentiles, overwrite_input=True)
+    else:
+        del buffer
+        edges = np.linspace(minimum, maximum, _HIST_BINS + 1)
+        histogram = np.zeros(_HIST_BINS, dtype=np.int64)
+        for block, valid in _training_blocks(channel, mask, rows, chunk_days):
+            histogram += np.histogram(block[valid], bins=edges)[0]
+        cumulative = histogram.cumsum()
+        ranks = np.asarray(percentiles) * ((count - 1) / 100)
+        bins = np.searchsorted(cumulative, ranks, side="right")
+        fractions = 1 + (ranks - cumulative[bins]) / histogram[bins]
+        lo, hi = edges[bins] + fractions * (edges[bins + 1] - edges[bins])
+    return (float(lo), float(hi)) if hi > lo else (minimum, maximum)
+
+
+def _clipped_moments(
+    channel: np.ndarray,
+    mask: np.ndarray,
+    rows: np.ndarray,
+    chunk_days: int,
+    lo: float,
+    hi: float,
+) -> tuple[float, float]:
+    # Chan 合并的统计单元固定为交易日，改变读取块大小不会改变浮点求和顺序。
+    count = 0
+    mean = m2 = 0.0
+    for block, valid in _training_blocks(channel, mask, rows, chunk_days):
+        for day, selected in zip(block, valid, strict=True):
+            values = day[selected].astype(np.float64, copy=False)
+            n = values.size
+            if not n:
+                continue
+            np.clip(values, lo, hi, out=values)
+            day_mean = float(values.mean())
+            values -= day_mean
+            delta = day_mean - mean
+            total = count + n
+            m2 += float(values @ values) + delta * delta * count * n / total
+            mean += delta * n / total
+            count = total
+    return mean, float(np.sqrt(m2 / count))
+
+
 @dataclass
 class FoldScaler:
-    """Fold 内部参数化缩放器：严格仅在当前 Fold 的 `train_indices` 内部拟合分布边界。"""
+    """仅在本折训练日拟合，分位点和截断后统计量逐通道计算。"""
 
     q_low: np.ndarray | None = None
     q_high: np.ndarray | None = None
@@ -210,56 +268,64 @@ class FoldScaler:
         x_cube: np.ndarray,
         valid_mask: np.ndarray,
         train_indices: np.ndarray,
+        *,
+        chunk_days: int = 64,
     ) -> FoldScaler:
-        if len(train_indices) == 0:
+        check_chunk_days(chunk_days)
+        rows = np.asarray(train_indices)
+        if not rows.size:
             raise ValueError("FoldScaler.fit 收到空的 train_indices")
-        t_len, n_cols, n_ch = x_cube.shape
-        del t_len, n_cols
-        tr_x = x_cube[train_indices]  # (T_tr, N, C)
-        tr_m = np.asarray(valid_mask[train_indices], dtype=bool)
+        if (
+            rows.ndim != 1
+            or rows.dtype.kind not in "iu"
+            or np.any(rows < 0)
+            or np.any(rows >= len(x_cube))
+        ):
+            raise ValueError("train_indices 必须是一维有效交易日索引")
+        if x_cube.ndim != 3 or valid_mask.shape != x_cube.shape[:2] or valid_mask.dtype != np.bool_:
+            raise ValueError("FoldScaler 需要 (T,N,C) 特征和 (T,N) 布尔掩码")
+        if not 0 <= self.low_pct <= self.high_pct <= 100:
+            raise ValueError("分位点必须满足 0 <= low_pct <= high_pct <= 100")
 
-        q_lo = np.zeros(n_ch, dtype=np.float64)
-        q_hi = np.zeros(n_ch, dtype=np.float64)
-        means = np.zeros(n_ch, dtype=np.float64)
-        stds = np.ones(n_ch, dtype=np.float64)
-
+        n_ch = x_cube.shape[-1]
+        q_lo = np.full(n_ch, -10.0)
+        q_hi = np.full(n_ch, 10.0)
+        means = np.zeros(n_ch)
+        stds = np.ones(n_ch)
         for c in range(n_ch):
-            ch_vals = tr_x[:, :, c]
-            fin = ch_vals[tr_m & np.isfinite(ch_vals)]
-            if len(fin) < 4:
-                q_lo[c], q_hi[c], means[c], stds[c] = -10.0, 10.0, 0.0, 1.0
+            channel = x_cube[..., c]
+            bounds = _channel_bounds(
+                channel, valid_mask, rows, chunk_days, (self.low_pct, self.high_pct)
+            )
+            if bounds is None:
                 continue
-            lo = float(np.percentile(fin, self.low_pct))
-            hi = float(np.percentile(fin, self.high_pct))
-            if hi <= lo:
-                lo, hi = float(np.min(fin)), float(np.max(fin))
-            clipped = np.clip(fin, lo, hi)
-            mu = float(np.mean(clipped))
-            sd = float(np.std(clipped))
-            q_lo[c] = lo
-            q_hi[c] = hi
-            means[c] = mu
+            q_lo[c], q_hi[c] = bounds
+            means[c], sd = _clipped_moments(channel, valid_mask, rows, chunk_days, *bounds)
             stds[c] = sd if sd > 1e-8 else 1.0
-
-        self.q_low = q_lo
-        self.q_high = q_hi
-        self.mean = means
-        self.std = stds
+        self.q_low, self.q_high = q_lo, q_hi
+        self.mean, self.std = means, stds
         return self
 
-    def transform(self, x_cube: np.ndarray) -> np.ndarray:
+    def transform_slice(self, x_slice: np.ndarray) -> np.ndarray:
         if self.q_low is None or self.q_high is None or self.mean is None or self.std is None:
             raise RuntimeError("FoldScaler 尚未 fit，无法调用 transform")
-        out = np.array(x_cube, dtype=np.float32, copy=True)
-        n_ch = out.shape[-1]
-        for c in range(n_ch):
-            ch = out[..., c]
-            fin = np.isfinite(ch)
-            vals = np.clip(ch[fin], float(self.q_low[c]), float(self.q_high[c]))
-            vals = (vals - float(self.mean[c])) / float(self.std[c])
-            vals = np.clip(vals, -self.clip_z, self.clip_z)
-            ch[~fin] = 0.0
-            ch[fin] = vals.astype(np.float32)
+        if not x_slice.ndim or x_slice.shape[-1] != len(self.mean):
+            raise ValueError("特征通道数与 FoldScaler 不一致")
+        out = np.array(x_slice, dtype=np.float32, copy=True)
+        finite = np.isfinite(out)
+        np.clip(out, self.q_low, self.q_high, out=out)
+        np.subtract(out, self.mean, out=out)
+        np.divide(out, self.std, out=out)
+        np.clip(out, -self.clip_z, self.clip_z, out=out)
+        out[~finite] = 0.0
+        return out
+
+    def transform(self, x_cube: np.ndarray, *, chunk_days: int = 64) -> np.ndarray:
+        check_chunk_days(chunk_days)
+        out = np.empty(x_cube.shape, dtype=np.float32)
+        for start in range(0, len(x_cube), chunk_days):
+            days = slice(start, start + chunk_days)
+            out[days] = self.transform_slice(x_cube[days])
         return out
 
 
@@ -272,7 +338,7 @@ class DLPreparedData:
     target_label: str
     dates: np.ndarray
     symbols: list[str]
-    x_raw_norm: np.ndarray  # (T, N, C) float64，每日因果截面归一化结果，待 FoldScaler 拟合
+    x_raw_norm: np.ndarray  # (T, N, C) float32，每日因果截面归一化结果，待 FoldScaler 拟合
     raw_valid_mask: np.ndarray  # (T, N, C) bool
     y_mat: np.ndarray  # (T, N) float64
     signal_mask: np.ndarray  # (T, N) bool，特征覆盖与历史预热均达标
@@ -287,8 +353,10 @@ class DLPreparedData:
         """兼容旧版监督样本掩码，缩放和推理使用 signal_mask。"""
         return self.loss_mask
 
-    def fit_scaler(self, train_indices: np.ndarray) -> FoldScaler:
-        return FoldScaler().fit(self.x_raw_norm, self.signal_mask, train_indices)
+    def fit_scaler(self, train_indices: np.ndarray, *, chunk_days: int = 64) -> FoldScaler:
+        return FoldScaler().fit(
+            self.x_raw_norm, self.signal_mask, train_indices, chunk_days=chunk_days
+        )
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -314,9 +382,8 @@ def resolve_sector_ids_causal(
     if sec_field is None:
         return np.zeros(n_cols, dtype=np.int64), 1
 
-    raw = np.array(panel.fields[sec_field], dtype=np.float64, copy=True)
     end_r = panel.T if train_end_row is None else max(1, min(panel.T, int(train_end_row) + 1))
-    sub = raw[:end_r, :]
+    sub = panel.fields[sec_field][:end_r, :]
 
     codes: list[int] = []
     for j in range(n_cols):
@@ -355,6 +422,10 @@ def prepare_dl_panel_data(
     seq_len: int = 20,
     min_hist_steps: int = 1,
     min_feature_coverage: float = 0.5,
+    chunk_days: int = 64,
+    pre_standardized: bool = False,
+    feature_sources: Mapping[str, str] | None = None,
+    memory_budget_bytes: int | None = None,
 ) -> DLPreparedData:
     """从 `Panel` 严格无前视地构造 1d DL 特征立方体与中性化标签。"""
     require_label_horizon(panel.labels, target_label)
@@ -392,26 +463,67 @@ def prepare_dl_panel_data(
     if not selected:
         raise ValueError("Panel 中未找到任何可用输入特征")
 
-    panel_mask = np.array(panel.valid_mask, dtype=bool, copy=True)
-    x_cube = np.stack([panel.fields[f] for f in selected], axis=-1, dtype=np.float64)
-    raw_valid = np.isfinite(x_cube) & panel_mask[..., None]
-    if causal_ts_window is not None and causal_ts_window > 1:
-        for c in range(len(selected)):
-            x_cube[..., c] = causal_rolling_ts_zscore(
-                x_cube[..., c], panel_mask, window=causal_ts_window
-            )
-    covered = build_ex_ante_mask(panel_mask, x_cube, min_feature_coverage=min_feature_coverage)
-    signal = _apply_history_requirement(covered, seq_len, min_hist_steps)
-
-    for c in range(len(selected)):
-        x_cube[..., c] = cross_sectional_normalize_feature(
-            x_cube[..., c],
-            signal,
-            method=feature_norm,
-            min_names=min_names,
+    check_chunk_days(chunk_days)
+    steps = _normalization_steps(feature_norm)
+    t_len, n_cols = panel.shape
+    cube_bytes = t_len * n_cols * len(selected) * np.dtype(np.float32).itemsize
+    if memory_budget_bytes is not None and cube_bytes > memory_budget_bytes:
+        raise MemoryError(
+            f"DL 特征立方体需要 {cube_bytes} 字节，超过内存预算 {memory_budget_bytes} 字节，"
+            "请减少特征或按云端规则执行"
         )
+    panel_mask = np.array(panel.valid_mask, dtype=bool, copy=True)
+    x_cube = np.empty((t_len, n_cols, len(selected)), dtype=np.float32)
+    raw_valid = np.empty(x_cube.shape, dtype=bool)
+    window = causal_ts_window or 0
+    starts = range(0, t_len, chunk_days)
+    for c, name in enumerate(selected):
+        raw = panel.fields[name]
+        np.isfinite(raw, out=raw_valid[..., c])
+        raw_valid[..., c] &= panel_mask
+        if window > 1:
+            rolling = CausalRollingZScore(window, min_periods=min(5, window))
+            for start in starts:
+                days = slice(start, start + chunk_days)
+                x_cube[days, :, c] = rolling.update(raw[days], panel_mask[days])
+
+    def coverage(mask: np.ndarray, *, use_cube: bool) -> np.ndarray:
+        result = np.empty_like(mask)
+        for start in starts:
+            days = slice(start, start + chunk_days)
+            features = x_cube[days] if use_cube else tuple(panel.fields[f][days] for f in selected)
+            result[days] = build_ex_ante_mask(
+                mask[days], features, min_feature_coverage=min_feature_coverage
+            )
+        return result
+
+    covered = coverage(panel_mask, use_cube=window > 1)
+    signal = _apply_history_requirement(covered, seq_len, min_hist_steps)
+    for c, name in enumerate(selected):
+        # 按原始来源核验一次，避免滚动标准化掩盖错误的来源声明。
+        raw = panel.fields[name]
+        applied = resolve_preprocessing_steps(
+            raw,
+            signal,
+            requested_steps=steps,
+            pre_standardized=pre_standardized,
+            feature_source=(feature_sources or {}).get(name, "panel_field"),
+        )
+        source = x_cube[..., c] if window > 1 else raw
+        for start in starts:
+            days = slice(start, start + chunk_days)
+            x_cube[days, :, c] = preprocess_feature_matrix(
+                source[days],
+                signal[days],
+                steps=applied,
+                min_names=min_names,
+                clip=4.0,
+                eps=1e-4,
+                chunk_days=chunk_days,
+                dtype=np.float32,
+            )[0]
     # 过小截面可能使某一通道无法归一化，补零前再次核对可用覆盖率。
-    signal = build_ex_ante_mask(signal, x_cube, min_feature_coverage=min_feature_coverage)
+    signal = coverage(signal, use_cube=True)
 
     sec_mat: np.ndarray | None = None
     if "sector" in panel.fields:
@@ -419,9 +531,8 @@ def prepare_dl_panel_data(
     elif "industry_code" in panel.fields:
         sec_mat = np.array(panel.fields["industry_code"], dtype=np.float64, copy=True)
 
-    y_raw = np.array(panel.labels[target_label], dtype=np.float64, copy=True)
     y_neut = neutralize_label_cross_section(
-        y_raw,
+        panel.labels[target_label],
         signal,
         method=label_neutralize,
         sector_mat=sec_mat,
@@ -623,24 +734,24 @@ def build_dl_folds(
 
 
 def gather_feature_windows(
-    x_scaled: np.ndarray,
+    x_cube: np.ndarray,
     day_indices: np.ndarray,
     seq_len: int,
+    *,
+    scaler: FoldScaler | None = None,
 ) -> np.ndarray:
-    """按交易日索引切片严格因果的历史滑窗 `(B_days, N, seq_len, C)`（t 日仅读 `[t-L+1..t]`）。"""
-    _, n_cols, n_ch = x_scaled.shape
-    b_len = len(day_indices)
-    l_len = max(1, int(seq_len))
-    x_win = np.zeros((b_len, n_cols, l_len, n_ch), dtype=np.float32)
-
-    for bi, t_i in enumerate(day_indices.tolist()):
-        start = t_i - l_len + 1
-        if start >= 0:
-            x_win[bi] = np.transpose(x_scaled[start : t_i + 1], (1, 0, 2))
-        else:
-            avail = t_i + 1
-            x_win[bi, :, l_len - avail :, :] = np.transpose(x_scaled[0 : t_i + 1], (1, 0, 2))
-
+    """只缩放真实历史，序列左侧补零不参与变换。"""
+    _, n_cols, n_ch = x_cube.shape
+    length = max(1, int(seq_len))
+    x_win = np.zeros((len(day_indices), n_cols, length, n_ch), dtype=np.float32)
+    for bi, day in enumerate(day_indices):
+        stop = int(day) + 1
+        if not 1 <= stop <= len(x_cube):
+            raise ValueError("day_indices 超出面板交易日范围")
+        history = x_cube[max(0, stop - length) : stop]
+        if scaler is not None:
+            history = scaler.transform_slice(history)
+        x_win[bi, :, -len(history) :] = history.transpose(1, 0, 2)
     return x_win
 
 

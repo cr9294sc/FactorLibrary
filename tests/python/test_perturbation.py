@@ -1384,3 +1384,38 @@ def test_stock_ledger_feedback_perturbation() -> None:
     assert np.any(base.positions[cutoff] > 0)
     assert np.any(base.positions[future] != changed.positions[future])
     assert np.any(np.abs(base.equity[future] - changed.equity[future]) > 1.0)
+
+
+@pytest.mark.parametrize("chunk_days", [None, 1, 7])
+def test_shared_preprocessing_preserves_history(chunk_days: int | None) -> None:
+    from factorlib.core.preprocess import causal_rolling_zscore, preprocess_feature_matrix
+
+    rng = np.random.default_rng(3101)
+    prices = rng.lognormal(mean=4, sigma=0.2, size=(39, 13))
+    mask = rng.random(prices.shape) > 0.1
+    cutoff = 17
+    history = slice(None, cutoff + 1)
+    future = slice(cutoff + 1, None)
+    changed = prices.copy()
+    changed[future] = rng.lognormal(mean=5, sigma=0.7, size=prices[future].shape)
+    changed[future, :3] = [np.nan, np.inf, -np.inf]
+    changed_mask = mask.copy()
+    changed_mask[future, 3] = False
+
+    def run(mat: np.ndarray, pool: np.ndarray) -> tuple[np.ndarray, ...]:
+        cross, _ = preprocess_feature_matrix(mat, pool, chunk_days=chunk_days)
+        rolling = causal_rolling_zscore(mat, pool, window=11, chunk_days=chunk_days)
+        chained, _ = preprocess_feature_matrix(
+            mat,
+            pool,
+            steps=("mad_winsorize", "rank_gauss", "causal_ts_zscore"),
+            causal_ts_window=11,
+            chunk_days=chunk_days,
+        )
+        return cross, rolling, chained
+
+    for base, perturbed in zip(run(prices, mask), run(changed, changed_mask), strict=True):
+        assert np.isfinite(base[cutoff]).any()
+        assert base[history].tobytes() == perturbed[history].tobytes()
+        assert np.isnan(perturbed[future, :4]).all()
+        assert np.any(np.abs(base[future, 4:] - perturbed[future, 4:]) > 1e-4)

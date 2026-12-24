@@ -28,6 +28,7 @@ from factorlib.core.panel import Panel
 from factorlib.core.preprocess import metric_mask
 from factorlib.dl.dataset import (
     DLPreparedData,
+    FoldScaler,
     build_dl_folds,
     gather_feature_windows,
     prepare_dl_panel_data,
@@ -40,6 +41,7 @@ from factorlib.dl.models import (
     normalize_model_arch,
 )
 from factorlib.dl.stitch import bag_seed_predictions, stitch_oos_folds
+from factorlib.ml.dataset import memory_budget_in_bytes, peak_rss_mb
 from factorlib.ml.splits import WalkForwardFold
 
 logger = logging.getLogger(__name__)
@@ -81,6 +83,8 @@ class DLTrainConfig:
     min_hist_steps: int = 1
     deterministic: bool = True
     min_feature_coverage: float = 0.5
+    chunk_days: int = 64
+    memory_budget_mb: float | None = None
 
     def resolved(self) -> dict[str, Any]:
         arch_key = normalize_model_arch(self.arch, market=self.market)
@@ -172,7 +176,8 @@ def _eval_rankicir_rust(
 def _predict_panel_only(
     model: torch.nn.Module,
     *,
-    x_scaled: np.ndarray,
+    x_cube: np.ndarray,
+    scaler: FoldScaler,
     signal_mask: np.ndarray,
     day_indices: np.ndarray,
     seq_len: int,
@@ -183,12 +188,12 @@ def _predict_panel_only(
 ) -> np.ndarray:
     model.eval()
     n_days = len(day_indices)
-    n_syms = x_scaled.shape[1]
+    n_syms = x_cube.shape[1]
     preds = np.full((n_days, n_syms), np.nan, dtype=np.float64)
 
     for s in range(0, n_days, max(1, batch_days)):
         sub_idx = day_indices[s : s + batch_days]
-        xw = gather_feature_windows(x_scaled, sub_idx, seq_len)
+        xw = gather_feature_windows(x_cube, sub_idx, seq_len, scaler=scaler)
         mw = signal_mask[sub_idx]
         x_t = torch.from_numpy(np.ascontiguousarray(xw)).to(device)
         m_t = torch.from_numpy(np.ascontiguousarray(mw)).to(device)
@@ -196,6 +201,7 @@ def _predict_panel_only(
         out_np = out_t.detach().cpu().numpy().astype(np.float64)
         out_np[~mw] = np.nan
         preds[s : s + len(sub_idx)] = out_np
+        del xw, x_t, out_t
     return preds
 
 
@@ -212,16 +218,31 @@ def _train_single_fold(
     total_folds: int,
     progress_callback: Callable[[dict[str, Any], str], None] | None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    t_len, n_syms, n_feats = prepared.shape
-    del t_len
+    _, n_syms, n_feats = prepared.shape
     seq_len = max(1, int(cfg.seq_len))
     batch_days = max(1, int(resolved["batch_days"]))
     horizon = int(resolved["horizon"])
-
     fold.assert_maturity(horizon)
-    # 1. 严格因果 FoldScaler：仅使用当前折 train_indices
-    scaler = prepared.fit_scaler(fold.train_indices)
-    x_scaled = scaler.transform(prepared.x_raw_norm)
+
+    # 预算覆盖准备好的数组与日批输入。换手损失可能同时持有相邻两日的窗口。
+    window_bytes = seq_len * n_feats * np.dtype(np.float32).itemsize
+    mask_bytes = prepared.signal_mask.itemsize
+    train_bytes = window_bytes + prepared.y_mat.itemsize + 2 * mask_bytes
+    if cfg.turnover_weight > 0.0:
+        train_bytes += window_bytes + 2 * mask_bytes
+    infer_days = min(batch_days, max(fold.n_val, fold.n_test))
+    peak_batch_bytes = infer_days * n_syms * (window_bytes + mask_bytes)
+    budget = memory_budget_in_bytes(cfg.memory_budget_mb)
+    if budget is not None:
+        prepared_bytes = sum(a.nbytes for a in vars(prepared).values() if isinstance(a, np.ndarray))
+        batch_bound = max(peak_batch_bytes, min(batch_days, fold.n_train) * n_syms * train_bytes)
+        if prepared_bytes + batch_bound > budget:
+            raise MemoryError(
+                f"DL 准备数据 {prepared_bytes} 字节和单批输入 {batch_bound} 字节"
+                f"超过内存预算 {budget} 字节，请减小 batch_days 或按云端规则执行"
+            )
+
+    scaler = prepared.fit_scaler(fold.train_indices, chunk_days=cfg.chunk_days)
 
     train_end_max = int(np.max(fold.train_indices))
     sector_ids_np, n_sectors = resolve_sector_ids_causal(panel, train_end_row=train_end_max)
@@ -288,8 +309,9 @@ def _train_single_fold(
 
             for b_start in range(0, len(shuffled), batch_days):
                 day_b = shuffled[b_start : b_start + batch_days]
-                xw = gather_feature_windows(x_scaled, day_b, seq_len)
+                xw = gather_feature_windows(prepared.x_raw_norm, day_b, seq_len, scaler=scaler)
                 signal = prepared.signal_mask[day_b]
+                batch_bytes = xw.nbytes + signal.size * (prepared.y_mat.itemsize + 2 * mask_bytes)
                 x_t = torch.from_numpy(xw).to(device)
                 signal_t = torch.from_numpy(signal).to(device)
                 y_t = torch.from_numpy(prepared.y_mat[day_b]).to(device, dtype=torch.float32)
@@ -300,15 +322,21 @@ def _train_single_fold(
                     prev_days = np.maximum(day_b - 1, 0)
                     prev_signal = prepared.signal_mask[prev_days] & (day_b[:, None] > 0)
                     both = signal & prev_signal
+                    batch_bytes += prev_signal.nbytes + both.nbytes
                     if both.any():
-                        prev_x = gather_feature_windows(x_scaled, prev_days, seq_len)
+                        prev_x = gather_feature_windows(
+                            prepared.x_raw_norm, prev_days, seq_len, scaler=scaler
+                        )
                         prev_pred_t = model(
                             torch.from_numpy(prev_x).to(device),
                             symbol_ids=symbol_ids_t,
                             sector_ids=sector_ids_t,
                             valid_mask=torch.from_numpy(prev_signal).to(device),
                         )
+                        batch_bytes += prev_x.nbytes
+                        del prev_x
 
+                peak_batch_bytes = max(peak_batch_bytes, batch_bytes)
                 optimizer.zero_grad(set_to_none=True)
                 pred_t = model(
                     x_t,
@@ -325,18 +353,19 @@ def _train_single_fold(
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                     optimizer.step()
+                del xw, x_t, pred_t, prev_pred_t, loss
 
             scheduler.step()
 
             # Validation epoch check via Rust RankICIR
-            infer_batch = max(batch_days, 8)
             val_pred = _predict_panel_only(
                 model,
-                x_scaled=x_scaled,
+                x_cube=prepared.x_raw_norm,
+                scaler=scaler,
                 signal_mask=prepared.signal_mask,
                 day_indices=fold.val_indices,
                 seq_len=seq_len,
-                batch_days=infer_batch,
+                batch_days=batch_days,
                 symbol_ids_t=symbol_ids_t,
                 sector_ids_t=sector_ids_t,
                 device=device,
@@ -357,25 +386,26 @@ def _train_single_fold(
                     break
 
         model.load_state_dict(best_state)
-        infer_batch = max(batch_days, 8)
         final_val_pred = _predict_panel_only(
             model,
-            x_scaled=x_scaled,
+            x_cube=prepared.x_raw_norm,
+            scaler=scaler,
             signal_mask=prepared.signal_mask,
             day_indices=fold.val_indices,
             seq_len=seq_len,
-            batch_days=infer_batch,
+            batch_days=batch_days,
             symbol_ids_t=symbol_ids_t,
             sector_ids_t=sector_ids_t,
             device=device,
         )
         final_test_pred = _predict_panel_only(
             model,
-            x_scaled=x_scaled,
+            x_cube=prepared.x_raw_norm,
+            scaler=scaler,
             signal_mask=prepared.signal_mask,
             day_indices=fold.test_indices,
             seq_len=seq_len,
-            batch_days=infer_batch,
+            batch_days=batch_days,
             symbol_ids_t=symbol_ids_t,
             sector_ids_t=sector_ids_t,
             device=device,
@@ -427,6 +457,9 @@ def _train_single_fold(
     diag = {
         "fold": fold_display_idx + 1,
         "is_lockbox": bool(is_lockbox),
+        "peak_batch_bytes": peak_batch_bytes,
+        "scaler_chunk_days": int(cfg.chunk_days),
+        "peak_rss_mb": peak_rss_mb(),
         "train_range": [str(fold.train_dates[0]), str(fold.train_dates[-1])],
         "valid_range": [str(fold.val_dates[0]), str(fold.val_dates[-1])],
         "test_range": [str(fold.test_dates[0]), str(fold.test_dates[-1])],
@@ -465,6 +498,8 @@ def train_dl_walk_forward(
         min_hist_steps=config.min_hist_steps,
         min_feature_coverage=config.min_feature_coverage,
         min_names=max(3, int(config.min_names)),
+        chunk_days=config.chunk_days,
+        memory_budget_bytes=memory_budget_in_bytes(config.memory_budget_mb),
     )
 
     folds, lockbox_fold = build_dl_folds(
@@ -570,6 +605,12 @@ def train_dl_walk_forward(
         **asdict(config),
         **resolved,
         "device_used": str(device),
+        "memory_stats": {
+            "peak_batch_bytes": max(d["peak_batch_bytes"] for d in fold_diags),
+            "peak_rss_mb": peak_rss_mb(),
+            "cube_bytes": prepared.x_raw_norm.nbytes,
+            "streaming_fold_scaler": True,
+        },
         "feature_names": prepared.feature_names,
         "n_sectors": prepared.n_sectors,
         "selection_icir": round(float(sel_icir), 4),

@@ -11,13 +11,14 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import polars as pl
+from numpy.typing import DTypeLike
 from scipy.stats import spearmanr
 
 from factorlib.core.config import MLConfig
@@ -28,7 +29,7 @@ from factorlib.core.probe import FactorDefinition, evaluate_factor_definition
 from factorlib.core.protocols import resolve_panel_market
 from factorlib.core.registry import FactorRecord, FactorRegistry, FeatureSetRecord
 from factorlib.core.runs import RunTracker
-from factorlib.ml.dataset import MLDatasetBuilder
+from factorlib.ml.dataset import MLDatasetBuilder, memory_budget_in_bytes, peak_rss_mb
 from factorlib.ml.models import (
     EqualWeightModel,
     LightGBMModel,
@@ -54,6 +55,7 @@ class WalkForwardResult:
     mask: np.ndarray
     target_label: str
     target_matrix: np.ndarray
+    memory_stats: dict[str, Any] = field(default_factory=dict)
 
     def to_parquet(self, out_path: str | Path) -> None:
         """向量化保存样本外多模型预测宽表为 parquet 文件。"""
@@ -62,8 +64,8 @@ class WalkForwardResult:
 
         d_idx, s_idx = np.where(self.mask)
         data_dict: dict[str, Any] = {
-            "trading_date": [str(self.dates[t]) for t in d_idx],
-            "symbol": [self.symbols[s] for s in s_idx],
+            "trading_date": pl.Series([str(d) for d in self.dates], dtype=pl.String).gather(d_idx),
+            "symbol": pl.Series(self.symbols, dtype=pl.String).gather(s_idx),
         }
 
         # 写入真实目标标签
@@ -109,7 +111,8 @@ def _calc_rank_ic(
 ) -> dict[str, float]:
     """计算单个模型预测矩阵 (T, N) 在指定时段内的截面 RankIC 及统计量。"""
     T = pred.shape[0]
-    daily_ics: list[float] = []
+    daily_ics = np.empty(T, dtype=np.float64)
+    n_days = 0
 
     for t in range(T):
         valid = metric_mask(mask[t] & np.isfinite(pred[t]), target[t])
@@ -117,10 +120,10 @@ def _calc_rank_ic(
             continue
         corr, _ = spearmanr(pred[t, valid], target[t, valid])
         if not np.isnan(corr):
-            daily_ics.append(float(corr))
+            daily_ics[n_days] = corr
+            n_days += 1
 
-    arr = np.array(daily_ics)
-    n_days = len(arr)
+    arr = daily_ics[:n_days]
     if n_days == 0:
         return {
             "ic_mean": 0.0,
@@ -259,6 +262,11 @@ class WalkForwardPipeline:
         tracker: RunTracker | None = None,
         *,
         min_feature_coverage: float = 0.5,
+        chunk_days: int = 64,
+        feature_dtype: DTypeLike = np.float32,
+        pre_standardized: bool = False,
+        feature_sources: Mapping[str, str] | None = None,
+        memory_budget_mb: float | None = None,
     ) -> WalkForwardResult:
         """执行全流程 Purged Walk-Forward 滚动重训与合成。"""
         # 1. 因子特征预处理
@@ -270,6 +278,11 @@ class WalkForwardPipeline:
             preprocess=True,
             rank_gauss_target=False,
             min_feature_coverage=min_feature_coverage,
+            chunk_days=chunk_days,
+            feature_dtype=feature_dtype,
+            pre_standardized=pre_standardized,
+            feature_sources=feature_sources,
+            memory_budget_bytes=memory_budget_in_bytes(memory_budget_mb),
         )
 
         target_mat = np.asfortranarray(self.panel.get_label(self.config.target_label))
@@ -289,20 +302,19 @@ class WalkForwardPipeline:
         feature_importances: dict[int, dict[str, float]] = {}
 
         # 3. 逐折推进演化与训练
-        evaluated_indices: list[np.ndarray] = []
+        peak_bytes = 0
         total_folds = len(folds)
         for fold in folds:
             pred_year = fold.predict_year
-            train_ds, val_ds, test_ds = ds_builder.get_fold_datasets(fold)
-
-            if not (train_ds.n_samples and val_ds.n_samples and test_ds.n_samples):
-                logger.warning(
-                    "跳过 %d 年折，样本不足 train=%d val=%d test=%d",
-                    pred_year,
-                    train_ds.n_samples,
-                    val_ds.n_samples,
-                    test_ds.n_samples,
-                )
+            fold.assert_maturity(ds_builder.horizon)
+            ds_builder.check_train_val_budget(fold)
+            train_ds = ds_builder.build_slice(fold.train_indices)
+            val_ds = ds_builder.build_slice(fold.val_indices)
+            train_val_bytes = train_ds.nbytes + val_ds.nbytes
+            peak_bytes = max(peak_bytes, train_val_bytes)
+            if not (train_ds.n_samples and val_ds.n_samples):
+                logger.warning("跳过 %d 年折，训练或验证样本不足", pred_year)
+                del train_ds, val_ds
                 continue
 
             if tracker is not None:
@@ -320,55 +332,26 @@ class WalkForwardPipeline:
                 "predict_year": pred_year,
                 "n_train": train_ds.n_samples,
                 "n_val": val_ds.n_samples,
-                "n_test": test_ds.n_samples,
+                "n_test": 0,
+                "train_val_bytes": train_val_bytes,
                 "models": {},
             }
 
-            # 模型 1: Equal Weight
+            fitted: dict[str, EqualWeightModel | RollingICIRModel | RidgeModel | LightGBMModel] = {}
             if "equal_weight" in self.config.models:
-                ew = EqualWeightModel().fit(train_ds.X)
-                pred_ew = ew.predict(test_ds.X)
-                ds_builder.reconstruct_panel(
-                    pred_ew,
-                    test_ds.date_indices,
-                    test_ds.symbol_indices,
-                    out_matrix=pred_matrices["equal_weight"],
-                )
-                fold_record["models"]["equal_weight"] = _fold_rank_ic(pred_ew, test_ds.y)
-
-            # 模型 2: Rolling ICIR
+                fitted["equal_weight"] = EqualWeightModel().fit(train_ds.X)
             if "rolling_icir" in self.config.models:
-                icir = RollingICIRModel().fit(
+                fitted["rolling_icir"] = RollingICIRModel().fit(
                     train_ds.X, train_ds.y, date_indices=train_ds.date_indices
                 )
-                pred_icir = icir.predict(test_ds.X)
-                ds_builder.reconstruct_panel(
-                    pred_icir,
-                    test_ds.date_indices,
-                    test_ds.symbol_indices,
-                    out_matrix=pred_matrices["rolling_icir"],
-                )
-                fold_record["models"]["rolling_icir"] = _fold_rank_ic(pred_icir, test_ds.y)
-
-            # 模型 3: Ridge
             if "ridge" in self.config.models:
-                ridge = RidgeModel().fit(
+                fitted["ridge"] = RidgeModel().fit(
                     train_ds.X,
                     train_ds.y,
                     date_indices=train_ds.date_indices,
                     X_val=val_ds.X,
                     y_val=val_ds.y,
                 )
-                pred_ridge = ridge.predict(test_ds.X)
-                ds_builder.reconstruct_panel(
-                    pred_ridge,
-                    test_ds.date_indices,
-                    test_ds.symbol_indices,
-                    out_matrix=pred_matrices["ridge"],
-                )
-                fold_record["models"]["ridge"] = _fold_rank_ic(pred_ridge, test_ds.y)
-
-            # 模型 4: LightGBM
             if "lightgbm" in self.config.models:
                 lgbm = LightGBMModel.from_config(
                     self.config.lightgbm, feature_names=ds_builder.feature_names
@@ -382,33 +365,62 @@ class WalkForwardPipeline:
                     groups=train_ds.groups,
                     groups_val=val_ds.groups,
                 )
-                pred_lgb = lgbm.predict(test_ds.X)
-                ds_builder.reconstruct_panel(
-                    pred_lgb,
-                    test_ds.date_indices,
-                    test_ds.symbol_indices,
-                    out_matrix=pred_matrices["lightgbm"],
-                )
-                fold_record["models"]["lightgbm"] = _fold_rank_ic(pred_lgb, test_ds.y)
+                fitted["lightgbm"] = lgbm
                 feature_importances[pred_year] = lgbm.get_feature_importances()
+                del lgbm
 
+            del train_ds, val_ds
+            test_peak = 0
+            for test_ds in ds_builder.iter_slice_chunks(
+                fold.test_indices, require_target=False, chunk_days=chunk_days
+            ):
+                test_peak = max(test_peak, test_ds.nbytes)
+                fold_record["n_test"] += test_ds.n_samples
+                if test_ds.n_samples:
+                    for name in fitted:
+                        ds_builder.reconstruct_panel(
+                            fitted[name].predict(test_ds.X),
+                            test_ds.date_indices,
+                            test_ds.symbol_indices,
+                            out_matrix=pred_matrices[name],
+                        )
+                del test_ds
+
+            if not fold_record["n_test"]:
+                logger.warning("跳过 %d 年折，测试样本不足", pred_year)
+                feature_importances.pop(pred_year, None)
+                del fitted
+                continue
+
+            # 使用回填结果保留全折秩相关口径，连续交易日直接取视图。
+            rows = fold.test_indices
+            test_rows = (
+                slice(rows[0], rows[-1] + 1) if rows[-1] - rows[0] + 1 == len(rows) else rows
+            )
+            for name in fitted:
+                fold_record["models"][name] = _fold_rank_ic(
+                    pred_matrices[name][test_rows], target_mat[test_rows]
+                )
+            del fitted
+            peak_bytes = max(peak_bytes, test_peak)
+            fold_record.update(
+                test_chunk_peak_bytes=test_peak,
+                peak_slice_bytes=max(train_val_bytes, test_peak),
+                peak_rss_mb=peak_rss_mb(),
+            )
             fold_records.append(fold_record)
-            evaluated_indices.append(fold.test_indices)
 
         if not fold_records:
             raise ValueError("所有 Walk-Forward 折均缺少有效样本")
 
         # 4. 汇总全测试集时段的截面 RankIC 指标
-        all_test_dates = np.concatenate(evaluated_indices)
-        all_test_mask = np.zeros(self.panel.shape, dtype=bool)
-        all_test_mask[all_test_dates, :] = ds_builder.signal_mask[all_test_dates, :]
-
+        # 未参与测试的行未回填预测，_calc_rank_ic 会过滤这些 NaN。
         metrics_summary: dict[str, dict[str, float]] = {}
         for m in self.config.models:
             m_metrics = _calc_rank_ic(
                 pred=pred_matrices[m],
                 target=target_mat,
-                mask=all_test_mask,
+                mask=ds_builder.signal_mask,
             )
             metrics_summary[m] = m_metrics
 
@@ -423,4 +435,10 @@ class WalkForwardPipeline:
             mask=ds_builder.signal_mask,
             target_label=self.config.target_label,
             target_matrix=target_mat,
+            memory_stats={
+                "peak_slice_bytes": peak_bytes,
+                "peak_rss_mb": peak_rss_mb(),
+                "feature_dtype": ds_builder.feature_dtype.name,
+                "chunk_days": int(chunk_days),
+            },
         )

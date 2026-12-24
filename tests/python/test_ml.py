@@ -689,3 +689,134 @@ def test_walk_forward_predicts_entire_unlabeled_fold(synthetic_ml_panel) -> None
         assert np.isfinite(result.predictions[model][-60:]).all()
         assert result.metrics[model]["valid_days"] == 0
         assert np.isnan(result.fold_metrics[0]["models"][model])
+
+
+@pytest.mark.parametrize("field", ["train_indices", "val_indices", "test_indices"])
+@pytest.mark.parametrize(
+    "indices",
+    [
+        np.array([2, 0, 1], dtype=np.uint64),
+        np.array([0, 1, 1]),
+        np.array([-1, 0, 1]),
+        np.array([[0, 1]]),
+    ],
+    ids=["shuffled", "duplicate", "negative", "matrix"],
+)
+def test_fold_rejects_invalid_time_indices(field: str, indices: np.ndarray) -> None:
+    from dataclasses import replace
+
+    train, val, test = np.arange(9).reshape(3, 3)
+    empty = np.empty(0, dtype=np.int64)
+    fold = WalkForwardFold(0, 2020, train, val, test, train, val, test, empty, empty)
+    with pytest.raises(ValueError, match=field):
+        replace(fold, **{field: indices})
+
+
+@pytest.mark.parametrize("require_target", [True, False])
+def test_readonly_ml_slice_chunk_parity(
+    synthetic_ml_panel: tuple[Panel, dict[str, np.ndarray], dict[str, int]], require_target: bool
+) -> None:
+    panel, factors, signs = synthetic_ml_panel
+    target = panel.labels["y_5"].copy()
+    target[::4, 1] = np.nan
+    target[7] = np.nan
+    for matrix in factors.values():
+        matrix.setflags(write=False)
+    before = {name: matrix.copy() for name, matrix in factors.items()}
+    rows = np.arange(73)
+    baseline = {}
+    for size in (1, 7, 64):
+        builder = MLDatasetBuilder(panel, factors, signs, target_matrix=target, chunk_days=size)
+        full = builder.build_slice(rows, require_target=require_target)
+        assert full.X.dtype == np.float32
+        assert builder.last_slice_bytes == full.nbytes
+        chunks = list(builder.iter_slice_chunks(rows, require_target=require_target))
+        assert len(chunks) == (len(rows) + size - 1) // size
+        for key in ("X", "y", "date_indices", "symbol_indices", "groups"):
+            values = getattr(full, key)
+            expected = baseline.setdefault(key, values)
+            joined = np.concatenate([getattr(chunk, key) for chunk in chunks])
+            for actual in (values, joined):
+                np.testing.assert_array_equal(actual, expected, strict=True)
+                assert actual.tobytes() == expected.tobytes()
+    for name, matrix in factors.items():
+        assert not matrix.flags.writeable
+        np.testing.assert_array_equal(matrix, before[name])
+
+
+@pytest.fixture
+def streaming_pipeline(
+    synthetic_ml_panel: tuple[Panel, dict[str, np.ndarray], dict[str, int]],
+) -> WalkForwardPipeline:
+    panel, factors, signs = synthetic_ml_panel
+    config = MLConfig(
+        walk_forward=WalkForwardConfig(
+            start_predict_year=2020,
+            end_predict_year=2020,
+            min_train_years=2,
+            purge_window=6,
+            validation_size_days=60,
+        ),
+        lightgbm=LightGBMConfig(
+            seed=17, n_estimators=12, early_stopping_rounds=4, min_child_samples=10
+        ),
+        models=("equal_weight", "ridge", "lightgbm"),
+    )
+    return WalkForwardPipeline(panel, config, factors, signs)
+
+
+def test_ml_seed_chunk_and_memory_parity(streaming_pipeline: WalkForwardPipeline) -> None:
+    baseline = {}
+    n_symbols = len(streaming_pipeline.panel.symbols)
+    row_bytes = 3 * np.dtype(np.float32).itemsize + 3 * np.dtype(np.int64).itemsize
+    day_bytes = n_symbols * row_bytes + np.dtype(np.int32).itemsize
+    for size in (5, 5, 64):
+        result = streaming_pipeline.run(strict_min_years=False, chunk_days=size)
+        for model in ("equal_weight", "ridge", "lightgbm"):
+            pred = result.predictions[model]
+            assert np.isfinite(pred[-60:]).all()
+            assert pred.tobytes() == baseline.setdefault(model, pred.tobytes())
+        stats = result.memory_stats
+        assert stats["feature_dtype"] == "float32"
+        assert stats["chunk_days"] == size
+        (fold,) = result.fold_metrics
+        assert 0 < fold["peak_rss_mb"] <= stats["peak_rss_mb"]
+        assert fold["train_val_bytes"] == (fold["n_train"] + fold["n_val"]) // n_symbols * day_bytes
+        assert fold["test_chunk_peak_bytes"] == min(size, 60) * day_bytes
+        assert (
+            stats["peak_slice_bytes"]
+            == fold["peak_slice_bytes"]
+            == max(fold["train_val_bytes"], fold["test_chunk_peak_bytes"])
+        )
+
+
+def test_ml_budget_precedes_slice_allocation(
+    streaming_pipeline: WalkForwardPipeline, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unexpected_slice(*args: object, **kwargs: object) -> None:
+        pytest.fail("预算检查前不应构造稠密切片")
+
+    monkeypatch.setattr(MLDatasetBuilder, "build_slice", unexpected_slice)
+    with pytest.raises(MemoryError, match="超过内存预算"):
+        streaming_pipeline.run(strict_min_years=False, memory_budget_mb=1e-6)
+
+
+def test_sparse_prediction_parquet_alignment(
+    streaming_pipeline: WalkForwardPipeline, tmp_path: Path
+) -> None:
+    result = streaming_pipeline.run(strict_min_years=False)
+    mask = np.zeros_like(result.mask)
+    mask[::9, 2::4] = True
+    mask[-1, [0, 7]] = True
+    result.mask = mask
+    result.target_matrix = result.target_matrix.copy()
+    result.target_matrix[-1, 7] = np.nan
+    path = tmp_path / "sparse.parquet"
+    result.to_parquet(path)
+    frame = pl.read_parquet(path)
+    days, symbols = np.nonzero(mask)
+    assert frame["trading_date"].to_list() == result.dates[days].astype(str).tolist()
+    assert frame["symbol"].to_list() == np.asarray(result.symbols)[symbols].tolist()
+    np.testing.assert_array_equal(frame["y_5"].to_numpy(), result.target_matrix[mask])
+    for model, matrix in result.predictions.items():
+        np.testing.assert_array_equal(frame[f"pred_{model}"].to_numpy(), matrix[mask])

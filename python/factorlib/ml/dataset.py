@@ -11,17 +11,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import resource
+import sys
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.special import ndtri
-from scipy.stats import rankdata
+from numpy.typing import DTypeLike
 
 from factorlib.core.labels import parse_label_horizon as _parse_label_horizon
 from factorlib.core.labels import require_label_horizon
 from factorlib.core.panel import Panel
-from factorlib.core.preprocess import build_ex_ante_mask, loss_mask
+from factorlib.core.preprocess import (
+    build_ex_ante_mask,
+    cs_mad_winsorize,
+    cs_rank_gauss,
+    loss_mask,
+    preprocess_feature_matrix,
+)
 from factorlib.core.registry import FactorRecord
 from factorlib.ml.splits import WalkForwardFold
 
@@ -31,116 +38,78 @@ def parse_label_horizon(target_label: str, default: int | None = None) -> int:
     return _parse_label_horizon(target_label)
 
 
+def peak_rss_mb() -> float:
+    """进程生命周期的 RSS 高水位，统一换算为 MiB。"""
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return rss / (1024**2 if sys.platform == "darwin" else 1024)
+
+
+def memory_budget_in_bytes(memory_budget_mb: float | None) -> int | None:
+    if memory_budget_mb is None:
+        return None
+    if not np.isfinite(memory_budget_mb) or memory_budget_mb < 0:
+        raise ValueError("memory_budget_mb 必须是有限非负数")
+    return int(memory_budget_mb * 1024**2)
+
+
+def check_chunk_days(chunk_days: int) -> None:
+    if (
+        isinstance(chunk_days, bool)
+        or not isinstance(chunk_days, (int, np.integer))
+        or chunk_days < 1
+    ):
+        raise ValueError("chunk_days 必须是正整数")
+
+
+def _check_budget_bytes(budget: int | None) -> None:
+    if budget is not None and (
+        isinstance(budget, bool) or not isinstance(budget, (int, np.integer)) or budget < 0
+    ):
+        raise ValueError("memory_budget_bytes 必须是非负整数")
+
+
 def mad_winsorize(
     mat: np.ndarray,
     mask: np.ndarray | None = None,
     n_mad: float = 5.0,
+    *,
+    chunk_days: int | None = None,
+    dtype: DTypeLike = np.float64,
 ) -> np.ndarray:
-    """对 (T, N) 宽矩阵按行 (逐交易日) 执行截面中位数极值截断 (MAD Winsorization)。
-
-    Parameters
-    ----------
-    mat:
-        输入二维矩阵，形状 (T, N)
-    mask:
-        可交易标的掩码矩阵 (T, N)，若提供则仅对有效标的参与统计
-    n_mad:
-        MAD 倍数阈值 (默认 5.0)
-
-    Returns
-    -------
-    np.ndarray
-        截断后的 (T, N) Fortran 矩阵，非有效位置保留 NaN
-    """
-    out = np.array(mat, dtype=np.float64, copy=True, order="F")
-    T, N = out.shape
-
-    for t in range(T):
-        row = out[t, :]
-        if mask is not None:
-            valid_mask = mask[t, :] & np.isfinite(row)
-        else:
-            valid_mask = np.isfinite(row)
-
-        if not np.any(valid_mask):
-            continue
-
-        valid_vals = row[valid_mask]
-        if len(valid_vals) < 3:
-            continue
-
-        med = np.median(valid_vals)
-        mad = np.median(np.abs(valid_vals - med))
-
-        if mad > 1e-12:
-            bound = n_mad * 1.4826 * mad
-            lower = med - bound
-            upper = med + bound
-            out[t, valid_mask] = np.clip(valid_vals, lower, upper)
-
-    return np.asfortranarray(out)
+    return np.asfortranarray(
+        cs_mad_winsorize(mat, mask, n_mad=n_mad, chunk_days=chunk_days, dtype=dtype)
+    )
 
 
 def rank_gauss_transform(
     mat: np.ndarray,
     mask: np.ndarray | None = None,
+    *,
+    chunk_days: int | None = None,
+    dtype: DTypeLike = np.float64,
 ) -> np.ndarray:
-    """对 (T, N) 宽矩阵按行 (逐交易日) 执行截面排序高斯化 (Rank Gauss Transform)。
-
-    公式:
-        tilde_x_{i,t} = Phi^{-1}((rank(x_{i,t}) - 0.5) / N_t)
-
-    Parameters
-    ----------
-    mat:
-        输入二维矩阵，形状 (T, N)
-    mask:
-        可交易标的掩码矩阵 (T, N)
-
-    Returns
-    -------
-    np.ndarray
-        高斯化后的 (T, N) Fortran 矩阵，非有效标的保持 NaN
-    """
-    out = np.full(mat.shape, np.nan, dtype=np.float64, order="F")
-    T, N = mat.shape
-
-    for t in range(T):
-        row = mat[t, :]
-        if mask is not None:
-            valid_mask = mask[t, :] & np.isfinite(row)
-        else:
-            valid_mask = np.isfinite(row)
-
-        valid_idx = np.where(valid_mask)[0]
-        n_valid = len(valid_idx)
-        if n_valid == 0:
-            continue
-        if n_valid == 1:
-            out[t, valid_idx[0]] = 0.0
-            continue
-
-        valid_vals = row[valid_idx]
-        ranks = rankdata(valid_vals, method="average")
-        quantiles = (ranks - 0.5) / n_valid
-        out[t, valid_idx] = ndtri(quantiles)
-
-    return np.asfortranarray(out)
+    return np.asfortranarray(cs_rank_gauss(mat, mask, chunk_days=chunk_days, dtype=dtype))
 
 
 def align_directions(
     factor_matrices: dict[str, np.ndarray],
     factor_signs: dict[str, int],
+    *,
+    chunk_days: int | None = None,
+    dtype: DTypeLike = np.float64,
+    pre_standardized: bool = False,
+    feature_sources: Mapping[str, str] | None = None,
 ) -> dict[str, np.ndarray]:
-    """根据注册符号将所有因子矩阵方向对齐，使其与预测标签预期保持正相关。"""
-    aligned: dict[str, np.ndarray] = {}
-    for name, mat in factor_matrices.items():
-        sign = factor_signs.get(name, 1)
-        if sign == -1:
-            aligned[name] = np.asfortranarray(-mat)
-        else:
-            aligned[name] = np.asfortranarray(mat)
-    return aligned
+    """对独立副本做方向对齐。"""
+    return preprocess_factors(
+        factor_matrices,
+        factor_signs,
+        steps=(),
+        chunk_days=chunk_days,
+        dtype=dtype,
+        pre_standardized=pre_standardized,
+        feature_sources=feature_sources,
+    )
 
 
 def preprocess_factors(
@@ -148,19 +117,33 @@ def preprocess_factors(
     factor_signs: dict[str, int] | None = None,
     mask: np.ndarray | None = None,
     n_mad: float = 5.0,
+    *,
+    chunk_days: int | None = None,
+    dtype: DTypeLike = np.float64,
+    pre_standardized: bool = False,
+    feature_sources: Mapping[str, str] | None = None,
+    steps: tuple[str, ...] = ("mad_winsorize", "rank_gauss"),
 ) -> dict[str, np.ndarray]:
-    """执行完整的因子预处理流：方向对齐 -> MAD 截断 -> Rank Gauss 高斯化。"""
-    if factor_signs is not None:
-        aligned = align_directions(factor_matrices, factor_signs)
-    else:
-        aligned = factor_matrices
-
-    preprocessed: dict[str, np.ndarray] = {}
-    for name, mat in aligned.items():
-        mat_winsor = mad_winsorize(mat, mask=mask, n_mad=n_mad)
-        mat_gauss = rank_gauss_transform(mat_winsor, mask=mask)
-        preprocessed[name] = mat_gauss
-    return preprocessed
+    """默认执行方向对齐、MAD 截断和截面 Rank Gauss。"""
+    features = {}
+    for name, mat in factor_matrices.items():
+        out, _ = preprocess_feature_matrix(
+            mat,
+            mask,
+            steps=steps,
+            n_mad=n_mad,
+            min_names=1,
+            chunk_days=chunk_days,
+            dtype=dtype,
+            pre_standardized=pre_standardized,
+            feature_source=(feature_sources or {}).get(name, "raw"),
+        )
+        # MAD 和平均秩高斯化均关于符号对称，仅翻转独立输出，避免复制输入面板。
+        if factor_signs and factor_signs.get(name) == -1:
+            np.negative(out, out=out)
+        features[name] = np.asfortranarray(out)
+        del out
+    return features
 
 
 @dataclass(frozen=True)
@@ -177,6 +160,12 @@ class TabularDataset:
     @property
     def n_samples(self) -> int:
         return len(self.y)
+
+    @property
+    def nbytes(self) -> int:
+        return sum(
+            a.nbytes for a in (self.X, self.y, self.date_indices, self.symbol_indices, self.groups)
+        )
 
     @property
     def n_features(self) -> int:
@@ -196,7 +185,19 @@ class MLDatasetBuilder:
         preprocess: bool = True,
         rank_gauss_target: bool = False,
         min_feature_coverage: float = 0.5,
+        *,
+        feature_dtype: DTypeLike = np.float32,
+        chunk_days: int = 64,
+        pre_standardized: bool = False,
+        feature_sources: Mapping[str, str] | None = None,
+        memory_budget_bytes: int | None = None,
     ) -> None:
+        check_chunk_days(chunk_days)
+        self.chunk_days = chunk_days
+        self.feature_dtype = np.dtype(feature_dtype)
+        _check_budget_bytes(memory_budget_bytes)
+        self.memory_budget_bytes = memory_budget_bytes
+        self.last_slice_bytes = self.peak_slice_bytes = 0
         self.panel = panel
         self.horizon = require_label_horizon(panel.labels, target_label)
         self.target_label = target_label
@@ -208,18 +209,25 @@ class MLDatasetBuilder:
             raise ValueError("目标标签矩阵与面板形状不一致")
         self.y_matrix = np.asfortranarray(target, dtype=np.float64)
 
-        self.signal_mask = build_ex_ante_mask(
-            panel.mask, list(factor_matrices.values()), min_feature_coverage=min_feature_coverage
-        )
-
-        # 预处理因子特征
-        if preprocess:
-            self.features = preprocess_factors(
-                factor_matrices, factor_signs=factor_signs, mask=self.signal_mask
+        self.signal_mask = np.empty(panel.shape, dtype=bool)
+        for start in range(0, panel.shape[0], chunk_days):
+            days = slice(start, start + chunk_days)
+            self.signal_mask[days] = build_ex_ante_mask(
+                panel.mask[days],
+                tuple(mat[days] for mat in factor_matrices.values()),
+                min_feature_coverage=min_feature_coverage,
             )
-        else:
-            self.features = {k: np.asfortranarray(v) for k, v in factor_matrices.items()}
 
+        self.features = preprocess_factors(
+            factor_matrices,
+            factor_signs if preprocess else None,
+            mask=self.signal_mask if preprocess else None,
+            steps=("mad_winsorize", "rank_gauss") if preprocess else (),
+            chunk_days=chunk_days,
+            dtype=feature_dtype,
+            pre_standardized=pre_standardized,
+            feature_sources=feature_sources,
+        )
         self.feature_names = sorted(self.features.keys())
 
     @classmethod
@@ -231,6 +239,12 @@ class MLDatasetBuilder:
         preprocess: bool = True,
         rank_gauss_target: bool = False,
         min_feature_coverage: float = 0.5,
+        *,
+        feature_dtype: DTypeLike = np.float32,
+        chunk_days: int = 64,
+        pre_standardized: bool = False,
+        feature_sources: Mapping[str, str] | None = None,
+        memory_budget_bytes: int | None = None,
     ) -> MLDatasetBuilder:
         """从 Panel 和 FactorRecord 列表直接求值并构建。"""
         require_label_horizon(panel.labels, target_label)
@@ -252,43 +266,123 @@ class MLDatasetBuilder:
             preprocess=preprocess,
             rank_gauss_target=rank_gauss_target,
             min_feature_coverage=min_feature_coverage,
+            feature_dtype=feature_dtype,
+            chunk_days=chunk_days,
+            pre_standardized=pre_standardized,
+            feature_sources=feature_sources,
+            memory_budget_bytes=memory_budget_bytes,
         )
+
+    def _blocks(self, rows: np.ndarray, chunk_days: int) -> Iterator[np.ndarray]:
+        check_chunk_days(chunk_days)
+        if (
+            rows.ndim != 1
+            or rows.dtype.kind not in "iu"
+            or np.any(rows < 0)
+            or np.any(rows >= self.panel.shape[0])
+        ):
+            raise ValueError("row_indices 必须是一维有效交易日索引")
+        for start in range(0, len(rows), chunk_days):
+            yield rows[start : start + chunk_days]
+
+    def _counts(self, rows: np.ndarray, require_target: bool, chunk_days: int) -> np.ndarray:
+        counts = np.empty(rows.size, dtype=np.int32)
+        for i, block in enumerate(self._blocks(rows, chunk_days)):
+            selected = self.signal_mask[block]
+            if require_target:
+                selected = loss_mask(selected, self.y_matrix[block])
+            counts[i * chunk_days : (i + 1) * chunk_days] = selected.sum(axis=1)
+        return counts
+
+    def _slice_bytes(self, counts: np.ndarray) -> int:
+        row_bytes = len(self.feature_names) * self.feature_dtype.itemsize + 3 * 8
+        return int(counts.sum()) * row_bytes + np.count_nonzero(counts) * counts.itemsize
+
+    def check_train_val_budget(self, fold: WalkForwardFold) -> None:
+        if self.memory_budget_bytes is None:
+            return
+        required = sum(
+            self._slice_bytes(self._counts(rows, True, self.chunk_days))
+            for rows in (fold.train_indices, fold.val_indices)
+        )
+        if required > self.memory_budget_bytes:
+            raise MemoryError(
+                f"train + val 稠密切片需要 {required} 字节，超过内存预算 {self.memory_budget_bytes} 字节，"
+                "请缩短训练窗口或按云端规则执行"
+            )
 
     def build_slice(
-        self, row_indices: np.ndarray, *, require_target: bool = True
+        self,
+        row_indices: np.ndarray,
+        *,
+        require_target: bool = True,
+        chunk_days: int | None = None,
+        memory_budget_bytes: int | None = None,
     ) -> TabularDataset:
-        """默认构造监督切片。推理保留全部事前样本和原始标签供事后评价。"""
-        rows = np.asarray(row_indices, dtype=np.int64)
-        selected = self.signal_mask[rows]
-        targets = self.y_matrix[rows]
-        if require_target:
-            selected = loss_mask(selected, targets)
-            if self.rank_gauss_target:
-                targets = rank_gauss_transform(targets, mask=selected)
+        """先按天计数并核对预算，再按块填充。推理保留未成熟的原始标签。"""
+        rows = np.asarray(row_indices)
+        size = self.chunk_days if chunk_days is None else chunk_days
+        counts = self._counts(rows, require_target, size)
+        required = self._slice_bytes(counts)
+        budget = self.memory_budget_bytes if memory_budget_bytes is None else memory_budget_bytes
+        _check_budget_bytes(budget)
+        if budget is not None and required > budget:
+            raise MemoryError(
+                f"ML 切片需要 {required} 字节，超过内存预算 {budget} 字节，请缩块或按云端规则执行"
+            )
 
-        days, symbols = np.nonzero(selected)
-        dates = rows[days]
-        groups = selected.sum(axis=1, dtype=np.int32)
-        X = np.empty((len(days), len(self.feature_names)), dtype=np.float64)
-        for col, name in enumerate(self.feature_names):
-            values = self.features[name][dates, symbols]
-            # 达到覆盖门槛后才填补缺失通道，避免填充值参与截面排序。
-            X[:, col] = np.where(np.isfinite(values), values, 0.0)
+        m = int(counts.sum())
+        X = np.empty((m, len(self.feature_names)), dtype=self.feature_dtype)
+        y = np.empty(m, dtype=np.float64)
+        dates = np.empty(m, dtype=np.int64)
+        symbols = np.empty(m, dtype=np.int64)
+        groups = counts[counts > 0]
+        offset = 0
+        for block in self._blocks(rows, size):
+            selected = self.signal_mask[block]
+            targets = self.y_matrix[block]
+            if require_target:
+                selected = loss_mask(selected, targets)
+                if self.rank_gauss_target:
+                    targets = cs_rank_gauss(targets, selected, chunk_days=size, dtype=np.float64)
+            day, symbol = np.nonzero(selected)
+            dest = slice(offset, offset + len(day))
+            dates[dest] = block[day]
+            symbols[dest] = symbol
+            y[dest] = targets[day, symbol]
+            for col, name in enumerate(self.feature_names):
+                values = self.features[name][dates[dest], symbol]
+                values[~np.isfinite(values)] = 0.0
+                X[dest, col] = values
+            offset += len(day)
 
-        return TabularDataset(
-            X=X,
-            y=targets[days, symbols],
-            date_indices=dates,
-            symbol_indices=symbols,
-            groups=groups[groups > 0],
-            feature_names=self.feature_names,
-        )
+        self.last_slice_bytes = required
+        self.peak_slice_bytes = max(self.peak_slice_bytes, required)
+        return TabularDataset(X, y, dates, symbols, groups, self.feature_names)
+
+    def iter_slice_chunks(
+        self,
+        row_indices: np.ndarray,
+        *,
+        require_target: bool = False,
+        chunk_days: int | None = None,
+        memory_budget_bytes: int | None = None,
+    ) -> Iterator[TabularDataset]:
+        size = self.chunk_days if chunk_days is None else chunk_days
+        for block in self._blocks(np.asarray(row_indices), size):
+            yield self.build_slice(
+                block,
+                require_target=require_target,
+                chunk_days=size,
+                memory_budget_bytes=memory_budget_bytes,
+            )
 
     def get_fold_datasets(
         self, fold: WalkForwardFold
     ) -> tuple[TabularDataset, TabularDataset, TabularDataset]:
         """获取某一折的训练集、验证集与测试集。"""
         fold.assert_maturity(self.horizon)
+        self.check_train_val_budget(fold)
         train_ds = self.build_slice(fold.train_indices)
         val_ds = self.build_slice(fold.val_indices)
         test_ds = self.build_slice(fold.test_indices, require_target=False)

@@ -29,8 +29,10 @@ from factorlib.core.synthetic import (
     create_synthetic_stocks_panel,
 )
 from factorlib.dl.dataset import (
+    FoldScaler,
     assert_folds_no_leakage,
     build_dl_folds,
+    gather_feature_windows,
     prepare_dl_panel_data,
 )
 from factorlib.dl.loss import CompositeAlphaLoss
@@ -524,3 +526,102 @@ def test_dl_positive_leak_control_catches_shifted_label() -> None:
     assert res_leak.selection_icir > 1.5, (
         f"前视泄露样本正控制未能捕获异常高 ICIR: {res_leak.selection_icir}"
     )
+
+
+def test_dl_streaming_scaler_train_only_and_padded_windows() -> None:
+    panel = create_synthetic_futures_panel(n_days=90, seed=31)
+    folds, _ = build_dl_folds(panel.dates, n_folds=2, prefer_yearly=False)
+    fold = folds[-1]
+    prepared = [
+        prepare_dl_panel_data(panel, feature_names=["close", "volume"], seq_len=5, chunk_days=size)
+        for size in (1, 7, 64)
+    ]
+    cube = prepared[0].x_raw_norm
+    mask = prepared[0].signal_mask
+    for data in prepared:
+        assert data.x_raw_norm.dtype == np.float32
+        assert data.x_raw_norm.tobytes() == cube.tobytes()
+        np.testing.assert_array_equal(data.signal_mask, mask)
+
+    changed = cube.copy()
+    changed[fold.val_indices] = -1e5
+    changed[fold.test_indices] = 1e5
+    scaler = FoldScaler().fit(cube, mask, fold.train_indices, chunk_days=2)
+    for values, size in ((cube, 64), (changed, 2)):
+        other = FoldScaler().fit(values, mask, fold.train_indices, chunk_days=size)
+        for key in ("q_low", "q_high", "mean", "std"):
+            assert getattr(other, key).tobytes() == getattr(scaler, key).tobytes()
+
+    days = np.array([0, 2, 4, fold.test_indices[-1]])
+    windows = gather_feature_windows(cube, days, 5, scaler=scaler)
+    expected = gather_feature_windows(scaler.transform(cube), days, 5)
+    assert windows.tobytes() == expected.tobytes()
+    assert not windows[0, :, :4].any()
+    assert not windows[1, :, :2].any()
+    assert np.any(windows[-1] != 0)
+
+
+def test_dl_seed_chunk_and_memory_parity() -> None:
+    panel = create_synthetic_futures_panel(n_days=90, seed=17)
+    cfg = DLTrainConfig(
+        arch="gated_mlp",
+        hidden_dim=8,
+        seq_len=4,
+        epochs=1,
+        n_seeds=1,
+        n_folds=2,
+        base_seed=37,
+        device="cpu",
+        prefer_yearly_folds=False,
+    )
+    predictions = []
+    for size in (4, 64):
+        result = train_dl_walk_forward(
+            panel, feature_names=["close", "volume"], config=replace(cfg, chunk_days=size)
+        )
+        assert np.isfinite(result.oos_matrix).any()
+        predictions.append(result.oos_matrix)
+        stats = result.model_meta["memory_stats"]
+        assert stats["streaming_fold_scaler"] is True
+        assert stats["peak_batch_bytes"] == max(
+            d["peak_batch_bytes"] for d in result.fold_diagnostics
+        )
+        for diag in result.fold_diagnostics:
+            assert diag["scaler_chunk_days"] == size
+            assert diag["peak_batch_bytes"] > 0
+            assert 0 < diag["peak_rss_mb"] <= stats["peak_rss_mb"]
+    assert predictions[0].tobytes() == predictions[1].tobytes()
+
+
+def test_dl_budget_aborts_before_training() -> None:
+    panel = create_synthetic_futures_panel(n_days=90, seed=17)
+    cfg = DLTrainConfig(memory_budget_mb=1e-6, device="cpu", prefer_yearly_folds=False)
+    with pytest.raises(MemoryError, match="DL 特征立方体.*超过内存预算"):
+        train_dl_walk_forward(panel, feature_names=["close", "volume"], config=cfg)
+
+
+@pytest.mark.parametrize("feature_norm", ["cs_zscore", "rank_gauss"])
+def test_dl_readonly_barra_exposure(feature_norm: str) -> None:
+    from factorlib.core.preprocess import cs_rank_gauss
+
+    panel = create_synthetic_futures_panel(n_days=40, seed=21)
+    exposure = np.tile(np.linspace(-1.5, 1.5, panel.shape[1]), (panel.shape[0], 1))
+    mask = np.ones(panel.shape, dtype=bool)
+    panel = replace(panel, fields={"size": exposure}, mask=mask)
+    panel.fields["size"].setflags(write=False)
+    panel.mask.setflags(write=False)
+    before = exposure.copy()
+    data = prepare_dl_panel_data(
+        panel,
+        feature_names=["size"],
+        feature_norm=feature_norm,
+        pre_standardized=True,
+        feature_sources={"size": "barra_exposure"},
+        chunk_days=7,
+    )
+    expected = (
+        before.astype(np.float32) if feature_norm == "cs_zscore" else cs_rank_gauss(before, mask)
+    )
+    np.testing.assert_array_equal(data.x_raw_norm[..., 0], expected)
+    np.testing.assert_array_equal(panel.fields["size"], before)
+    assert not panel.fields["size"].flags.writeable and not panel.mask.flags.writeable

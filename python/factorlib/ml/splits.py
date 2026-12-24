@@ -40,7 +40,14 @@ class WalkForwardFold:
     embargo_test_indices: np.ndarray = field(default_factory=lambda: np.array([], dtype=np.int64))
 
     def __post_init__(self) -> None:
-        # 校验时序严格单调与零重叠红线
+        for name in ("train_indices", "val_indices", "test_indices"):
+            idx = getattr(self, name)
+            if not isinstance(idx, np.ndarray) or idx.ndim != 1 or idx.dtype.kind not in "iu":
+                raise ValueError(f"{name} 必须是一维整型数组")
+            # 直接比较相邻元素，避免无符号索引相减下溢。
+            if np.any(idx < 0) or np.any(idx[1:] <= idx[:-1]):
+                raise ValueError(f"{name} 必须非负且严格单调递增，禁止随机切分或重复索引")
+
         if len(self.train_indices) > 0 and len(self.val_indices) > 0:
             if np.max(self.train_indices) >= np.min(self.val_indices):
                 raise ValueError("训练集最大索引必须严格小于验证集最小索引 (存在信息交叉)")

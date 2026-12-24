@@ -12,13 +12,19 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import polars as pl
 import pytest
+from factorlib.core.backtest import BacktestResult
 from factorlib.core.errors import ConfigError, DataAlignmentError
 from factorlib.core.panel import Panel
-from factorlib.markets.stocks.backtest import run_stock_backtest_pipeline
+from factorlib.markets.stocks.backtest import (
+    run_stock_backtest_pipeline,
+    run_stock_closed_loop_backtest,
+)
+from factorlib.markets.stocks.barra import BarraRiskModelStore, attribute_stock_backtest_result
 from factorlib.markets.stocks.config import (
     StockBacktestConfig,
     StockExecutionConfig,
@@ -33,6 +39,7 @@ from factorlib.markets.stocks.optimizer import (
     BarraPortfolioOptimizer,
     PositionDriftTracker,
     drift_positions,
+    realized_weights_from_ledger,
 )
 from factorlib.markets.stocks.profile import StocksProfile, normalize_optimizer_config
 
@@ -161,7 +168,7 @@ def test_build_weights_quantile_mode_unchanged(profile_no_risk_store: StocksProf
     assert np.all(row_sums <= 1.0 + 1e-6)
 
 
-def test_build_weights_barra_qp_numpy_mode(profile_no_risk_store: StocksProfile) -> None:
+def test_build_weights_barra_qp_clarabel(profile_no_risk_store: StocksProfile) -> None:
     panel = _make_barra_panel()
     rng = np.random.default_rng(5)
     scores = rng.normal(size=panel.shape)
@@ -170,7 +177,11 @@ def test_build_weights_barra_qp_numpy_mode(profile_no_risk_store: StocksProfile)
         mode="barra_qp",
         top_quantile=bt.portfolio.top_quantile,
         max_single_weight=bt.portfolio.max_single_weight,
-        optimizer={**bt.portfolio.optimizer, "benchmark_weight_mode": "mkt_cap_proxy"},
+        optimizer={
+            **bt.portfolio.optimizer,
+            "benchmark_weight_mode": "mkt_cap_proxy",
+            "solver": {"priority": ["CLARABEL"]},
+        },
     )
     w = profile_no_risk_store.build_weights(
         scores=scores,
@@ -178,7 +189,6 @@ def test_build_weights_barra_qp_numpy_mode(profile_no_risk_store: StocksProfile)
         mask=panel.mask,
         config=cfg,
         panel=panel,
-        force_numpy_optimizer=True,
     )
     assert w.shape == panel.shape
     assert w.flags.f_contiguous
@@ -335,6 +345,7 @@ def test_backtest_dual_fee_mode_divergence() -> None:
         "horizon_mode",
         "discount",
         "turnover_penalty",
+        "forecast",
         "risk_aversoin",
         "strategy",
         "factorsim_match",
@@ -382,6 +393,7 @@ def test_optimizer_paths_and_parameters(tmp_path: Path, monkeypatch: pytest.Monk
             "benchmark_weight_mode": "constituent",
             "benchmark_weights_path": "weights.parquet",
             "shaper": {"memory": 0.2},
+            "constraints": {"max_daily_turnover": 0.23},
             "guard": {
                 "adaptive_stress_guard": False,
                 "stress_lookback": 7,
@@ -392,7 +404,9 @@ def test_optimizer_paths_and_parameters(tmp_path: Path, monkeypatch: pytest.Monk
             "solver": {"mosek_license_file": "test.lic", "mosek_num_threads": 4},
         },
     )
-    opt = profile.build_barra_optimizer(cfg, panel=panel)
+    opt = profile.build_barra_optimizer(cfg, panel=panel, require_covariance=True)
+    assert opt.require_covariance
+    assert opt.optimizer.cfg.max_daily_turnover == 0.23
     assert loaded == [("barra", tmp_path / "risk")]
     assert opt.cfg.benchmark_weights_path == str(tmp_path / "weights.parquet")
     np.testing.assert_allclose(opt.benchmark_weights, [[1.0, 0.0], [0.3, 0.7]])
@@ -483,3 +497,214 @@ def test_backtest_cli_precedence_and_cash_validation() -> None:
         main(["--synthetic"], ROOT)
     with pytest.raises(SystemExit):
         parse_args(["--profile", "factorsim_match"])
+
+
+def test_ledger_weights_preserve_actual_cash() -> None:
+    shares = np.array([100, 200, 0])
+    prices = np.array([10.0, 15.0, 8.0])
+    equity = 10000.0
+    expected = np.array([0.1, 0.3, 0.0])
+    tracker = PositionDriftTracker(reserve_cash=0.9)
+    np.testing.assert_array_equal(realized_weights_from_ledger(shares, prices, equity), expected)
+    np.testing.assert_array_equal(tracker.update_from_ledger(shares, prices, equity), expected)
+    np.testing.assert_array_equal(tracker.last_hold, expected)
+
+
+def test_profile_requires_risk_store_when_strict(profile_no_risk_store: StocksProfile) -> None:
+    panel = _make_barra_panel(T=2)
+    cfg = StockPortfolioConfig(
+        mode="barra_qp",
+        optimizer={
+            "objective": {"risk_aversion": 1.0},
+            "solver": {"priority": ["CLARABEL"]},
+        },
+    )
+    scores = np.ones(panel.shape)
+    with pytest.raises(DataAlignmentError, match="risk_store"):
+        profile_no_risk_store.build_weights(
+            scores, np.zeros_like(scores), panel.mask, cfg, panel, require_covariance=True
+        )
+    portfolio = profile_no_risk_store.build_barra_optimizer(cfg, panel=panel)
+    portfolio.build_weights(panel, scores)
+    diag = portfolio.last_diagnostics
+    assert diag["risk_store_complete"] is False
+    assert diag["cov_missing_days"] == 2
+    assert diag["cov_missing_dates"] == tuple(str(d)[:10] for d in panel.dates)
+    assert diag["solver_counts"] == {"CLARABEL": 2}
+
+
+def test_partial_covariance_store_stops_at_missing_date() -> None:
+    panel = _make_barra_panel(T=3)
+    dates = tuple(str(d)[:10] for d in panel.dates)
+    scores = np.random.default_rng(42).normal(size=panel.shape)
+    cfg = BarraOptimizerConfig(
+        risk_aversion=1,
+        solver_priority=("CLARABEL",),
+        proxy_rank_range=(1, 40),
+        max_active_weight=1,
+    )
+    requested: list[str] = []
+
+    class RiskStore:
+        factors = ("SIZE",)
+
+        def get_factor_cov_sqrt(self, date: str) -> np.ndarray:
+            requested.append(date)
+            if date == dates[1]:
+                raise KeyError(date)
+            return np.eye(1)
+
+    store = RiskStore()
+    strict = BarraPortfolioOptimizer(cfg, risk_store=store, require_covariance=True)
+    with pytest.raises(DataAlignmentError, match=dates[1]):
+        strict.build_weights(panel, scores)
+    assert requested == list(dates[:2])
+    portfolio = BarraPortfolioOptimizer(cfg, risk_store=store)
+    portfolio.build_weights(panel, scores)
+    diag = portfolio.last_diagnostics
+    assert diag["risk_store_present"] is True
+    assert diag["risk_store_complete"] is False
+    assert diag["cov_missing_days"] == 1
+    assert diag["cov_missing_dates"] == (dates[1],)
+    assert diag["cov_available_days"] == 2
+    assert diag["solver_counts"] == {"CLARABEL": 3}
+
+
+_LedgerLoop = tuple[Panel, StockBacktestConfig, BarraRiskModelStore, BacktestResult, np.ndarray]
+
+
+@pytest.fixture
+def ledger_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _LedgerLoop:
+    panel = _make_barra_panel(T=5, N=9)
+    # 第二只股票的目标金额只能买几十股。第一只在首次撮合时涨停。
+    close = panel.fields["close_hfq"].copy()
+    close[:, 1] *= 2000
+    buy = np.ones(panel.shape)
+    buy[1, 0] = 0.0
+    size = np.zeros(panel.shape)
+    size[:, 0] = np.arange(1, panel.T + 1) * 0.1
+    panel.fields.update(
+        close_hfq=close,
+        vwap_open_30m_adj=close * 0.99,
+        can_buy_mask=buy,
+        barra_size=size,
+        spec_ret_vwap30=np.full(panel.shape, 0.002),
+    )
+    dates = np.array([f"2024-01-{i + 1:02d}" for i in range(panel.T)])
+    store = BarraRiskModelStore(
+        store_dir=tmp_path,
+        meta={},
+        factors=("country", "SIZE", "1"),
+        style_factors=("SIZE",),
+        factor_ret_dates=dates,
+        factor_returns=np.tile([0.001, 0.01, 0.003], (panel.T, 1)),
+        cov_dates=dates,
+        factor_cov=np.tile(np.eye(3) * 0.0001, (panel.T, 1, 1)),
+    )
+    optimizer = BarraPortfolioOptimizer(
+        BarraOptimizerConfig(
+            solver_priority=("CLARABEL",),
+            proxy_rank_range=(1, 9),
+            max_single_weight=0.105,
+            max_active_weight=1.0,
+            max_daily_turnover=1.0,
+            industry_deviation=1.0,
+            cash_buffer_max=0.1,
+        ),
+        risk_store=store,
+        require_covariance=True,
+    )
+    config = StockBacktestConfig(
+        execution=StockExecutionConfig(entry_window="vwap_open_30m", reserve_cash=0.9, lot_size=100)
+    )
+    previous = []
+    solve = optimizer.solve_one_day
+
+    def record(scores: np.ndarray, **kwargs: Any) -> Any:
+        previous.append(kwargs["w_prev"].copy())
+        return solve(scores, **kwargs)
+
+    monkeypatch.setattr(optimizer, "solve_one_day", record)
+    scores = np.random.default_rng(7).normal(size=panel.shape)
+    result = run_stock_closed_loop_backtest(
+        panel, scores, optimizer, config, benchmark_mode="absolute"
+    )
+    assert result.extras["optimizer_diagnostics"]["solver_counts"] == {"CLARABEL": panel.T}
+    return panel, config, store, result, np.stack(previous)
+
+
+def test_t10_realized_feedback_and_batch_replay(ledger_loop: _LedgerLoop) -> None:
+    panel, config, _, result, previous = ledger_loop
+    targets = result.extras["target_weights"]
+    actual = result.extras["actual_weights"]
+    assert previous.shape == panel.shape
+    assert np.max(np.abs(previous - actual)) < 1e-12
+    assert (
+        np.max(
+            np.abs(
+                actual
+                - result.positions * result.extras["valuation_prices"] / result.equity[:, None]
+            )
+        )
+        < 1e-12
+    )
+    assert 0 < previous[1].sum() < config.execution.reserve_cash
+    for j, reason in enumerate(("limit_up", "lot_rounding")):
+        assert targets[0, j] > 0
+        assert previous[1, j] == 0.0
+        assert any(
+            o["symbol"] == panel.symbols[j]
+            and o["date"] == str(panel.dates[1])
+            and o["reason"] == reason
+            for o in result.extras["unfilled_orders"]
+        )
+    replay = run_stock_backtest_pipeline(panel, targets, config=config, benchmark_mode="absolute")
+    for key in ("equity", "cash", "positions", "net_pnl"):
+        assert np.max(np.abs(getattr(replay, key) - getattr(result, key))) < 1e-12, key
+    assert np.max(np.abs(replay.extras["actual_weights"] - actual)) < 1e-12
+
+
+def test_realized_barra_attribution(ledger_loop: _LedgerLoop) -> None:
+    panel, _, store, result, _ = ledger_loop
+    benchmark = np.full(panel.shape, 1 / panel.shape[1])
+    bench_ret = np.arange(panel.T) * 0.0001
+    attr = attribute_stock_backtest_result(result, benchmark, panel, store, bench_ret)
+    active = result.extras["actual_weights"] - benchmark
+    size = panel.fields["barra_size"]
+    expected = (active[:-1] * size[:-1]).sum(axis=1) * 0.01
+    style = attr.daily_style_contrib["SIZE"]
+    assert np.max(np.abs(style[1:] - expected)) < 1e-12
+    # 第 1 日涨停未成交，故第 2 日的 SIZE 贡献只有负基准敞口。
+    assert result.extras["actual_weights"][1, 0] == 0.0
+    for t in (0, 1):
+        target_style = (result.extras["target_weights"][t] - benchmark[t]) @ size[1] * 0.01
+        assert abs(style[2] - target_style) > 1e-8
+    gap = attr.daily_trading_timing_gap
+    residual = attr.daily_residual
+    assert np.any(np.abs(gap) > 1e-8) and np.any(np.abs(residual) > 1e-8)
+    assert np.max(np.abs(gap[1:] - result.extras["trading_pnl"][1:] / result.equity[:-1])) < 1e-12
+    assert np.max(np.abs(attr.daily_specific_alpha[1:] - active[:-1].sum(axis=1) * 0.002)) < 1e-12
+    components = {
+        "country": attr.daily_country_contrib,
+        "style_total": style,
+        "industry_total": attr.daily_industry_contrib,
+        "specific_alpha": attr.daily_specific_alpha,
+        "trading_timing_gap": gap,
+        "residual": residual,
+    }
+    daily = result.returns - bench_ret
+    assert np.max(np.abs(attr.daily_active_return - daily)) < 1e-12
+    assert np.max(np.abs(daily - (sum(components.values()) - attr.daily_cost_drag))) < 1e-12
+    for report, window, key in (
+        (attr.slice_period(attr.dates[1], attr.dates[3]), slice(1, 4), "active_return_sum"),
+        (attr.summary_cum, slice(None), "active_return"),
+    ):
+        assert abs(report[key] - daily[window].sum()) < 1e-12
+        for name, series in components.items():
+            assert abs(report[name] - series[window].sum()) < 1e-12
+        assert abs(report["transaction_cost"] - attr.daily_cost_drag[window].sum()) < 1e-12
+        total = sum(report[name] for name in components)
+        assert abs(report[key] - (total - report["transaction_cost"])) < 1e-12
+    del result.extras["actual_weights"]
+    with pytest.raises(DataAlignmentError, match="actual_weights"):
+        attribute_stock_backtest_result(result, benchmark, panel, store, bench_ret)

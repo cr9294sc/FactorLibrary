@@ -184,7 +184,15 @@ def compute(context):
 
 ## 4. Positions：Barra 组合优化与本地 MOSEK 求解全流程
 
-平台通过 [`BarraPortfolioOptimizer`](../python/factorlib/markets/stocks/optimizer.py) 实现 **SignalShaper → DynamicRiskGuard → ConvexOptimizer** 三层融合求解。
+平台通过 [`BarraPortfolioOptimizer`](../python/factorlib/markets/stocks/optimizer/) 实现 **SignalShaper → DynamicRiskGuard → ConvexOptimizer** 三层融合求解。单期 Barra 优化器包由 `optimizer/portfolio.py` 编排逐日求解，`optimizer/drift.py` 提供持仓权重与漂移工具。
+
+**逐日成交与反馈**　[`run_stock_closed_loop_backtest`](../python/factorlib/markets/stocks/backtest.py) 在 T 日收盘生成 `target_weights[T]`。Rust `StockLedger` 在 T+1 日早盘按首 30 分钟 VWAP 撮合，收盘按 `shares × valuation_price / equity` 计算 `actual_weights[T+1]`，直接作为当日求解的 `w_prev`。停牌、涨跌停、整手和现金约束造成的未成交记录见 `result.extras["unfilled_orders"]`。`reserve_cash` 表示目标投资比例，实际持仓保留未投资现金的影响，不强制归一。
+
+**主动归因**　[`attribute_stock_backtest_result`](../python/factorlib/markets/stocks/barra.py) 用前一交易日收盘的实际权重减去同期基准权重，结合前日暴露计算本期贡献。缺少 `actual_weights` 时抛出 `DataAlignmentError`。提供 `spec_ret_vwap30` 后，可按以下恒等式核对逐日、`slice_period` 和 `summary_cum` 的算术加总。
+
+> 主动收益 = 国家 + 风格 + 行业 + 特质收益 + 交易时点差 + 残差 − 交易成本
+
+交易时点差（`daily_trading_timing_gap`）为当日成交至收盘的交易损益除以前日权益。残差（`daily_residual`）单列其余未解释收益。无独立特质收益时，未解释收益并入特质项，残差为零。
 
 ### 4.1 确认本地 MOSEK 许可证就绪
 

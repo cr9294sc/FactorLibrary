@@ -6,6 +6,7 @@ from numpy.typing import NDArray
 
 __all__ = [
     "Engine",
+    "StockLedger",
     "apply_postprocess_op",
     "build_forward_labels",
     "check_expr",
@@ -233,6 +234,47 @@ class _StockMetrics(TypedDict):
     annual_excess_return: float
     excess_sharpe: float
 
+class _UnfilledOrder(TypedDict):
+    day: int
+    symbol_idx: int
+    side: Literal["buy", "sell"]
+    requested_shares: int
+    filled_shares: int
+    unfilled_shares: int
+    reason: Literal[
+        "suspended",
+        "invalid_price",
+        "limit_up",
+        "limit_down",
+        "t_plus_one",
+        "insufficient_cash",
+        "lot_rounding",
+    ]
+
+class _StockStep(TypedDict):
+    day: int
+    equity: float
+    returns: float
+    cash: float
+    leverage: float
+    gross_pnl: float
+    holding_pnl: float
+    trading_pnl: float
+    trading_timing_gap: float
+    net_pnl: float
+    fee: float
+    slippage: float
+    tax: float
+    turnover: float
+    blocked_orders: int
+    blocked_t1: int
+    blocked_susp: int
+    blocked_limit: int
+    shares: NDArray[np.int64]
+    actual_weights: NDArray[np.float64]
+    valuation_prices: NDArray[np.float64]
+    unfilled_orders: list[_UnfilledOrder]
+
 class _Stock(TypedDict):
     equity: NDArray[np.float64]
     returns: NDArray[np.float64]
@@ -250,6 +292,12 @@ class _Stock(TypedDict):
     blocked_limit: NDArray[np.int64]
     excess_returns: NDArray[np.float64]
     positions: NDArray[np.int64]
+    actual_weights: NDArray[np.float64]
+    valuation_prices: NDArray[np.float64]
+    holding_pnl: NDArray[np.float64]
+    trading_pnl: NDArray[np.float64]
+    trading_timing_gap: NDArray[np.float64]
+    unfilled_orders: list[_UnfilledOrder]
     metrics: _StockMetrics
 
 class _FuturesMetrics(TypedDict):
@@ -309,6 +357,57 @@ class _Futures(TypedDict):
     short_notional: NDArray[np.float64]
     net_exposure: NDArray[np.float64]
     metrics: _FuturesMetrics
+
+class StockLedger:
+    def __init__(
+        self,
+        /,
+        init_close_price: NDArray[np.float64],
+        init_exec_price: NDArray[np.float64],
+        init_is_suspended: NDArray[np.bool_],
+        init_cash: float = 10000000.0,
+        lot_size: int = 100,
+        t_plus_one: bool = True,
+        allow_short: bool = False,
+        commission_rate: float = 0.0001,
+        min_commission: float = 5.0,
+        stamp_duty_rate: float = 0.0005,
+        transfer_fee_rate: float = 1e-05,
+        slip_ticks: float = 1.0,
+        tick_size: float = 0.01,
+        slip_bps: float = 0.0,
+        flat_fee_rate: float = 0.0,
+        init_shares: NDArray[np.int64] | None = None,
+        init_locked_shares: NDArray[np.int64] | None = None,
+    ) -> None: ...
+    @property
+    def n_symbols(self) -> int: ...
+    @property
+    def day_index(self) -> int: ...
+    @property
+    def cash(self) -> float: ...
+    @property
+    def equity(self) -> float: ...
+    @property
+    def shares(self) -> NDArray[np.int64]: ...
+    @property
+    def actual_weights(self) -> NDArray[np.float64]: ...
+    @property
+    def valuation_prices(self) -> NDArray[np.float64]: ...
+    def step(
+        self,
+        /,
+        target_weights: NDArray[np.float64],
+        exec_price: NDArray[np.float64],
+        close_price: NDArray[np.float64],
+        can_buy_mask: NDArray[np.bool_],
+        can_sell_mask: NDArray[np.bool_],
+        is_suspended: NDArray[np.bool_],
+        split_ratio: NDArray[np.float64] | None = None,
+        cash_dividend: NDArray[np.float64] | None = None,
+        same_day: bool = False,
+    ) -> _StockStep: ...
+    def finalize(self, /, benchmark_returns: NDArray[np.float64] | None = None) -> _Stock: ...
 
 class Engine:
     def __init__(
@@ -567,4 +666,6 @@ def run_stock_backtest(
     tick_size: float = 0.01,
     slip_bps: float = 0.0,
     flat_fee_rate: float = 0.0,
+    split_ratio: NDArray[np.float64] | None = None,
+    cash_dividend: NDArray[np.float64] | None = None,
 ) -> _Stock: ...

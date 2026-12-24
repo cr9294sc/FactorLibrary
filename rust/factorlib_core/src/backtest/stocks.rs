@@ -218,6 +218,12 @@ pub struct StockBacktestResult {
     pub blocked_limit: Vec<i64>,
     pub excess_returns: Vec<f64>,
     pub positions: Array2<i64>,
+    pub actual_weights: Array2<f64>,
+    pub valuation_prices: Array2<f64>,
+    pub holding_pnl: Vec<f64>,
+    pub trading_pnl: Vec<f64>,
+    pub trading_timing_gap: Vec<f64>,
+    pub unfilled_orders: Vec<UnfilledOrder>,
     pub metrics: StockMetrics,
 }
 
@@ -250,217 +256,286 @@ fn calc_order_costs(delta: i64, p_exec: f64, cfg: &StockBacktestConfig) -> (f64,
     (comm + transfer, tax, slip)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn run_stock_backtest(
-    target_weights: &Array2<f64>,
-    exec_price: &Array2<f64>,
-    close_price: &Array2<f64>,
-    can_buy_mask: &Array2<bool>,
-    can_sell_mask: &Array2<bool>,
-    is_suspended: &Array2<bool>,
-    benchmark_returns: Option<&[f64]>,
-    cfg: &StockBacktestConfig,
-) -> Result<StockBacktestResult, String> {
-    if cfg.allow_short {
-        return Err(
-            "A 股融券做空回测暂未实现 (预留接口，当前仅支持 allow_short=false)".to_string(),
-        );
-    }
-    if cfg.lot_size < 1 {
-        return Err(format!("lot_size 必须 >= 1，实际 {}", cfg.lot_size));
-    }
-    if !cfg.flat_fee_rate.is_finite() || !(0.0..1.0).contains(&cfg.flat_fee_rate) {
-        return Err(format!(
-            "flat_fee_rate 必须位于 [0, 1) 区间，实际 {}",
-            cfg.flat_fee_rate
-        ));
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfilledOrder {
+    pub day: usize,
+    pub symbol_idx: usize,
+    pub side: &'static str,
+    pub requested_shares: i64,
+    pub filled_shares: i64,
+    pub unfilled_shares: i64,
+    pub reason: &'static str,
+}
 
-    let (t, n) = target_weights.dim();
-    if exec_price.dim() != (t, n)
-        || close_price.dim() != (t, n)
-        || can_buy_mask.dim() != (t, n)
-        || can_sell_mask.dim() != (t, n)
-        || is_suspended.dim() != (t, n)
-    {
-        return Err("所有行情与掩码矩阵维度必须完全一致 (T, N)".to_string());
+#[derive(Debug, Clone, Default)]
+pub struct StockStepResult {
+    pub day: usize,
+    pub equity: f64,
+    pub returns: f64,
+    pub cash: f64,
+    pub leverage: f64,
+    pub gross_pnl: f64,
+    pub holding_pnl: f64,
+    pub trading_pnl: f64,
+    pub trading_timing_gap: f64,
+    pub net_pnl: f64,
+    pub fee: f64,
+    pub slippage: f64,
+    pub tax: f64,
+    pub turnover: f64,
+    pub blocked_orders: i64,
+    pub blocked_t1: i64,
+    pub blocked_susp: i64,
+    pub blocked_limit: i64,
+    pub shares: Vec<i64>,
+    pub actual_weights: Vec<f64>,
+    pub valuation_prices: Vec<f64>,
+    pub unfilled_orders: Vec<UnfilledOrder>,
+}
+
+fn valuation_price(close: f64, exec: f64, suspended: bool, previous: f64) -> f64 {
+    if suspended {
+        previous
+    } else if is_valid_price(close) {
+        close
+    } else if is_valid_price(exec) {
+        exec
+    } else {
+        previous
     }
-    if let Some(bench) = benchmark_returns {
-        if bench.len() != t {
+}
+
+impl StockBacktestConfig {
+    fn validate(&self) -> Result<(), String> {
+        if self.allow_short {
+            return Err("A 股融券做空回测暂未实现 (预留接口，当前仅支持 allow_short=false)".into());
+        }
+        if self.lot_size < 1 {
+            return Err(format!("lot_size 必须 >= 1，实际 {}", self.lot_size));
+        }
+        if !self.init_cash.is_finite() || self.init_cash <= 0.0 {
+            return Err("init_cash 必须为正有限数".into());
+        }
+        if !(0.0..1.0).contains(&self.flat_fee_rate) {
             return Err(format!(
-                "benchmark_returns 长度 ({}) 必须与时间轴 T ({t}) 一致",
-                bench.len()
+                "flat_fee_rate 必须位于 [0, 1) 区间，实际 {}",
+                self.flat_fee_rate
             ));
         }
+        for (name, value) in [
+            ("commission_rate", self.commission_rate),
+            ("min_commission", self.min_commission),
+            ("stamp_duty_rate", self.stamp_duty_rate),
+            ("transfer_fee_rate", self.transfer_fee_rate),
+            ("slip_ticks", self.slip_ticks),
+            ("tick_size", self.tick_size),
+            ("slip_bps", self.slip_bps),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!("{name} 必须为非负有限数"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_actions(
+    n: usize,
+    split: Option<&[f64]>,
+    dividend: Option<&[f64]>,
+) -> Result<(), String> {
+    if split.is_some_and(|v| v.len() != n || v.iter().any(|&r| !r.is_finite() || r <= 0.0)) {
+        return Err(format!("split_ratio 须有 {n} 个正有限值"));
+    }
+    if dividend.is_some_and(|v| v.len() != n || v.iter().any(|&d| !d.is_finite() || d < 0.0)) {
+        return Err(format!("cash_dividend 须有 {n} 个非负有限值"));
+    }
+    Ok(())
+}
+
+impl StockStepResult {
+    fn mark_equity(&mut self) -> Result<(), String> {
+        let values = self
+            .shares
+            .iter()
+            .zip(&self.valuation_prices)
+            .map(|(&s, &p)| s as f64 * p);
+        let market_value = values.clone().sum::<f64>();
+        self.equity = self.cash + market_value;
+        if !self.equity.is_finite() {
+            return Err("股票账户权益非有限值".into());
+        }
+        self.leverage = market_value / self.equity.max(1.0);
+        self.actual_weights = values
+            .map(|v| {
+                if self.equity > 0.0 {
+                    v / self.equity
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        Ok(())
     }
 
-    if t == 0 {
-        return Ok(StockBacktestResult {
-            equity: vec![],
-            returns: vec![],
-            cash: vec![],
-            leverage: vec![],
-            gross_pnl: vec![],
-            net_pnl: vec![],
-            fee: vec![],
-            slippage: vec![],
-            tax: vec![],
-            turnover: vec![],
-            blocked_orders: vec![],
-            blocked_t1: vec![],
-            blocked_susp: vec![],
-            blocked_limit: vec![],
-            excess_returns: vec![],
-            positions: Array2::zeros((0, n).f()),
-            metrics: StockMetrics {
-                benchmark_available: benchmark_returns.is_some(),
-                ..StockMetrics::default()
-            },
+    fn apply_actions(
+        &mut self,
+        locked: &mut [i64],
+        split: Option<&[f64]>,
+        dividend: Option<&[f64]>,
+    ) -> Result<(), String> {
+        for (i, lock) in locked.iter_mut().enumerate() {
+            let ratio = split.map_or(1.0, |a| a[i]);
+            let div = dividend.map_or(0.0, |a| a[i]);
+            let old = self.shares[i];
+            if old == 0 || (ratio == 1.0 && div == 0.0) {
+                continue;
+            }
+            let ex_ref = ((self.valuation_prices[i] - div) / ratio).max(0.0);
+            let exact = old as f64 * ratio;
+            if exact >= i64::MAX as f64 || !ex_ref.is_finite() {
+                return Err(format!("公司行动超出可表示范围，标的 {i}"));
+            }
+            let new_shares = exact.floor() as i64;
+            self.cash += old as f64 * div + (exact - new_shares as f64) * ex_ref;
+            *lock = ((*lock as f64 * ratio).floor() as i64).min(new_shares);
+            self.shares[i] = new_shares;
+            self.valuation_prices[i] = ex_ref;
+        }
+        Ok(())
+    }
+
+    fn unfilled(
+        &mut self,
+        i: usize,
+        side: &'static str,
+        requested: i64,
+        filled: i64,
+        reason: &'static str,
+    ) {
+        match reason {
+            "suspended" | "invalid_price" => self.blocked_susp += 1,
+            "limit_up" | "limit_down" => self.blocked_limit += 1,
+            "t_plus_one" => self.blocked_t1 += 1,
+            _ => {}
+        }
+        self.unfilled_orders.push(UnfilledOrder {
+            day: self.day,
+            symbol_idx: i,
+            side,
+            requested_shares: requested,
+            filled_shares: filled,
+            unfilled_shares: requested - filled,
+            reason,
         });
     }
 
-    let mut equity = Vec::with_capacity(t);
-    let mut returns = Vec::with_capacity(t);
-    let mut cash = Vec::with_capacity(t);
-    let mut leverage = Vec::with_capacity(t);
-    let mut gross_pnl = Vec::with_capacity(t);
-    let mut net_pnl = Vec::with_capacity(t);
-    let mut fee = Vec::with_capacity(t);
-    let mut slippage = Vec::with_capacity(t);
-    let mut tax = Vec::with_capacity(t);
-    let mut turnover = Vec::with_capacity(t);
-    let mut blocked_orders = Vec::with_capacity(t);
-    let mut blocked_t1 = Vec::with_capacity(t);
-    let mut blocked_susp = Vec::with_capacity(t);
-    let mut blocked_limit = Vec::with_capacity(t);
-    let mut positions = Array2::<i64>::zeros((t, n).f());
-
-    let mut shares = vec![0_i64; n];
-    let mut prev_close = vec![0.0_f64; n];
-    let mut cash_bal = cfg.init_cash;
-
-    for i in 0..n {
-        let p_c = close_price[[0, i]];
-        let p_e = exec_price[[0, i]];
-        prev_close[i] = if !is_suspended[[0, i]] && is_valid_price(p_c) {
-            p_c
-        } else if !is_suspended[[0, i]] && is_valid_price(p_e) {
-            p_e
+    #[allow(clippy::too_many_arguments)]
+    fn order_delta(
+        &mut self,
+        i: usize,
+        weight: f64,
+        prev_equity: f64,
+        price: f64,
+        can_buy: bool,
+        can_sell: bool,
+        suspended: bool,
+        locked: i64,
+        cfg: &StockBacktestConfig,
+    ) -> i64 {
+        let shares = self.shares[i];
+        if !weight.is_finite() || (weight <= 0.0 && shares == 0) {
+            return 0;
+        }
+        let sellable = if cfg.t_plus_one {
+            shares.saturating_sub(locked)
         } else {
-            0.0
+            shares
         };
-    }
-
-    equity.push(cfg.init_cash);
-    returns.push(0.0);
-    cash.push(cfg.init_cash);
-    leverage.push(0.0);
-    gross_pnl.push(0.0);
-    net_pnl.push(0.0);
-    fee.push(0.0);
-    slippage.push(0.0);
-    tax.push(0.0);
-    turnover.push(0.0);
-    blocked_orders.push(0);
-    blocked_t1.push(0);
-    blocked_susp.push(0);
-    blocked_limit.push(0);
-
-    let lot = cfg.lot_size;
-    let lot_f = lot as f64;
-    let mut first_active_day: Option<usize> = None;
-
-    for d in 1..t {
-        let prev_e = equity[d - 1];
-        // T+1: 仅昨日收盘已有持仓今日可卖，今日新买入的份额次日才可卖
-        let sellable = shares.clone();
-        let mut exec_delta = vec![0_i64; n];
-        let mut day_blocked_t1 = 0_i64;
-        let mut day_blocked_susp = 0_i64;
-        let mut day_blocked_limit = 0_i64;
-
-        // -------------------------------------------------------------
-        // Step 1: 解析目标权重并生成买卖意向（整手/清仓零股 + 停牌/涨跌停阻断）
-        // -------------------------------------------------------------
-        for i in 0..n {
-            let w = target_weights[[d - 1, i]];
-            let p_exec = exec_price[[d, i]];
-            let susp = is_suspended[[d, i]];
-
-            if !w.is_finite() {
-                continue;
-            }
-
-            if w <= 0.0 {
-                if shares[i] > 0 {
-                    // 清仓全额卖出（允许零股）；优先判停牌/无效价 -> 跌停掩码 -> T+1 锁仓
-                    if susp || !is_valid_price(p_exec) {
-                        day_blocked_susp += 1;
-                    } else if !can_sell_mask[[d, i]] {
-                        day_blocked_limit += 1;
-                    } else {
-                        let qty = if cfg.t_plus_one {
-                            sellable[i]
-                        } else {
-                            shares[i]
-                        };
-                        if qty <= 0 && cfg.t_plus_one {
-                            day_blocked_t1 += 1;
-                        } else {
-                            exec_delta[i] = -qty;
-                        }
-                    }
-                }
-                continue;
-            }
-
-            // w > 0.0
-            if susp || !is_valid_price(p_exec) {
-                day_blocked_susp += 1;
-                continue;
-            }
-
-            let target_val = w * prev_e.max(0.0);
-            let raw_target_shares = target_val / p_exec;
-            let cur_s = shares[i] as f64;
-
-            if raw_target_shares >= cur_s {
-                let buy_qty = (((raw_target_shares - cur_s) / lot_f).floor() as i64).max(0) * lot;
-                if buy_qty > 0 {
-                    if !can_buy_mask[[d, i]] {
-                        day_blocked_limit += 1;
-                    } else {
-                        exec_delta[i] = buy_qty;
-                    }
-                }
+        if suspended || !is_valid_price(price) {
+            // 缺价时仅用除权后的昨收估计意向，绝不用当日收盘价反推订单。
+            let reference = if is_valid_price(price) {
+                price
             } else {
-                let sell_qty = (((cur_s - raw_target_shares) / lot_f).floor() as i64).max(0) * lot;
-                let max_sell = if cfg.t_plus_one {
-                    sellable[i]
-                } else {
-                    shares[i]
-                };
-                let capped_sell = sell_qty.min(max_sell);
-                if sell_qty > 0 && capped_sell == 0 && cfg.t_plus_one {
-                    day_blocked_t1 += 1;
-                } else if capped_sell > 0 {
-                    if !can_sell_mask[[d, i]] {
-                        day_blocked_limit += 1;
-                    } else {
-                        exec_delta[i] = -capped_sell;
-                    }
-                }
+                self.valuation_prices[i]
+            };
+            let change = if weight <= 0.0 {
+                -(shares as f64)
+            } else if is_valid_price(reference) {
+                weight * prev_equity / reference - shares as f64
+            } else {
+                0.0
+            };
+            let reason = if suspended {
+                "suspended"
+            } else {
+                "invalid_price"
+            };
+            self.unfilled(
+                i,
+                if change < 0.0 { "sell" } else { "buy" },
+                change.abs().floor() as i64,
+                0,
+                reason,
+            );
+            return 0;
+        }
+        if weight <= 0.0 {
+            if !can_sell {
+                self.unfilled(i, "sell", shares, 0, "limit_down");
+                return 0;
+            }
+            if sellable < shares {
+                self.unfilled(i, "sell", shares, sellable, "t_plus_one");
+            }
+            return -sellable;
+        }
+        let change = weight * prev_equity.max(0.0) / price - shares as f64;
+        let side = if change >= 0.0 { "buy" } else { "sell" };
+        let qty =
+            ((change.abs() / cfg.lot_size as f64).floor() as i64).saturating_mul(cfg.lot_size);
+        if qty == 0 {
+            if change.abs() >= 1.0 {
+                self.unfilled(i, side, change.abs().floor() as i64, 0, "lot_rounding");
+            }
+            return 0;
+        }
+        if change >= 0.0 {
+            if !can_buy {
+                self.unfilled(i, "buy", qty, 0, "limit_up");
+                return 0;
+            }
+            return qty;
+        }
+        let capped = qty.min(sellable);
+        if capped < qty {
+            // 同时跌停时，锁仓部分与可卖部分分开归因，避免重复计算未成股数。
+            if can_sell {
+                self.unfilled(i, "sell", qty, capped, "t_plus_one");
+            } else {
+                self.unfilled(i, "sell", qty - capped, 0, "t_plus_one");
             }
         }
-        let day_blocked = day_blocked_t1 + day_blocked_susp + day_blocked_limit;
+        if capped > 0 && !can_sell {
+            self.unfilled(i, "sell", capped, 0, "limit_down");
+            return 0;
+        }
+        -capped
+    }
 
-        // -------------------------------------------------------------
-        // Step 2: 先计入卖单回笼现金，再对买单做可用现金约束缩放（不允许现金透支）
-        // -------------------------------------------------------------
-        let mut avail_cash = cash_bal;
+    fn constrain_cash(
+        &mut self,
+        exec_delta: &mut [i64],
+        exec_price: &[f64],
+        cfg: &StockBacktestConfig,
+    ) {
+        let n = exec_delta.len();
+        let lot = cfg.lot_size;
+        let lot_f = lot as f64;
+        let mut avail_cash = self.cash;
         for i in 0..n {
             if exec_delta[i] < 0 {
-                let p_exec = exec_price[[d, i]];
+                let p_exec = exec_price[i];
                 let (f, tx, sl) = calc_order_costs(exec_delta[i], p_exec, cfg);
                 let proceeds = (-exec_delta[i] as f64) * p_exec - (f + tx + sl);
                 avail_cash += proceeds;
@@ -471,7 +546,7 @@ pub fn run_stock_backtest(
             let mut sum = 0.0;
             for i in 0..n {
                 if deltas[i] > 0 {
-                    let p_exec = exec_price[[d, i]];
+                    let p_exec = exec_price[i];
                     let (f, _tx, sl) = calc_order_costs(deltas[i], p_exec, cfg);
                     sum += (deltas[i] as f64) * p_exec + f + sl;
                 }
@@ -479,23 +554,25 @@ pub fn run_stock_backtest(
             sum
         };
 
-        let mut total_buy_need = compute_buy_cash_needed(&exec_delta);
+        let mut total_buy_need = compute_buy_cash_needed(exec_delta);
         let cash_cap = avail_cash.max(0.0);
         if total_buy_need > cash_cap {
+            let original = exec_delta.to_vec();
             if cash_cap <= 0.0 {
-                for delta in &mut exec_delta {
+                for delta in exec_delta.iter_mut() {
                     if *delta > 0 {
                         *delta = 0;
                     }
                 }
             } else {
                 let scale = (cash_cap / total_buy_need).clamp(0.0, 1.0);
-                for delta in &mut exec_delta {
+                for delta in exec_delta.iter_mut() {
                     if *delta > 0 {
-                        *delta = (((*delta as f64 * scale) / lot_f).floor() as i64).max(0) * lot;
+                        *delta =
+                            (((*delta as f64 * scale) / lot_f).floor() as i64).saturating_mul(lot);
                     }
                 }
-                total_buy_need = compute_buy_cash_needed(&exec_delta);
+                total_buy_need = compute_buy_cash_needed(exec_delta);
                 // 若因最低佣金导致微小超额，逐手回退直到严格满足现金约束
                 while total_buy_need > cash_cap + 1e-9 {
                     let mut trimmed = false;
@@ -503,7 +580,7 @@ pub fn run_stock_backtest(
                         if exec_delta[i] >= lot {
                             exec_delta[i] -= lot;
                             trimmed = true;
-                            total_buy_need = compute_buy_cash_needed(&exec_delta);
+                            total_buy_need = compute_buy_cash_needed(exec_delta);
                             if total_buy_need <= cash_cap + 1e-9 {
                                 break;
                             }
@@ -514,105 +591,238 @@ pub fn run_stock_backtest(
                     }
                 }
             }
-        }
 
-        // -------------------------------------------------------------
-        // Step 3: 撮合成交结算费用与逐日盯市盈亏
-        // -------------------------------------------------------------
-        let mut daily_fee = 0.0;
-        let mut daily_tax = 0.0;
-        let mut daily_slippage = 0.0;
-        let mut daily_traded_notional = 0.0;
-        let mut daily_gross_pnl = 0.0;
-        let mut market_value = 0.0;
-
-        for i in 0..n {
-            let delta = exec_delta[i];
-            let p_exec_raw = exec_price[[d, i]];
-            let p_close_raw = close_price[[d, i]];
-            let susp = is_suspended[[d, i]];
-
-            if delta != 0 {
-                let p_ex = p_exec_raw;
-                let (f, tx, sl) = calc_order_costs(delta, p_ex, cfg);
-                daily_fee += f;
-                daily_tax += tx;
-                daily_slippage += sl;
-                daily_traded_notional += (delta.abs() as f64) * p_ex;
-                cash_bal -= (delta as f64) * p_ex + f + tx + sl;
+            for (i, requested) in original.into_iter().enumerate() {
+                if requested > 0 && requested > exec_delta[i] {
+                    self.unfilled(i, "buy", requested, exec_delta[i], "insufficient_cash");
+                }
             }
-
-            // 停牌日严格保持最后有效价 prev_close[i]
-            let p_mtm = if !susp && is_valid_price(p_close_raw) {
-                p_close_raw
-            } else if !susp && is_valid_price(p_exec_raw) {
-                p_exec_raw
-            } else {
-                prev_close[i]
-            };
-
-            let p_ex_for_pnl = if is_valid_price(p_exec_raw) {
-                p_exec_raw
-            } else {
-                p_mtm
-            };
-
-            let pnl = (shares[i] as f64) * (p_mtm - prev_close[i])
-                + (delta as f64) * (p_mtm - p_ex_for_pnl);
-            daily_gross_pnl += pnl;
-
-            shares[i] += delta;
-            prev_close[i] = p_mtm;
-            positions[[d, i]] = shares[i];
-            market_value += (shares[i] as f64) * p_mtm;
         }
+    }
+}
 
-        let daily_net_pnl = daily_gross_pnl - daily_fee - daily_tax - daily_slippage;
-        let curr_e = cash_bal + market_value;
-        let expected_e = prev_e + daily_net_pnl;
-        let tol = 1e-6 + 1e-12 * curr_e.abs().max(expected_e.abs());
+/// 历史首行始终为初始账户。每次 step 在独立快照上结算，通过守恒校验后才提交。
+#[derive(Debug)]
+pub struct StockLedger {
+    cfg: StockBacktestConfig,
+    history: Vec<StockStepResult>,
+    locked_shares: Vec<i64>,
+    first_active_day: Option<usize>,
+}
 
-        debug_assert!(
-            (curr_e - expected_e).abs() <= tol,
-            "股票逐日盯市恒等式异常: curr_e={curr_e}, expected={expected_e}, tol={tol}"
-        );
-
-        let lev = market_value / curr_e.max(1.0);
-        let turn = daily_traded_notional / prev_e.max(1.0);
-        let ret = daily_net_pnl / prev_e.max(1.0);
-
-        if first_active_day.is_none()
-            && (daily_traded_notional > 0.0 || shares.iter().any(|&s| s != 0))
+impl StockLedger {
+    pub fn new(
+        init_close_price: &[f64],
+        init_exec_price: &[f64],
+        init_is_suspended: &[bool],
+        cfg: StockBacktestConfig,
+        init_shares: Option<&[i64]>,
+        init_locked_shares: Option<&[i64]>,
+    ) -> Result<Self, String> {
+        cfg.validate()?;
+        let n = init_close_price.len();
+        if init_exec_price.len() != n
+            || init_is_suspended.len() != n
+            || init_shares.is_some_and(|v| v.len() != n)
+            || init_locked_shares.is_some_and(|v| v.len() != n)
         {
-            first_active_day = Some(d);
+            return Err("初始价格、停牌掩码与持仓长度必须一致".into());
         }
-
-        equity.push(curr_e);
-        returns.push(ret);
-        cash.push(cash_bal);
-        leverage.push(lev);
-        gross_pnl.push(daily_gross_pnl);
-        net_pnl.push(daily_net_pnl);
-        fee.push(daily_fee);
-        slippage.push(daily_slippage);
-        tax.push(daily_tax);
-        turnover.push(turn);
-        blocked_orders.push(day_blocked);
-        blocked_t1.push(day_blocked_t1);
-        blocked_susp.push(day_blocked_susp);
-        blocked_limit.push(day_blocked_limit);
+        let shares = init_shares.map_or_else(|| vec![0; n], <[i64]>::to_vec);
+        let locked_shares = init_locked_shares.map_or_else(|| vec![0; n], <[i64]>::to_vec);
+        if shares
+            .iter()
+            .zip(&locked_shares)
+            .any(|(&s, &l)| l < 0 || l > s)
+        {
+            return Err("须满足 0 <= init_locked_shares <= init_shares".into());
+        }
+        let first_active_day = shares.iter().any(|&s| s > 0).then_some(0);
+        let mut initial = StockStepResult {
+            cash: cfg.init_cash,
+            shares,
+            valuation_prices: (0..n)
+                .map(|i| {
+                    valuation_price(
+                        init_close_price[i],
+                        init_exec_price[i],
+                        init_is_suspended[i],
+                        0.0,
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        initial.mark_equity()?;
+        Ok(Self {
+            cfg,
+            history: vec![initial],
+            locked_shares,
+            first_active_day,
+        })
     }
 
-    // -------------------------------------------------------------
-    // Step 4: 汇总绩效指标与基准超额指标
-    // -------------------------------------------------------------
+    pub fn current(&self) -> &StockStepResult {
+        &self.history[self.history.len() - 1]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        target_weights: &[f64],
+        exec_price: &[f64],
+        close_price: &[f64],
+        can_buy_mask: &[bool],
+        can_sell_mask: &[bool],
+        is_suspended: &[bool],
+        split_ratio: Option<&[f64]>,
+        cash_dividend: Option<&[f64]>,
+        same_day: bool,
+    ) -> Result<StockStepResult, String> {
+        let prev = self.current();
+        let n = prev.shares.len();
+        if [
+            target_weights.len(),
+            exec_price.len(),
+            close_price.len(),
+            can_buy_mask.len(),
+            can_sell_mask.len(),
+            is_suspended.len(),
+        ]
+        .iter()
+        .any(|&len| len != n)
+        {
+            return Err(format!("单日权重、行情与掩码长度均须为 {n}"));
+        }
+        validate_actions(n, split_ratio, cash_dividend)?;
+        let mut locked = self.locked_shares.clone();
+        let mut row = StockStepResult {
+            day: self.history.len(),
+            cash: prev.cash,
+            shares: prev.shares.clone(),
+            valuation_prices: prev.valuation_prices.clone(),
+            ..Default::default()
+        };
+        if split_ratio.is_some() || cash_dividend.is_some() {
+            row.apply_actions(&mut locked, split_ratio, cash_dividend)?;
+        }
+        let mut deltas: Vec<_> = (0..n)
+            .map(|i| {
+                row.order_delta(
+                    i,
+                    target_weights[i],
+                    prev.equity,
+                    exec_price[i],
+                    can_buy_mask[i],
+                    can_sell_mask[i],
+                    is_suspended[i],
+                    locked[i],
+                    &self.cfg,
+                )
+            })
+            .collect();
+        row.blocked_orders = row.blocked_t1 + row.blocked_susp + row.blocked_limit;
+        row.constrain_cash(&mut deltas, exec_price, &self.cfg);
+
+        let mut traded = 0.0;
+        for (i, delta) in deltas.into_iter().enumerate() {
+            let price = exec_price[i];
+            let reference = row.valuation_prices[i];
+            let mtm = valuation_price(close_price[i], price, is_suspended[i], reference);
+            row.holding_pnl += row.shares[i] as f64 * (mtm - reference);
+            if delta != 0 {
+                let (fee, tax, slip) = calc_order_costs(delta, price, &self.cfg);
+                row.fee += fee;
+                row.tax += tax;
+                row.slippage += slip;
+                traded += delta.abs() as f64 * price;
+                row.cash -= delta as f64 * price + fee + tax + slip;
+                row.trading_pnl += delta as f64 * (mtm - price);
+                row.shares[i] = row.shares[i]
+                    .checked_add(delta)
+                    .ok_or_else(|| format!("持仓股数溢出，标的 {i}"))?;
+            }
+            row.valuation_prices[i] = mtm;
+            locked[i] = if same_day {
+                locked[i].saturating_add(delta.max(0)).min(row.shares[i])
+            } else {
+                0
+            };
+        }
+        if row.cash < -1e-9 {
+            return Err(format!("成交后可用现金不足: {}", row.cash));
+        }
+        if row.cash < 0.0 {
+            row.cash = 0.0;
+        }
+        row.mark_equity()?;
+        row.gross_pnl = row.holding_pnl + row.trading_pnl;
+        row.net_pnl = row.gross_pnl - row.fee - row.tax - row.slippage;
+        let expected = prev.equity + row.net_pnl;
+        let tol = 1e-6 + 1e-12 * row.equity.abs().max(expected.abs());
+        if !expected.is_finite() || (row.equity - expected).abs() > tol {
+            return Err(format!(
+                "股票逐日盯市恒等式异常: curr_e={}, expected={expected}, tol={tol}",
+                row.equity
+            ));
+        }
+        let base = prev.equity.max(1.0);
+        row.turnover = traded / base;
+        row.returns = row.net_pnl / base;
+        row.trading_timing_gap = row.trading_pnl / base;
+        if self.first_active_day.is_none() && traded > 0.0 {
+            self.first_active_day = Some(row.day);
+        }
+        self.locked_shares = locked;
+        self.history.push(row.clone());
+        Ok(row)
+    }
+
+    pub fn finalize(
+        &self,
+        benchmark_returns: Option<&[f64]>,
+    ) -> Result<StockBacktestResult, String> {
+        aggregate(
+            &self.history,
+            self.locked_shares.len(),
+            self.first_active_day,
+            benchmark_returns,
+        )
+    }
+}
+
+fn aggregate(
+    rows: &[StockStepResult],
+    n: usize,
+    first_active_day: Option<usize>,
+    benchmark_returns: Option<&[f64]>,
+) -> Result<StockBacktestResult, String> {
+    let t = rows.len();
+    check_benchmark_len(benchmark_returns, t)?;
+    let equity: Vec<_> = rows.iter().map(|row| row.equity).collect();
+    let returns: Vec<_> = rows.iter().map(|row| row.returns).collect();
+    let cash: Vec<_> = rows.iter().map(|row| row.cash).collect();
+    let leverage: Vec<_> = rows.iter().map(|row| row.leverage).collect();
+    let gross_pnl: Vec<_> = rows.iter().map(|row| row.gross_pnl).collect();
+    let net_pnl: Vec<_> = rows.iter().map(|row| row.net_pnl).collect();
+    let fee: Vec<_> = rows.iter().map(|row| row.fee).collect();
+    let slippage: Vec<_> = rows.iter().map(|row| row.slippage).collect();
+    let tax: Vec<_> = rows.iter().map(|row| row.tax).collect();
+    let turnover: Vec<_> = rows.iter().map(|row| row.turnover).collect();
+    let blocked_orders: Vec<_> = rows.iter().map(|row| row.blocked_orders).collect();
+    let blocked_t1: Vec<_> = rows.iter().map(|row| row.blocked_t1).collect();
+    let blocked_susp: Vec<_> = rows.iter().map(|row| row.blocked_susp).collect();
+    let blocked_limit: Vec<_> = rows.iter().map(|row| row.blocked_limit).collect();
+    let holding_pnl: Vec<_> = rows.iter().map(|row| row.holding_pnl).collect();
+    let trading_pnl: Vec<_> = rows.iter().map(|row| row.trading_pnl).collect();
+    let trading_timing_gap: Vec<_> = rows.iter().map(|row| row.trading_timing_gap).collect();
     let common = compute_common_metrics(
         &equity,
         &returns,
         &turnover,
         &fee,
         &slippage,
-        cfg.init_cash,
+        equity.first().copied().unwrap_or_default(),
         first_active_day,
     );
 
@@ -666,9 +876,116 @@ pub fn run_stock_backtest(
         blocked_susp,
         blocked_limit,
         excess_returns,
-        positions,
+        positions: Array2::from_shape_fn((t, n).f(), |(d, i)| rows[d].shares[i]),
+        actual_weights: Array2::from_shape_fn((t, n).f(), |(d, i)| rows[d].actual_weights[i]),
+        valuation_prices: Array2::from_shape_fn((t, n).f(), |(d, i)| rows[d].valuation_prices[i]),
+        holding_pnl,
+        trading_pnl,
+        trading_timing_gap,
+        unfilled_orders: rows
+            .iter()
+            .flat_map(|row| row.unfilled_orders.iter().cloned())
+            .collect(),
         metrics,
     })
+}
+
+fn check_benchmark_len(benchmark_returns: Option<&[f64]>, t: usize) -> Result<(), String> {
+    if let Some(bench) = benchmark_returns {
+        if bench.len() != t {
+            return Err(format!(
+                "benchmark_returns 长度 ({}) 必须与时间轴 T ({t}) 一致",
+                bench.len()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_stock_backtest(
+    target_weights: &Array2<f64>,
+    exec_price: &Array2<f64>,
+    close_price: &Array2<f64>,
+    can_buy_mask: &Array2<bool>,
+    can_sell_mask: &Array2<bool>,
+    is_suspended: &Array2<bool>,
+    benchmark_returns: Option<&[f64]>,
+    cfg: &StockBacktestConfig,
+) -> Result<StockBacktestResult, String> {
+    run_stock_backtest_with_actions(
+        target_weights,
+        exec_price,
+        close_price,
+        can_buy_mask,
+        can_sell_mask,
+        is_suspended,
+        benchmark_returns,
+        cfg,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_stock_backtest_with_actions(
+    target_weights: &Array2<f64>,
+    exec_price: &Array2<f64>,
+    close_price: &Array2<f64>,
+    can_buy_mask: &Array2<bool>,
+    can_sell_mask: &Array2<bool>,
+    is_suspended: &Array2<bool>,
+    benchmark_returns: Option<&[f64]>,
+    cfg: &StockBacktestConfig,
+    split_ratio: Option<&Array2<f64>>,
+    cash_dividend: Option<&Array2<f64>>,
+) -> Result<StockBacktestResult, String> {
+    let (t, n) = target_weights.dim();
+    if exec_price.dim() != (t, n)
+        || close_price.dim() != (t, n)
+        || can_buy_mask.dim() != (t, n)
+        || can_sell_mask.dim() != (t, n)
+        || is_suspended.dim() != (t, n)
+        || split_ratio.is_some_and(|m| m.dim() != (t, n))
+        || cash_dividend.is_some_and(|m| m.dim() != (t, n))
+    {
+        return Err("所有行情与掩码矩阵维度必须完全一致 (T, N)".to_string());
+    }
+
+    if t == 0 {
+        cfg.validate()?;
+        return aggregate(&[], n, None, benchmark_returns);
+    }
+    check_benchmark_len(benchmark_returns, t)?;
+    validate_actions(
+        n,
+        split_ratio.map(|m| m.row(0).to_vec()).as_deref(),
+        cash_dividend.map(|m| m.row(0).to_vec()).as_deref(),
+    )?;
+    let mut ledger = StockLedger::new(
+        &close_price.row(0).to_vec(),
+        &exec_price.row(0).to_vec(),
+        &is_suspended.row(0).to_vec(),
+        cfg.clone(),
+        None,
+        None,
+    )?;
+    ledger.history.reserve(t - 1);
+    for d in 1..t {
+        ledger.step(
+            &target_weights.row(d - 1).to_vec(),
+            &exec_price.row(d).to_vec(),
+            &close_price.row(d).to_vec(),
+            &can_buy_mask.row(d).to_vec(),
+            &can_sell_mask.row(d).to_vec(),
+            &is_suspended.row(d).to_vec(),
+            split_ratio.map(|m| m.row(d).to_vec()).as_deref(),
+            cash_dividend.map(|m| m.row(d).to_vec()).as_deref(),
+            false,
+        )?;
+    }
+    ledger.finalize(benchmark_returns)
 }
 
 #[cfg(test)]
@@ -910,5 +1227,303 @@ mod tests {
         assert_eq!(res.metrics.total_blocked_limit, 2);
         assert_eq!(res.metrics.total_blocked_t1, 0);
         assert_eq!(res.metrics.total_blocked_orders, 3);
+    }
+
+    fn no_costs() -> StockBacktestConfig {
+        StockBacktestConfig {
+            init_cash: 10_000.0,
+            commission_rate: 0.0,
+            min_commission: 0.0,
+            transfer_fee_rate: 0.0,
+            stamp_duty_rate: 0.0,
+            slip_ticks: 0.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn batch_matches_daily_ledger() -> Result<(), String> {
+        let weights = array![[0.6, 0.6], [0.2, 0.4], [0.0, 0.0], [1.0, 1.0]];
+        let exec = array![[10., 10.], [10., 10.], [11., 10.], [9., 12.]];
+        let close = array![[10., 10.], [11., 9.], [10., 11.], [9., 13.]];
+        let tradable = Array2::from_elem((4, 2), true);
+        let mut suspended = Array2::from_elem((4, 2), false);
+        suspended[[2, 1]] = true;
+        let cfg = StockBacktestConfig {
+            init_cash: 10_000.,
+            slip_bps: 2.,
+            ..Default::default()
+        };
+        let batch = run_stock_backtest(
+            &weights, &exec, &close, &tradable, &tradable, &suspended, None, &cfg,
+        )?;
+        let mut ledger = StockLedger::new(&[10.; 2], &[10.; 2], &[false; 2], cfg, None, None)?;
+        for d in 1..4 {
+            let row = ledger.step(
+                &weights.row(d - 1).to_vec(),
+                &exec.row(d).to_vec(),
+                &close.row(d).to_vec(),
+                &[true; 2],
+                &[true; 2],
+                &suspended.row(d).to_vec(),
+                None,
+                None,
+                false,
+            )?;
+            assert_eq!(row.shares, batch.positions.row(d).to_vec());
+            assert_eq!(row.gross_pnl, row.holding_pnl + row.trading_pnl);
+            assert_eq!(
+                row.trading_timing_gap,
+                row.trading_pnl / batch.equity[d - 1]
+            );
+            for i in 0..2 {
+                assert_eq!(
+                    row.actual_weights[i],
+                    row.shares[i] as f64 * row.valuation_prices[i] / row.equity
+                );
+            }
+        }
+        let daily = ledger.finalize(None)?;
+        assert_eq!(batch.equity, daily.equity);
+        assert_eq!(batch.returns, daily.returns);
+        assert_eq!(batch.cash, daily.cash);
+        assert_eq!(batch.positions, daily.positions);
+        assert_eq!(batch.actual_weights, daily.actual_weights);
+        assert_eq!(batch.valuation_prices, daily.valuation_prices);
+        assert_eq!(batch.gross_pnl, daily.gross_pnl);
+        assert_eq!(batch.net_pnl, daily.net_pnl);
+        assert_eq!(batch.holding_pnl, daily.holding_pnl);
+        assert_eq!(batch.trading_pnl, daily.trading_pnl);
+        assert_eq!(batch.trading_timing_gap, daily.trading_timing_gap);
+        assert_eq!(batch.fee, daily.fee);
+        assert_eq!(batch.slippage, daily.slippage);
+        assert_eq!(batch.tax, daily.tax);
+        assert_eq!(batch.turnover, daily.turnover);
+        assert_eq!(batch.blocked_orders, daily.blocked_orders);
+        assert_eq!(batch.unfilled_orders, daily.unfilled_orders);
+        assert_eq!(batch.actual_weights.strides(), &[1, 4]);
+        assert_eq!(batch.valuation_prices.strides(), &[1, 4]);
+        assert_eq!(batch.positions.row(1).to_vec(), [400, 400]);
+        assert_eq!(batch.slippage[1], 2. * (400. * 0.01 + 4000. * 0.0002));
+        assert_eq!(batch.valuation_prices[[2, 1]], 9.0);
+        assert!(batch.actual_weights.row(2).sum() < 0.8);
+        assert_eq!(batch.positions[[2, 0]], 200);
+        assert_eq!((batch.holding_pnl[2], batch.trading_pnl[2]), (-400., 200.));
+        let order = &batch.unfilled_orders[0];
+        assert_eq!(
+            (order.day, order.symbol_idx, order.reason),
+            (1, 0, "insufficient_cash")
+        );
+        assert_eq!(
+            (
+                order.requested_shares,
+                order.filled_shares,
+                order.unfilled_shares
+            ),
+            (600, 400, 200)
+        );
+        assert_eq!(batch.unfilled_orders[2].reason, "suspended");
+        Ok(())
+    }
+
+    #[test]
+    fn splits_dividends_fractional_cash_and_odd_lot_exit() -> Result<(), String> {
+        let mut ledger = StockLedger::new(
+            &[20., 16.],
+            &[20., 16.],
+            &[false; 2],
+            no_costs(),
+            Some(&[100, 101]),
+            Some(&[0, 1]),
+        )?;
+        assert_eq!(ledger.current().equity, 13616.);
+        assert_eq!(
+            ledger.current().actual_weights,
+            [2000. / 13616., 1616. / 13616.]
+        );
+        let ex = ledger.step(
+            &[f64::NAN; 2],
+            &[10., 10.],
+            &[10., 999.],
+            &[true; 2],
+            &[true; 2],
+            &[false, true],
+            Some(&[2., 1.5]),
+            Some(&[0., 1.]),
+            true,
+        )?;
+        assert_eq!(ex.valuation_prices, [10., 10.]);
+        assert_eq!(ex.shares, [200, 151]);
+        assert_eq!(ex.cash, 10106.);
+        assert_eq!(ex.equity, 13616.);
+        assert_eq!((ex.holding_pnl, ex.trading_pnl, ex.net_pnl), (0., 0., 0.));
+        let sell = |ledger: &mut StockLedger| {
+            ledger.step(
+                &[0.; 2],
+                &[10.; 2],
+                &[10.; 2],
+                &[true; 2],
+                &[true; 2],
+                &[false; 2],
+                None,
+                None,
+                false,
+            )
+        };
+        let partial = sell(&mut ledger)?;
+        assert_eq!(partial.shares, [0, 1]);
+        assert_eq!(
+            partial.unfilled_orders,
+            [UnfilledOrder {
+                day: 2,
+                symbol_idx: 1,
+                side: "sell",
+                requested_shares: 151,
+                filled_shares: 150,
+                unfilled_shares: 1,
+                reason: "t_plus_one"
+            }]
+        );
+        let sold = sell(&mut ledger)?;
+        assert_eq!(sold.shares, [0, 0]);
+        assert_eq!(sold.cash, 13616.);
+        let result = ledger.finalize(None)?;
+        assert_eq!(result.metrics.stat_start, 0);
+        assert_eq!(result.metrics.total_return, 0.);
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_and_rounded_orders_do_not_normalize_holdings() -> Result<(), String> {
+        let mut ledger = StockLedger::new(
+            &[10.; 6],
+            &[10.; 6],
+            &[false; 6],
+            no_costs(),
+            Some(&[100, 100, 100, 0, 0, 100]),
+            None,
+        )?;
+        let row = ledger.step(
+            &[0., 0., 0., 0.2, 0.05, 0.05],
+            &[10., f64::NAN, 10., 10., 10., 10.],
+            &[999., 10., 10., 10., 10., 10.],
+            &[true, true, true, false, true, true],
+            &[true, true, false, true, true, true],
+            &[true, false, false, false, false, false],
+            None,
+            None,
+            false,
+        )?;
+        let reasons: Vec<_> = row
+            .unfilled_orders
+            .iter()
+            .map(|o| (o.side, o.reason, o.unfilled_shares))
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                ("sell", "suspended", 100),
+                ("sell", "invalid_price", 100),
+                ("sell", "limit_down", 100),
+                ("buy", "limit_up", 200),
+                ("buy", "lot_rounding", 70),
+                ("sell", "lot_rounding", 30)
+            ]
+        );
+        assert_eq!(
+            (row.blocked_orders, row.blocked_limit, row.blocked_susp),
+            (4, 2, 2)
+        );
+        assert_eq!(row.actual_weights.iter().sum::<f64>(), 4000. / 14000.);
+        Ok(())
+    }
+
+    #[test]
+    fn same_day_buys_lock_until_next_session() -> Result<(), String> {
+        let mut ledger = StockLedger::new(
+            &[10.],
+            &[10.],
+            &[false],
+            no_costs(),
+            Some(&[200]),
+            Some(&[100]),
+        )?;
+        let mut trade = |w, same_day| {
+            ledger.step(
+                &[w],
+                &[10.],
+                &[10.],
+                &[true],
+                &[true],
+                &[false],
+                None,
+                None,
+                same_day,
+            )
+        };
+        assert_eq!(trade(0.5, true)?.shares, [600]);
+        let partial = trade(0.25, true)?;
+        assert_eq!(partial.shares, [500]);
+        let order = &partial.unfilled_orders[0];
+        assert_eq!(
+            (order.reason, order.requested_shares, order.filled_shares),
+            ("t_plus_one", 300, 100)
+        );
+        let blocked = trade(0., false)?;
+        assert_eq!(blocked.blocked_t1, 1);
+        assert_eq!(blocked.unfilled_orders[0].unfilled_shares, 500);
+        assert_eq!(trade(0., false)?.shares, [0]);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_inputs_leave_ledger_unchanged() -> Result<(), String> {
+        let init = |cfg, locked| {
+            StockLedger::new(&[10.], &[10.], &[false], cfg, Some(&[1]), Some(&[locked]))
+        };
+        assert!(init(no_costs(), 2).is_err());
+        assert!(init(
+            StockBacktestConfig {
+                slip_bps: f64::NAN,
+                ..no_costs()
+            },
+            0
+        )
+        .is_err());
+        assert!(init(
+            StockBacktestConfig {
+                init_cash: 0.,
+                ..no_costs()
+            },
+            0
+        )
+        .is_err());
+        let mut ledger = init(no_costs(), 1)?;
+        for (ratio, div) in [
+            (0., 0.),
+            (f64::NAN, 0.),
+            (1., -1.),
+            (2., f64::INFINITY),
+            (1., 11.),
+        ] {
+            assert!(ledger
+                .step(
+                    &[0.],
+                    &[10.],
+                    &[10.],
+                    &[true],
+                    &[true],
+                    &[false],
+                    Some(&[ratio]),
+                    Some(&[div]),
+                    false
+                )
+                .is_err());
+            assert_eq!(ledger.current().day, 0);
+            assert_eq!(ledger.locked_shares, [1]);
+            assert_eq!(ledger.current().equity, 10010.);
+        }
+        assert!(ledger.finalize(Some(&[])).is_err());
+        Ok(())
     }
 }

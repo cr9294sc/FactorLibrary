@@ -7,7 +7,7 @@ mod error;
 mod metrics;
 
 pub use array::PyArcMatrix;
-pub use backtest::{run_fast_backtest, run_futures_backtest, run_stock_backtest};
+pub use backtest::{run_fast_backtest, run_futures_backtest, run_stock_backtest, PyStockLedger};
 pub use engine::PyEngine;
 pub use metrics::{
     apply_postprocess_op, build_forward_labels, calc_correlation_matrix, calc_ic,

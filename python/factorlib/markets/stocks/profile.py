@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import factorlib_core
 import numpy as np
 
+from factorlib.core.backtest import BacktestResult
 from factorlib.core.config import ConfigError
 from factorlib.core.errors import DataAlignmentError
 from factorlib.core.extensions import ExtensionPackMeta, discover_extension_packs
@@ -25,10 +26,11 @@ from factorlib.markets.profile import (
     ResearchPaths,
 )
 from factorlib.markets.stocks.ares_bridge import BARRA_STYLE_FACTORS, load_lb_barra_panel
-from factorlib.markets.stocks.backtest import StocksBacktester
+from factorlib.markets.stocks.backtest import StocksBacktester, run_stock_closed_loop_backtest
 from factorlib.markets.stocks.barra import BarraRiskModelStore
 from factorlib.markets.stocks.bridge import BridgeAuditReport, RiskView, SignalBridge
 from factorlib.markets.stocks.config import (
+    StockBacktestConfig,
     StockDataConfig,
     StockFeesConfig,
     StockPortfolioConfig,
@@ -83,8 +85,6 @@ def normalize_optimizer_config(
         raise ConfigError("股票配置不再支持 strategy")
     cfg = BarraOptimizerConfig.from_dict(raw)
     flat = asdict(cfg)
-    for key in ("horizon_mode", "discount", "turnover_penalty"):
-        del flat[key]
     flat["solver_priority"] = list(cfg.solver_priority)
     return flat
 
@@ -576,6 +576,8 @@ class StocksProfile:
         last_hold: np.ndarray | None = None,
         reserve_cash: float | None = None,
         force_numpy_optimizer: bool = False,
+        require_covariance: bool = False,
+        feedback_fn: Callable[[int, np.ndarray], np.ndarray] | None = None,
     ) -> np.ndarray:
         """按 `portfolio.mode` 分发组合构建：分位等权基线或模块化融合 Barra 凸优化。"""
         cfg = config if isinstance(config, StockPortfolioConfig) else StockPortfolioConfig()
@@ -590,6 +592,8 @@ class StocksProfile:
                 last_hold=last_hold,
                 reserve_cash=reserve_cash,
                 force_numpy=force_numpy_optimizer,
+                require_covariance=require_covariance,
+                feedback_fn=feedback_fn,
             )
         sector = (
             panel.fields.get("sector", panel.fields.get("industry_code"))
@@ -610,6 +614,7 @@ class StocksProfile:
         *,
         panel: Panel | None = None,
         force_numpy: bool = False,
+        require_covariance: bool = False,
     ) -> Any:
         """构造 `BarraPortfolioOptimizer`（含风险库、基准权重与求解器配置）。"""
         from factorlib.markets.stocks.config import load_stock_barra_config
@@ -643,6 +648,60 @@ class StocksProfile:
             risk_store=risk_store,
             benchmark_weights=benchmark_weights,
             force_numpy=force_numpy,
+            require_covariance=require_covariance,
+        )
+
+    @staticmethod
+    def _barra_factor_returns(
+        panel: Panel, optimizer: Any, factor_returns: np.ndarray | None
+    ) -> np.ndarray | None:
+        store = getattr(optimizer, "risk_store", None)
+        if factor_returns is None and store is not None:
+            return store.align_factor_returns(panel.dates)
+        return factor_returns
+
+    def run_barra_backtest(
+        self,
+        panel: Panel,
+        scores: np.ndarray,
+        config: StockBacktestConfig | None = None,
+        fees: StockFeesConfig | None = None,
+        benchmark_returns: np.ndarray | None = None,
+        *,
+        factor_returns: np.ndarray | None = None,
+        require_covariance: bool = False,
+        force_numpy: bool = False,
+        benchmark_mode: Literal["excess", "absolute"] = "excess",
+        split_ratio: np.ndarray | None = None,
+        cash_dividend: np.ndarray | None = None,
+        progress_cb: Callable[[int, int, str], None] | None = None,
+        **execution_options: Any,
+    ) -> BacktestResult:
+        """按面板日期对齐风险库，以逐日真实持仓驱动 Barra 优化和撮合。"""
+        bt_cfg = config or self.backtest_config()
+        if fees is None:
+            fees_path = self.paths().config_dir / "fees.yaml"
+            if fees_path.exists():
+                fees = load_stock_fees_config(fees_path)
+        optimizer = self.build_barra_optimizer(
+            bt_cfg.portfolio if bt_cfg is not None else StockPortfolioConfig(),
+            panel=panel,
+            force_numpy=force_numpy,
+            require_covariance=require_covariance,
+        )
+        return run_stock_closed_loop_backtest(
+            panel,
+            scores,
+            optimizer,
+            bt_cfg,
+            fees,
+            benchmark_returns,
+            factor_returns=self._barra_factor_returns(panel, optimizer, factor_returns),
+            benchmark_mode=benchmark_mode,
+            split_ratio=split_ratio,
+            cash_dividend=cash_dividend,
+            progress_cb=progress_cb,
+            **execution_options,
         )
 
     def backtest_config(self) -> Any:
@@ -698,30 +757,30 @@ class StocksProfile:
         last_hold: np.ndarray | None,
         reserve_cash: float | None,
         force_numpy: bool,
+        require_covariance: bool = False,
+        feedback_fn: Callable[[int, np.ndarray], np.ndarray] | None = None,
     ) -> np.ndarray:
         """模块化融合凸优化（信号塑形 → 动态风控守卫 → Barra 低秩 QP + 漂移闭环）。"""
         if panel is None:
             raise ValueError(
                 "portfolio.mode='barra_qp' 必须提供 panel（需要 Barra 暴露与市值字段）"
             )
-        optimizer = self.build_barra_optimizer(cfg, panel=panel, force_numpy=force_numpy)
+        optimizer = self.build_barra_optimizer(
+            cfg, panel=panel, force_numpy=force_numpy, require_covariance=require_covariance
+        )
         effective_cash = float(reserve_cash) if reserve_cash is not None else 1.0
         if reserve_cash is None:
             bt_cfg = self.backtest_config()
             if bt_cfg is not None:
                 effective_cash = float(getattr(bt_cfg.execution, "reserve_cash", 1.0))
-        fr = factor_returns
-        if fr is None:
-            store = getattr(optimizer, "risk_store", None)
-            if store is not None:
-                fr = store.align_factor_returns(panel.dates)
         weights = optimizer.build_weights(
             panel,
             scores,
-            factor_returns=fr,
+            factor_returns=self._barra_factor_returns(panel, optimizer, factor_returns),
             dates=list(panel.dates),
             last_hold=last_hold,
             reserve_cash=effective_cash,
+            feedback_fn=feedback_fn,
         )
         return np.asfortranarray(np.asarray(weights, dtype=np.float64), dtype=np.float64)
 

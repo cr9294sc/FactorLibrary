@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import factorlib_core
 import numpy as np
@@ -10,13 +11,17 @@ import pytest
 from factorlib.core.backtest import BacktestResult, run_backtest
 from factorlib.core.errors import DataAlignmentError
 from factorlib.core.evaluate import evaluate_factor, run_factor_workflow
+from factorlib.core.panel import Panel
 from factorlib.core.report import generate_html_report, summary_dict
 from factorlib.markets.profile import MarketProfile, PanelSpec
 from factorlib.markets.registry import get_profile, list_profiles
 from factorlib.markets.stocks.backtest import run_stock_backtest_pipeline
 from factorlib.markets.stocks.config import (
+    CapitalConfig,
     StockBacktestConfig,
     StockDataConfig,
+    StockExecutionConfig,
+    StockFeesConfig,
     StockPortfolioConfig,
 )
 from factorlib.markets.stocks.panel_loader import StockPanelData, build_stock_panel
@@ -24,7 +29,7 @@ from factorlib.markets.stocks.portfolio import build_stocks_portfolio_weights
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from tests.python.oracles.stock_ledger_ref import run_stock_ledger_ref
+from tests.python.oracles.stock_ledger_ref import StockLedgerRef, run_stock_ledger_ref
 from tests.python.test_perturbation import _generate_synthetic_stock_raw
 
 
@@ -542,3 +547,176 @@ def test_official_benchmark_loader_does_not_fill_gaps(tmp_path: Path) -> None:
     ).write_parquet(path)
     daily = _load_official_index_returns(path, "000905.XSHG", days)
     np.testing.assert_allclose(daily, [np.nan, 0.05, np.nan, np.nan, 102 / 101 - 1])
+
+
+def _check_ledger_row(actual: dict[str, Any], expected: dict[str, Any]) -> None:
+    assert actual.keys() == expected.keys()
+    for key, value in expected.items():
+        if key == "unfilled_orders":
+            assert actual[key] == value
+        else:
+            assert np.max(np.abs(np.asarray(actual[key]) - value)) < 1e-9, key
+
+
+@pytest.mark.parametrize("flat_fee_rate", [0.0, 0.003])
+def test_stock_ledger_batch_and_daily_oracle(flat_fee_rate: float) -> None:
+    # 依次触发资金缩单、停牌除权、跌停、清仓、涨停、缺价和不足一手。
+    targets = np.array([1.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.01, 0.0])[:, None]
+    prices = np.array([10.0, 10.0, 5.0, 5.0, 6.0, 6.0, np.nan, 6.0])[:, None]
+    close = np.array([10.0, 10.2, 99.0, 5.0, 6.1, 6.0, 6.0, 6.0])[:, None]
+    buy = np.ones_like(prices, dtype=bool)
+    sell = buy.copy()
+    suspended = ~buy
+    buy[5] = sell[3] = False
+    suspended[2] = True
+    split = np.ones_like(prices)
+    dividend = np.zeros_like(prices)
+    split[2], dividend[2] = 2.0, 0.2
+    benchmark = np.arange(len(prices)) * 0.001
+    costs = {
+        "init_cash": 10_000.0,
+        "slip_ticks": 2.0,
+        "slip_bps": 3.0,
+        "flat_fee_rate": flat_fee_rate,
+    }
+    batch = factorlib_core.run_stock_backtest(
+        targets,
+        prices,
+        close,
+        buy,
+        sell,
+        suspended,
+        benchmark_returns=benchmark,
+        split_ratio=split,
+        cash_dividend=dividend,
+        **costs,
+    )
+    ledger = factorlib_core.StockLedger(close[0], prices[0], suspended[0], **costs)
+    oracle = StockLedgerRef(close[0], prices[0], suspended[0], **costs)
+    for t in range(1, len(prices)):
+        args = (
+            targets[t - 1],
+            prices[t],
+            close[t],
+            buy[t],
+            sell[t],
+            suspended[t],
+            split[t],
+            dividend[t],
+        )
+        _check_ledger_row(ledger.step(*args), oracle.step(*args))
+    daily = ledger.finalize(benchmark_returns=benchmark)
+    assert daily.keys() == batch.keys()
+    for key, value in batch.items():
+        if key == "metrics":
+            assert daily[key].keys() == value.keys()
+            for metric, expected in value.items():
+                np.testing.assert_equal(daily[key][metric], expected, err_msg=metric)
+        else:
+            np.testing.assert_equal(daily[key], value, err_msg=key)
+    assert [o["reason"] for o in daily["unfilled_orders"]] == [
+        "insufficient_cash",
+        "suspended",
+        "limit_down",
+        "limit_up",
+        "invalid_price",
+        "lot_rounding",
+    ]
+    np.testing.assert_array_equal(daily["positions"][:, 0], [0, 900, 1800, 1800, 0, 0, 0, 0])
+    assert daily["cash"][2] - daily["cash"][1] == pytest.approx(180.0, abs=1e-9)
+    assert daily["valuation_prices"][2, 0] == pytest.approx(5.0, abs=1e-12)
+    assert daily["slippage"][1] == pytest.approx(900 * 0.02 + 9000 * 0.0003, abs=1e-9)
+    assert (daily["tax"][4] > 0) == (flat_fee_rate == 0)
+
+
+def test_stock_ledger_fractional_split_and_locked_odd_lot() -> None:
+    price = np.array([12.0])
+    allowed = np.array([True])
+    initial = {
+        "init_shares": np.array([101]),
+        "init_locked_shares": np.array([101]),
+        "init_cash": 1000.0,
+    }
+    ledger = factorlib_core.StockLedger(price, price, ~allowed, **initial)
+    oracle = StockLedgerRef(price, price, ~allowed, **initial)
+    for t in range(3):
+        args = (np.zeros(1), price / 1.5, price / 1.5, allowed, allowed, ~allowed)
+        split = np.array([1.5]) if t == 0 else None
+        row = ledger.step(*args, split_ratio=split, same_day=t == 0)
+        _check_ledger_row(row, oracle.step(*args, split_ratio=split, same_day=t == 0))
+        if t < 2:
+            assert row["cash"] == 1004.0  # 半股按除权参考价 8 元补齐。
+            assert row["shares"][0] == 151
+            assert row["unfilled_orders"][0]["reason"] == "t_plus_one"
+        else:
+            assert row["shares"][0] == 0
+            assert not row["unfilled_orders"]
+
+
+def test_raw_split_and_hfq_equity_and_real_lot_costs() -> None:
+    raw = np.array([10.0, 10.0, 5.0, 6.0])[:, None]
+    factor = np.array([1.0, 1.0, 2.0, 2.0])[:, None]
+    panel = Panel(
+        dates=np.array(["20240102", "20240103", "20240104", "20240105"]),
+        symbols=["A"],
+        fields={
+            "close_raw": raw,
+            "vwap_open_30m_raw": raw,
+            "ex_cum_factor": factor,
+            "close_hfq": raw * factor,
+            "vwap_open_30m_adj": raw * factor,
+        },
+        mask=np.ones_like(raw, dtype=bool),
+    )
+    weights = np.array([0.55, np.nan, 0.0, 0.0])[:, None]
+
+    def run(basis: str, fees: StockFeesConfig, lots: bool) -> BacktestResult:
+        config = StockBacktestConfig(
+            capital=CapitalConfig(init_cash=10000.0),
+            execution=StockExecutionConfig(
+                price_basis=basis, entry_window="vwap_open_30m", lot_size=100
+            ),
+        )
+        return run_stock_backtest_pipeline(
+            panel,
+            weights,
+            config=config,
+            fees=fees,
+            respect_lot_size=lots,
+            benchmark_mode="absolute",
+        )
+
+    proportional = StockFeesConfig(fee_mode="flat", fee_rate=0.003, slip_ticks=0.0)
+    unadjusted = run("raw", proportional, False)
+    adjusted = run("hfq", proportional, False)
+    np.testing.assert_array_equal(unadjusted.positions[:, 0], [0, 550, 1100, 0])
+    np.testing.assert_array_equal(adjusted.positions[:, 0], [0, 550, 550, 0])
+    assert np.max(np.abs(unadjusted.returns - adjusted.returns)) < 1e-9
+    assert np.max(np.abs(unadjusted.equity - adjusted.equity)) < 1e-9
+    real = run(
+        "raw",
+        StockFeesConfig(min_commission=5.0, transfer_fee_rate=0.0, slip_ticks=1.0, slip_bps=2.0),
+        True,
+    )
+    np.testing.assert_array_equal(real.positions[:, 0], [0, 500, 1000, 0])
+    np.testing.assert_array_equal(real.fee, [0, 5, 0, 5])
+    assert real.slippage == pytest.approx([0, 6, 0, 11.2], abs=1e-9)
+
+
+def test_stock_ledger_same_day_purchase_stays_locked() -> None:
+    price = np.array([10.0])
+    allowed = np.array([True])
+    ledger = factorlib_core.StockLedger(price, price, ~allowed, init_cash=5000.0)
+    oracle = StockLedgerRef(price, price, ~allowed, init_cash=5000.0)
+    for weight, same_day, shares in (
+        (0.5, True, 200),
+        (0.0, True, 200),
+        (0.0, False, 200),
+        (0.0, False, 0),
+    ):
+        args = (np.array([weight]), price, price, allowed, allowed, ~allowed)
+        row = ledger.step(*args, same_day=same_day)
+        _check_ledger_row(row, oracle.step(*args, same_day=same_day))
+        assert row["shares"][0] == shares
+        if weight == 0 and shares:
+            assert row["unfilled_orders"][0]["reason"] == "t_plus_one"

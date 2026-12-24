@@ -14,7 +14,8 @@ _TREE = ast.parse(_STUB.read_text(encoding="utf-8"))
 _CLASSES = {node.name: node for node in _TREE.body if isinstance(node, ast.ClassDef)}
 _FUNCTIONS = {node.name: node for node in _TREE.body if isinstance(node, ast.FunctionDef)}
 _MEMBERS = {
-    node.name: node for node in _CLASSES["Engine"].body if isinstance(node, ast.FunctionDef)
+    name: {node.name: node for node in _CLASSES[name].body if isinstance(node, ast.FunctionDef)}
+    for name in ("Engine", "StockLedger")
 }
 
 
@@ -63,7 +64,7 @@ def test_public_api() -> None:
         for node in _TREE.body
         if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "__all__"
     )
-    assert len(exports) == len(core.__all__) == 17
+    assert len(exports) == len(core.__all__) == 18
     assert (
         set(exports)
         == set(core.__all__)
@@ -72,20 +73,22 @@ def test_public_api() -> None:
     for name, node in _FUNCTIONS.items():
         _assert_signature(node, getattr(core, name))
 
-    public = {name for name in dir(core.Engine) if not name.startswith("_")}
-    assert len(public) == 23
-    assert set(_MEMBERS) == public | {"__init__"}
-    _assert_signature(_MEMBERS["__init__"], core.Engine)
-    for name in public:
-        member = getattr(core.Engine, name)
-        node = _MEMBERS[name]
-        if inspect.isdatadescriptor(member):
-            assert [ast.unparse(d) for d in node.decorator_list] == ["property"]
-            assert ast.unparse(node.args) == "self"
-            assert node.returns is not None
-        else:
-            assert not node.decorator_list
-            _assert_signature(node, member)
+    for cls, count in ((core.Engine, 23), (core.StockLedger, 9)):
+        public = {name for name in dir(cls) if not name.startswith("_")}
+        members = _MEMBERS[cls.__name__]
+        assert len(public) == count
+        assert set(members) == public | {"__init__"}
+        _assert_signature(members["__init__"], cls)
+        for name in public:
+            member = getattr(cls, name)
+            node = members[name]
+            if inspect.isdatadescriptor(member):
+                assert [ast.unparse(d) for d in node.decorator_list] == ["property"]
+                assert ast.unparse(node.args) == "self"
+                assert node.returns is not None
+            else:
+                assert not node.decorator_list
+                _assert_signature(node, member)
 
 
 def _fields(name: str) -> dict[str, ast.expr]:
@@ -127,7 +130,11 @@ def _assert_result(annotation: ast.expr, result: object) -> None:
                 assert isinstance(result, np.ndarray)
                 assert ast.unparse(annotation.slice) == f"np.{result.dtype.name}"
             case "Literal":
-                assert result == ast.literal_eval(annotation.slice)
+                choices = ast.literal_eval(annotation.slice)
+                if isinstance(annotation.slice, ast.Tuple):
+                    assert result in choices
+                else:
+                    assert result == choices
             case "dict":
                 assert isinstance(result, dict) and isinstance(annotation.slice, ast.Tuple)
                 key_type, value_type = annotation.slice.elts
@@ -192,7 +199,7 @@ def test_result_schemas() -> None:
         "spanning_test": engine.spanning_test(x, [x * x]),
         "clear_cache": engine.clear_cache(),
     }
-    signatures = _FUNCTIONS | _MEMBERS
+    signatures = _FUNCTIONS | _MEMBERS["Engine"]
     assert results.keys() == signatures.keys() - {"__init__"}
     for name, result in results.items():
         annotation = signatures[name].returns
@@ -202,3 +209,57 @@ def test_result_schemas() -> None:
         annotation = signatures[check.__name__].returns
         assert annotation is not None
         _assert_result(annotation, check("("))
+
+
+def test_stock_ledger_schemas() -> None:
+    prices = np.array([[20.0, 10.0], [20.0, 10.0], [9.0, 10.0]], order="F")
+    weights = np.array([[0.5, 0.5], [np.nan, 0.0], [0.0, 0.0]])
+    buy = np.ones_like(prices, dtype=bool)
+    buy[1, 1] = False
+    sell = np.ones_like(buy)
+    suspended = ~sell
+    split = np.ones_like(prices)
+    split[2, 0] = 2.0
+    dividend = np.zeros_like(prices)
+    dividend[2, 0] = 2.0
+    ledger = core.StockLedger(prices[0], prices[0], suspended[0])
+    initial_shares = ledger.shares
+    step = ledger.step(weights[0], prices[1], prices[1], buy[1], sell[1], suspended[1])
+    assert step["unfilled_orders"][0]["reason"] == "limit_up"
+    assert ledger.day_index == 1
+    assert ledger.shares[0] > 0 and initial_shares[0] == 0
+    ledger.step(
+        weights[1], prices[2], prices[2], buy[2], sell[2], suspended[2], split[2], dividend[2]
+    )
+    final = ledger.finalize()
+    results = {
+        "n_symbols": ledger.n_symbols,
+        "day_index": ledger.day_index,
+        "cash": ledger.cash,
+        "equity": ledger.equity,
+        "shares": ledger.shares,
+        "actual_weights": ledger.actual_weights,
+        "valuation_prices": ledger.valuation_prices,
+        "step": step,
+        "finalize": final,
+    }
+    members = _MEMBERS["StockLedger"]
+    assert results.keys() == members.keys() - {"__init__"}
+    for name, result in results.items():
+        annotation = members[name].returns
+        assert annotation is not None
+        _assert_result(annotation, result)
+        if isinstance(result, np.ndarray):
+            assert not result.flags.writeable
+
+    batch = core.run_stock_backtest(
+        weights, prices, prices, buy, sell, suspended, split_ratio=split, cash_dividend=dividend
+    )
+    for name, values in final.items():
+        if isinstance(values, np.ndarray):
+            np.testing.assert_array_equal(values, batch[name])
+    assert batch["unfilled_orders"] == final["unfilled_orders"] == step["unfilled_orders"]
+    assert final["positions"][2, 0] == 2 * step["shares"][0]
+    assert final["equity"][2] == step["equity"]
+    for name in ("actual_weights", "valuation_prices"):
+        assert batch[name].flags.f_contiguous

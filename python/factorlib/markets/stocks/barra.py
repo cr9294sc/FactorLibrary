@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -23,6 +23,8 @@ from typing import Any
 import numpy as np
 import polars as pl
 
+from factorlib.core.backtest import BacktestResult
+from factorlib.core.errors import DataAlignmentError
 from factorlib.markets.stocks.ares_bridge import BARRA_FACTOR_ORDER, BARRA_STYLE_FACTORS
 
 
@@ -664,7 +666,8 @@ class BarraAttributionResult:
 
     满足逐日及累计加性恒等式::
 
-        active_return = country + style_total + industry_total + specific_alpha - cost_drag
+        active_return = country + style_total + industry_total + specific_alpha
+                        + trading_timing_gap + residual - transaction_cost
     """
 
     dates: tuple[str, ...]
@@ -679,6 +682,15 @@ class BarraAttributionResult:
     daily_active_style_exposure: dict[str, np.ndarray]
     mean_active_style_exposure: dict[str, float]
     summary_cum: dict[str, float]
+    daily_trading_timing_gap: np.ndarray = field(default_factory=lambda: np.empty(0))
+    daily_residual: np.ndarray = field(default_factory=lambda: np.empty(0))
+    holdings_basis: str = "realized_actual_weights"
+
+    def __post_init__(self) -> None:
+        # 兼容旧调用者直接构造的结果，缺省项在任意日期切片上均为零。
+        for name in ("daily_trading_timing_gap", "daily_residual"):
+            if getattr(self, name).size == 0:
+                object.__setattr__(self, name, np.zeros(len(self.dates), dtype=np.float64))
 
     def slice_period(self, start_date: str, end_date: str) -> dict[str, Any]:
         """切片指定日期区间 ``[start_date, end_date]`` 的累计 Barra 因子归因拆解。"""
@@ -699,6 +711,8 @@ class BarraAttributionResult:
         ctry_sum = float(np.nansum(self.daily_country_contrib[idx]))
         cost_sum = float(np.nansum(self.daily_cost_drag[idx]))
         spec_sum = float(np.nansum(self.daily_specific_alpha[idx]))
+        timing_sum = float(np.nansum(self.daily_trading_timing_gap[idx]))
+        residual_sum = float(np.nansum(self.daily_residual[idx]))
         act_sum = float(np.nansum(self.daily_active_return[idx]))
         mean_exp = {
             s: float(np.nanmean(self.daily_active_style_exposure[s][idx]))
@@ -715,9 +729,20 @@ class BarraAttributionResult:
             "country": ctry_sum,
             "transaction_cost": cost_sum,
             "specific_alpha": spec_sum,
+            "trading_timing_gap": timing_sum,
+            "residual": residual_sum,
             "mean_active_style_exposure": mean_exp,
             "residual_identity_err": float(
-                act_sum - (ctry_sum + style_total + ind_sum + spec_sum - cost_sum)
+                act_sum
+                - (
+                    ctry_sum
+                    + style_total
+                    + ind_sum
+                    + spec_sum
+                    + timing_sum
+                    + residual_sum
+                    - cost_sum
+                )
             ),
         }
 
@@ -731,6 +756,9 @@ def attribute_barra_portfolio_returns(
     benchmark_returns: np.ndarray | None = None,
     *,
     cost_drag: np.ndarray | None = None,
+    trading_timing_gap: np.ndarray | None = None,
+    specific_returns: np.ndarray | None = None,
+    holdings_basis: str = "realized_actual_weights",
 ) -> BarraAttributionResult:
     """对股票组合执行严格因果的 Barra 42 因子（国家+10风格+31行业+成本+特质Alpha）归因。
 
@@ -763,7 +791,16 @@ def attribute_barra_portfolio_returns(
         if c_drag.size != T:
             raise ValueError(f"cost_drag 长度 {c_drag.size} 与 T={T} 不一致")
 
+    timing_gap = np.zeros(T, dtype=np.float64)
+    if trading_timing_gap is not None:
+        timing_gap = np.asarray(trading_timing_gap, dtype=np.float64)
+        if timing_gap.shape != (T,):
+            raise ValueError(f"trading_timing_gap 形状 {timing_gap.shape} 必须为 {(T,)}")
+        timing_gap = np.where(np.isfinite(timing_gap), timing_gap, 0.0)
+
     dates_tuple = tuple(_to_iso_date(d) for d in barra_panel.dates)
+    if len(dates_tuple) != T or getattr(barra_panel, "shape", (T, N)) != (T, N):
+        raise DataAlignmentError("Barra 面板与持仓形状不一致")
     fr_aligned = np.nan_to_num(risk_store.align_factor_returns(barra_panel.dates), nan=0.0)
     factor_to_col = {name: i for i, name in enumerate(risk_store.factors)}
 
@@ -846,8 +883,24 @@ def attribute_barra_portfolio_returns(
                 c_t += float(exp_by_code[code_val]) * float(fr_aligned[t, f_col])
             ind_contrib[t] = c_t
 
-    # 4. 特质 Alpha 残差（严格闭合恒等式）
-    spec_alpha = active_ret - (ctry_contrib + style_total_daily + ind_contrib) + c_drag
+    if specific_returns is None:
+        for name in ("spec_ret_vwap30", "spec_ret"):
+            if barra_panel.has_any_field(name):
+                specific_returns = barra_panel.get_any_field(name)
+                break
+
+    factor_total = ctry_contrib + style_total_daily + ind_contrib
+    if specific_returns is None:
+        # 无独立特质收益时沿用旧口径，将未解释收益计入特质项。
+        spec_alpha = active_ret - (factor_total + timing_gap) + c_drag
+        residual = np.zeros(T, dtype=np.float64)
+    else:
+        spec = np.asarray(specific_returns, dtype=np.float64)
+        if spec.shape != (T, N):
+            raise ValueError(f"specific_returns 形状 {spec.shape} 必须为 {(T, N)}")
+        spec_alpha = np.zeros(T, dtype=np.float64)
+        spec_alpha[1:] = np.sum(w_act[:-1] * np.where(np.isfinite(spec[1:]), spec[1:], 0.0), axis=1)
+        residual = active_ret - (factor_total + spec_alpha + timing_gap - c_drag)
 
     mean_exp = {s: float(np.mean(daily_style_exp[s][1:])) if T > 1 else 0.0 for s in style_names}
     summary_cum: dict[str, float] = {
@@ -857,6 +910,8 @@ def attribute_barra_portfolio_returns(
         "country": float(np.sum(ctry_contrib)),
         "transaction_cost": float(np.sum(c_drag)),
         "specific_alpha": float(np.sum(spec_alpha)),
+        "trading_timing_gap": float(np.sum(timing_gap)),
+        "residual": float(np.sum(residual)),
     }
     for s in style_names:
         summary_cum[f"style_{s}"] = float(np.sum(daily_style_contrib[s]))
@@ -874,4 +929,52 @@ def attribute_barra_portfolio_returns(
         daily_active_style_exposure=daily_style_exp,
         mean_active_style_exposure=mean_exp,
         summary_cum=summary_cum,
+        daily_trading_timing_gap=timing_gap,
+        daily_residual=residual,
+        holdings_basis=holdings_basis,
+    )
+
+
+def attribute_stock_backtest_result(
+    result: BacktestResult,
+    benchmark_weights: np.ndarray | None,
+    barra_panel: Any,
+    risk_store: BarraRiskModelStore,
+    benchmark_returns: np.ndarray | None = None,
+    *,
+    specific_returns: np.ndarray | None = None,
+) -> BarraAttributionResult:
+    """用真实收盘持仓和前日权益口径的交易成本归因，默认沿用回测基准。"""
+    weights = result.extras.get("actual_weights")
+    if weights is None:
+        raise DataAlignmentError("回测结果缺少 actual_weights，无法进行真实持仓归因")
+    if tuple(map(_to_iso_date, result.dates)) != tuple(map(_to_iso_date, barra_panel.dates)):
+        raise DataAlignmentError("回测结果与 Barra 面板交易日期错位")
+    if tuple(result.symbols) != tuple(barra_panel.symbols):
+        raise DataAlignmentError("回测结果与 Barra 面板证券顺序错位")
+    if np.shape(weights) != (len(result.dates), len(result.symbols)):
+        raise DataAlignmentError("actual_weights 与回测结果形状不一致")
+
+    equity = np.asarray(result.equity, dtype=np.float64)
+    prev_equity = equity[:-1]
+    if not np.isfinite(prev_equity).all() or np.any(prev_equity <= 0):
+        raise DataAlignmentError("归因前日权益必须为有限正数")
+    costs = (
+        np.asarray(result.fee, dtype=np.float64) + result.slippage + result.extras.get("tax", 0.0)
+    )
+    cost_drag = np.zeros_like(equity)
+    cost_drag[1:] = costs[1:] / prev_equity
+    if benchmark_returns is None:
+        benchmark_returns = result.extras.get("benchmark_returns")
+    return attribute_barra_portfolio_returns(
+        weights,
+        benchmark_weights,
+        barra_panel,
+        risk_store,
+        result.returns,
+        benchmark_returns,
+        cost_drag=cost_drag,
+        trading_timing_gap=result.extras.get("trading_timing_gap"),
+        specific_returns=specific_returns,
+        holdings_basis="realized_actual_weights",
     )

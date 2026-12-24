@@ -2,6 +2,7 @@
 
 from .factorlib_core import (
     Engine,
+    StockLedger,
     apply_postprocess_op,
     build_forward_labels,
     calc_correlation_matrix,
@@ -22,6 +23,7 @@ from .factorlib_core import (
 
 __all__ = [
     "Engine",
+    "StockLedger",
     "apply_postprocess_op",
     "build_forward_labels",
     "check_expr",

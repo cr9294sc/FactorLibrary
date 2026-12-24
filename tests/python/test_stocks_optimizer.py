@@ -3,7 +3,7 @@
 覆盖范围：
 1. ``SignalShaper``：输出范围、NaN 保留、幂次单调、行业中性化、EMA 收敛与无未来函数；
 2. ``DynamicRiskGuard``：SIZE 暴跌触发防守体制、常态不触发、严格因果与尺寸缺失容错；
-3. ``ConvexOptimizer``：纯 NumPy 降级路径与 cvxpy 真实求解的约束满足性、兜底层级；
+3. ``ConvexOptimizer``：CLARABEL 真实求解的约束满足性、兜底层级；
 4. ``drift_positions`` / ``PositionDriftTracker``：归一化与价格缺失容错；
 5. ``BarraPortfolioOptimizer.build_weights``：端到端形状/顺序/权重和/非负/无 NaN。
 
@@ -37,8 +37,6 @@ _FACTOR_NAMES: tuple[str, ...] = (
     *(str(i) for i in range(1, 32)),
 )
 _SIZE_COL = _FACTOR_NAMES.index("SIZE")
-_HAS_CVXPY = opt.cp is not None
-_HAS_SOLVER = bool(set(opt.available_cvxpy_solvers()) & {"CLARABEL", "SCS", "OSQP", "MOSEK"})
 
 
 # ==============================================================================
@@ -276,8 +274,8 @@ def test_dynamic_risk_guard_missing_size_factor_is_inactive() -> None:
 # ==============================================================================
 
 
-def test_convex_optimizer_numpy_path_constraints() -> None:
-    """纯 NumPy 降级路径满足满仓、单票上限、换手上限、停牌锁定与主动权重上限。"""
+def test_convex_optimizer_locked_constraints() -> None:
+    """CLARABEL 满足满仓、单票上限、换手上限、停牌锁定与主动权重上限。"""
     n_symbols = 40
     data = _make_cross_section(n_symbols)
     cfg = opt.ConvexOptimizerConfig(
@@ -286,8 +284,9 @@ def test_convex_optimizer_numpy_path_constraints() -> None:
         max_active_weight=0.02,
         max_daily_turnover=0.10,
         style_deviation_overrides={},
+        solver_priority=("CLARABEL",),
     )
-    optimizer = opt.ConvexOptimizer(cfg, force_numpy=True)
+    optimizer = opt.ConvexOptimizer(cfg)
     mask_active = np.ones(n_symbols, dtype=bool)
     mask_active[7] = False
     mask_suspend = np.zeros(n_symbols, dtype=bool)
@@ -302,21 +301,21 @@ def test_convex_optimizer_numpy_path_constraints() -> None:
     )
     weights = result.weights
 
-    assert result.solver_used == "NUMPY"
-    assert result.fallback_level == 0
+    assert result.solver_used == "CLARABEL"
+    assert result.fallback_level == 1
     assert weights.shape == (n_symbols,)
     assert np.all(np.isfinite(weights))
-    assert np.all(weights >= -1e-12)
-    assert np.all(weights <= cfg.max_single_weight + 1e-12)
+    assert np.all(weights >= -1e-6)
+    assert np.all(weights <= cfg.max_single_weight + 1e-6)
     invest = 1.0 - float(result.diagnostics["cash_buffer"])
-    assert weights.sum() == pytest.approx(invest, abs=1e-9)
-    assert np.abs(weights - data["prev"]).sum() <= cfg.max_daily_turnover + 1e-9
-    assert np.abs(weights - data["wb"]).max() <= cfg.max_active_weight + 1e-9
+    assert weights.sum() == pytest.approx(invest, abs=1e-6)
+    assert np.abs(weights - data["prev"]).sum() <= cfg.max_daily_turnover + 1e-6
+    assert np.abs(weights - data["wb"]).max() <= cfg.max_active_weight + 1e-6
     assert weights[3] == pytest.approx(data["prev"][3])
     assert weights[7] == pytest.approx(data["prev"][7])
 
 
-def test_convex_optimizer_numpy_initial_build_and_turnover_clip() -> None:
+def test_convex_optimizer_initial_build_and_turnover_limit() -> None:
     """初始建仓豁免换手约束；换手约束收紧时总量按上限截断且不越界。"""
     n_symbols = 30
     data = _make_cross_section(n_symbols)
@@ -326,22 +325,24 @@ def test_convex_optimizer_numpy_initial_build_and_turnover_clip() -> None:
         max_active_weight=0.5,
         max_daily_turnover=0.05,
         style_deviation_overrides={},
+        solver_priority=("CLARABEL",),
     )
-    optimizer = opt.ConvexOptimizer(cfg, force_numpy=True)
+    optimizer = opt.ConvexOptimizer(cfg)
 
     initial = optimizer.solve(data["alpha"], w_prev=np.zeros(n_symbols), wb=data["wb"])
     assert initial.diagnostics["initial_build"] is True
-    assert initial.weights.sum() == pytest.approx(1.0, abs=1e-9)
+    assert initial.weights.sum() == pytest.approx(1.0, abs=1e-6)
 
     prev = np.full(n_symbols, 1.0 / n_symbols)
     clipped = optimizer.solve(data["alpha"], w_prev=prev, wb=data["wb"])
-    assert np.abs(clipped.weights - prev).sum() <= cfg.max_daily_turnover + 1e-9
-    assert clipped.weights.sum() <= 1.0 + 1e-9
-    assert clipped.diagnostics["turnover_clipped"] is True
+    assert np.abs(clipped.weights - prev).sum() <= cfg.max_daily_turnover + 1e-6
+    assert clipped.weights.sum() <= 1.0 + 1e-6
+    assert clipped.solver_used == initial.solver_used == "CLARABEL"
+    assert clipped.fallback_level == initial.fallback_level == 1
+    assert clipped.diagnostics["initial_build"] is False
     assert np.all(clipped.weights >= 0.0)
 
 
-@pytest.mark.skipif(not (_HAS_CVXPY and _HAS_SOLVER), reason="cvxpy 或求解器不可用")
 def test_convex_optimizer_cvxpy_constraints() -> None:
     """cvxpy 真实求解满足满仓/现金、上下限、风格行业偏离与换手上限（1e-6 容差）。"""
     n_symbols = 40
@@ -354,7 +355,7 @@ def test_convex_optimizer_cvxpy_constraints() -> None:
         style_deviation_default=0.8,
         style_deviation_overrides={},
         industry_deviation=0.05,
-        solver_priority=("CLARABEL", "SCS", "OSQP"),
+        solver_priority=("CLARABEL",),
         allow_slack_fallback=False,
     )
     optimizer = opt.ConvexOptimizer(cfg)
@@ -367,12 +368,15 @@ def test_convex_optimizer_cvxpy_constraints() -> None:
         industry=data["industry"],
         spec_var=data["spec_var"],
         style_names=("SIZE", "BETA"),
+        cash_buffer=0.01,
     )
     weights = result.weights
     tol = 1e-6
 
     assert result.fallback_level == 1
+    assert result.solver_used == "CLARABEL"
     assert result.status in ("optimal", "optimal_inaccurate")
+    assert 0.01 - tol <= result.diagnostics["cash_buffer"] <= cfg.cash_buffer_max + tol
     invest = 1.0 - float(result.diagnostics["cash_buffer"])
     assert weights.sum() == pytest.approx(invest, abs=1e-6)
     assert np.all(weights >= -tol)
@@ -389,32 +393,25 @@ def test_convex_optimizer_cvxpy_constraints() -> None:
     assert np.isfinite(result.objective)
 
 
-@pytest.mark.skipif(not (_HAS_CVXPY and _HAS_SOLVER), reason="cvxpy 或求解器不可用")
-def test_convex_optimizer_horizon_mode() -> None:
-    """``horizon_mode=True`` 且 ``risk_aversion=0`` 时双期 Horizon 规划可正常求解。"""
-    n_symbols = 20
-    rng = np.random.default_rng(808)
-    alpha = rng.normal(0.0, 1.0, size=n_symbols)
-    forecast = rng.normal(0.0, 1.0, size=n_symbols)
-    wb = np.full(n_symbols, 1.0 / n_symbols)
-    cfg = opt.ConvexOptimizerConfig(
-        cash_buffer_max=0.01,
-        max_single_weight=0.15,
-        max_active_weight=0.2,
-        max_daily_turnover=0.5,
-        risk_aversion=0.0,
-        horizon_mode=True,
-        style_deviation_overrides={},
-        solver_priority=("CLARABEL", "SCS", "OSQP"),
-        allow_slack_fallback=False,
-    )
-    result = opt.ConvexOptimizer(cfg).solve(alpha, w_prev=wb, wb=wb, forecast=forecast)
-    assert result.fallback_level == 1
-    assert result.weights.sum() <= 1.0 + 1e-6
-    assert np.all(result.weights >= -1e-6)
+@pytest.mark.parametrize("key", ["horizon_mode", "discount", "turnover_penalty", "forecast"])
+@pytest.mark.parametrize("config", [opt.ConvexOptimizerConfig, opt.BarraOptimizerConfig])
+def test_single_period_config_rejects_removed_keys(
+    key: str, config: type[opt.ConvexOptimizerConfig]
+) -> None:
+    with pytest.raises(TypeError, match=key):
+        config(**{key: 1})
+    with pytest.raises(ConfigError, match=key):
+        config.from_dict({key: 1})
 
 
-@pytest.mark.skipif(not _HAS_CVXPY, reason="未安装 cvxpy")
+def test_single_period_solve_rejects_forecast() -> None:
+    portfolio = opt.BarraPortfolioOptimizer()
+    alpha = np.ones(4)
+    for solve in (portfolio.optimizer.solve, portfolio.solve_one_day):
+        with pytest.raises(TypeError, match="forecast"):
+            solve(alpha, forecast=alpha)
+
+
 def test_convex_optimizer_fallback_level3_on_infeasible() -> None:
     """不可行的硬约束（单票上限过小）触发 Level3 持仓归一化保底。"""
     n_symbols = 6
@@ -424,10 +421,15 @@ def test_convex_optimizer_fallback_level3_on_infeasible() -> None:
         max_active_weight=1.0,
         allow_slack_fallback=True,
         style_deviation_overrides={},
-        solver_priority=("CLARABEL", "SCS", "OSQP"),
+        solver_priority=("CLARABEL",),
     )
     prev = np.full(n_symbols, 1.0 / n_symbols)
     result = opt.ConvexOptimizer(cfg).solve(np.ones(n_symbols), w_prev=prev, wb=prev)
+    assert result.diagnostics["attempts"] == ("CLARABEL", "CLARABEL")
+    assert result.diagnostics["solver_used"] == "FALLBACK"
+    assert result.diagnostics["fallback_level"] == 3
+    assert result.diagnostics["slack_used"] == 0
+    assert "infeasible" in result.diagnostics["fallback_reason"]
     assert result.fallback_level == 3
     assert result.solver_used == "FALLBACK"
     assert result.status == "fallback"
@@ -513,12 +515,13 @@ def _make_end_to_end_config(**overrides: object) -> opt.BarraOptimizerConfig:
         style_deviation_default=0.8,
         style_deviation_overrides={},
         proxy_rank_range=(1, 15),
+        solver_priority=("CLARABEL",),
     )
     return replace(base, **overrides) if overrides else base
 
 
-def test_build_weights_end_to_end_numpy() -> None:
-    """NumPy 降级模式的端到端输出：形状、(T,N) Fortran 顺序、权重和、非负、无 NaN。"""
+def test_build_weights_end_to_end_missing_scores() -> None:
+    """含缺失信号的端到端输出：形状、(T,N) Fortran 顺序、权重和、非负、无 NaN。"""
     panel = _make_panel(n_days=25, n_symbols=40, seed=21)
     rng = np.random.default_rng(22)
     scores = rng.normal(0.0, 1.0, size=(25, 40))
@@ -527,14 +530,14 @@ def test_build_weights_end_to_end_numpy() -> None:
     factor_returns = _make_factor_returns(n_days=25, crash=True, seed=23)
 
     optimizer = opt.BarraPortfolioOptimizer(
-        _make_end_to_end_config(),
-        force_numpy=True,
+        _make_end_to_end_config(max_active_weight=0.5),
         factor_names=_FACTOR_NAMES,
     )
     weights = optimizer.build_weights(
         panel, scores, factor_returns=factor_returns, dates=panel.dates
     )
 
+    assert optimizer.last_diagnostics["solver_counts"] == {"CLARABEL": 25}
     assert weights.shape == (25, 40)
     assert weights.flags.f_contiguous
     assert np.all(np.isfinite(weights))
@@ -544,7 +547,6 @@ def test_build_weights_end_to_end_numpy() -> None:
     assert np.all(row_sums > 0.5)
 
 
-@pytest.mark.skipif(not (_HAS_CVXPY and _HAS_SOLVER), reason="cvxpy 或求解器不可用")
 def test_build_weights_end_to_end_cvxpy() -> None:
     """cvxpy 模式的小规模端到端回测：逐日可行权重、无 NaN、权重和不超过 1。"""
     panel = _make_panel(n_days=4, n_symbols=20, seed=31)
@@ -556,13 +558,14 @@ def test_build_weights_end_to_end_cvxpy() -> None:
         max_active_weight=0.15,
         max_daily_turnover=0.5,
         risk_aversion=1.0,
-        solver_priority=("CLARABEL", "SCS", "OSQP"),
+        solver_priority=("CLARABEL",),
     )
     optimizer = opt.BarraPortfolioOptimizer(cfg, factor_names=_FACTOR_NAMES, force_numpy=False)
     weights = optimizer.build_weights(
         panel, scores, factor_returns=factor_returns, dates=panel.dates
     )
 
+    assert optimizer.last_diagnostics["solver_counts"] == {"CLARABEL": 4}
     assert weights.shape == (4, 20)
     assert weights.flags.f_contiguous
     assert np.all(np.isfinite(weights))
@@ -587,9 +590,9 @@ def test_build_weights_handles_missing_optional_fields() -> None:
     scores = np.random.default_rng(41).normal(0.0, 1.0, size=(n_days, n_symbols))
     optimizer = opt.BarraPortfolioOptimizer(
         _make_end_to_end_config(max_single_weight=0.2, proxy_rank_range=None),
-        force_numpy=True,
     )
     weights = optimizer.build_weights(panel, scores)
+    assert optimizer.last_diagnostics["solver_counts"] == {"CLARABEL": n_days}
     assert weights.shape == (n_days, n_symbols)
     assert np.all(np.isfinite(weights))
     assert np.all(weights.sum(axis=1) <= 1.0 + 1e-9)
@@ -663,7 +666,6 @@ def test_configs_from_dict_and_validation() -> None:
         )
 
 
-@pytest.mark.skipif(not (_HAS_CVXPY and _HAS_SOLVER), reason="cvxpy 或求解器不可用")
 def test_convex_optimizer_level2_slack_fallback() -> None:
     """硬约束不可行但可松弛时进入 Level2，并记录松弛总量。"""
     n_symbols = 30
@@ -677,7 +679,7 @@ def test_convex_optimizer_level2_slack_fallback() -> None:
         style_deviation_overrides={},
         industry_deviation=0.0,
         allow_slack_fallback=True,
-        solver_priority=("CLARABEL", "SCS", "OSQP"),
+        solver_priority=("CLARABEL",),
     )
     result = opt.ConvexOptimizer(cfg).solve(
         data["alpha"],
@@ -686,8 +688,11 @@ def test_convex_optimizer_level2_slack_fallback() -> None:
         industry=data["industry"],
         cash_buffer=0.01,
     )
+    assert result.diagnostics["solver_used"] == "CLARABEL"
+    assert result.diagnostics["fallback_level"] == 2
+    assert "infeasible" in result.diagnostics["fallback_reason"]
     assert result.fallback_level == 2
-    assert result.diagnostics.get("slack_used", 0.0) > 0.0
+    assert result.diagnostics["slack_used"] == pytest.approx(0.01, abs=1e-6)
     assert result.weights.sum() == pytest.approx(0.99, abs=1e-6)
 
 
@@ -807,3 +812,132 @@ def test_shaping_memory_and_hurdle_reference_are_independent(
     np.testing.assert_allclose(seen[0][1], np.zeros(6))
     np.testing.assert_allclose(seen[1][1], 0.65 * initial)
     np.testing.assert_allclose(seen[2][1], 0.35 * seen[1][1] + 0.65 * seen[1][0])
+
+
+@pytest.mark.parametrize("cash", [-0.001, 0.021, np.nan])
+def test_cash_buffer_out_of_range(cash: float) -> None:
+    cfg = opt.ConvexOptimizerConfig(cash_buffer_max=0.02, solver_priority=("CLARABEL",))
+    with pytest.raises(ConfigError, match="cash_buffer"):
+        opt.ConvexOptimizer(cfg).solve(np.ones(40), cash_buffer=cash)
+
+
+def test_active_risk_decreases_with_risk_aversion() -> None:
+    alpha = np.array([1.0, 0.5, -0.5, -1.0])
+    wb = np.full(4, 0.25)
+    exposures = np.array([[1.0], [0.0], [0.0], [-1.0]])
+    sqrt_cov = np.array([[0.5]])
+    spec_var = np.array([0.5, 1.0, 1.0, 0.5])
+
+    def solve(aversion: float) -> tuple[np.ndarray, float]:
+        cfg = opt.ConvexOptimizerConfig(
+            solver_priority=("CLARABEL",),
+            benchmark_weight_mode="constituent",
+            risk_aversion=aversion,
+            trade_penalty_scale=0,
+            cash_buffer_max=0,
+            max_single_weight=0.5,
+            max_active_weight=0.2,
+            max_daily_turnover=0.8,
+            style_deviation_default=0.5,
+            style_deviation_overrides={},
+        )
+        result = opt.ConvexOptimizer(cfg).solve(
+            alpha,
+            wb=wb,
+            w_prev=wb,
+            exposures=exposures,
+            factor_cov_sqrt=sqrt_cov,
+            spec_var=spec_var,
+        )
+        assert result.solver_used == "CLARABEL" and result.fallback_level == 1
+        active = result.weights - wb
+        assert np.abs(active).max() < cfg.max_active_weight
+        assert np.abs(active).sum() < cfg.max_daily_turnover
+        factor = sqrt_cov.T @ exposures.T @ active
+        variance = float(factor @ factor + spec_var @ np.square(active))
+        assert result.objective == pytest.approx(
+            alpha @ result.weights - 0.5 * aversion * variance, abs=1e-7
+        )
+        return result.weights, variance
+
+    low, low_variance = solve(10.0)
+    high, high_variance = solve(50.0)
+    assert 0 < high_variance < low_variance
+    assert not np.allclose(low, high)
+
+
+@pytest.mark.parametrize("cap,level,solver", [(0.3, 2, "CLARABEL"), (0.1, 3, "FALLBACK")])
+def test_portfolio_degradation_summary(cap: float, level: int, solver: str) -> None:
+    panel = _make_panel(n_days=1, n_symbols=6)
+    cfg = _make_end_to_end_config(
+        benchmark_weight_mode="constituent",
+        max_single_weight=cap,
+        max_active_weight=1,
+        industry_deviation=0,
+        cash_buffer_max=0.01,
+    )
+    portfolio = opt.BarraPortfolioOptimizer(cfg, benchmark_weights=np.full(panel.shape, 1 / 6))
+    scores = np.arange(6)[None, :]
+    portfolio.build_weights(panel, scores, reserve_cash=0.99, last_hold=np.full(6, 1 / 6))
+    diag = portfolio.last_diagnostics
+    assert diag["solver_counts"] == {solver: 1}
+    assert diag["fallback_level_counts"] == {level: 1}
+    assert diag["total_slack_used"] == diag["max_slack_used"]
+    assert diag["total_slack_used"] == pytest.approx(0.01 if level == 2 else 0, abs=1e-6)
+    assert diag["degraded_days"] == 1
+    (reason,) = diag["degrade_reasons"]
+    assert reason["date"] == str(panel.dates[0])[:10]
+    assert reason["solver_used"] == solver
+    assert reason["fallback_level"] == level
+    assert "CLARABEL: status=infeasible" in reason["reason"]
+
+
+def test_reused_portfolio_resets_between_experiments(monkeypatch: pytest.MonkeyPatch) -> None:
+    panel = _make_panel(n_days=31, n_symbols=8)
+    cfg = _make_end_to_end_config(
+        benchmark_weight_mode="constituent",
+        max_single_weight=0.4,
+        max_active_weight=0.3,
+        shaper=opt.SignalShaperConfig(memory=0.7),
+        persistence=0.6,
+        trade_penalty_scale=0.01,
+    )
+    portfolio = opt.BarraPortfolioOptimizer(
+        cfg, factor_names=_FACTOR_NAMES, benchmark_weights=np.full(panel.shape, 1 / 8)
+    )
+    scores = np.random.default_rng(12).normal(size=panel.shape)
+    normal = _make_factor_returns(31, crash=False)
+    stress = _make_factor_returns(31, crash=True)
+    triggered: list[bool] = []
+    apply_guard = portfolio.guard.apply
+
+    def observe(
+        state: opt.RiskGuardState, t: int, shaper: opt.SignalShaperConfig
+    ) -> tuple[float, float, float]:
+        triggered.append(bool(state.active[t]))
+        return apply_guard(state, t, shaper)
+
+    monkeypatch.setattr(portfolio.guard, "apply", observe)
+    first = portfolio.build_weights(panel, scores, factor_returns=normal)
+    diagnostics = portfolio.last_diagnostics.copy()
+    assert diagnostics["solver_counts"] == {"CLARABEL": 31}
+    assert triggered == [False] * len(normal)
+    triggered.clear()
+    second = portfolio.build_weights(panel, -scores, factor_returns=stress)
+    assert len(triggered) == len(stress) and any(triggered)
+    assert not np.allclose(first, second)
+    triggered.clear()
+    repeated = portfolio.build_weights(panel, scores, factor_returns=normal)
+    assert triggered == [False] * len(normal)
+    np.testing.assert_array_equal(first, repeated)
+    assert diagnostics == portfolio.last_diagnostics
+
+
+def test_constituent_infeasible_initial_build_forbids_equal_fallback() -> None:
+    cfg = _make_end_to_end_config(
+        benchmark_weight_mode="constituent", max_single_weight=0.1, max_active_weight=1.0
+    )
+    panel = _make_panel(n_days=1, n_symbols=6)
+    portfolio = opt.BarraPortfolioOptimizer(cfg, benchmark_weights=np.full(panel.shape, 1 / 6))
+    with pytest.raises(ConfigError, match="禁止等权回退.*CLARABEL: status=infeasible"):
+        portfolio.build_weights(panel, np.arange(6)[None, :])

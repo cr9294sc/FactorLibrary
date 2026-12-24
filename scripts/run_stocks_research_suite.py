@@ -50,10 +50,13 @@ from factorlib.core.probe import (  # noqa: E402
 )
 from factorlib.gp.engine import GPEngine  # noqa: E402
 from factorlib.markets.profile import PanelSpec  # noqa: E402
-from factorlib.markets.stocks.backtest import run_stock_backtest_pipeline  # noqa: E402
+from factorlib.markets.stocks.backtest import (  # noqa: E402
+    run_stock_backtest_pipeline,
+    run_stock_closed_loop_backtest,
+)
 from factorlib.markets.stocks.barra import (  # noqa: E402
     BarraAttributionResult,
-    attribute_barra_portfolio_returns,
+    attribute_stock_backtest_result,
 )
 from factorlib.markets.stocks.bridge import SignalBridge  # noqa: E402
 from factorlib.markets.stocks.config import (  # noqa: E402
@@ -930,14 +933,8 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         "ZZ1000_T1_Top10_EW", res_t1, bench_1000, solve_seconds=time.perf_counter() - t_s
     )
     results["ZZ1000_T1_Top10_EW"] = res_t1
-    attr_results["ZZ1000_T1_Top10_EW"] = attribute_barra_portfolio_returns(
-        w_t1,
-        w_b_1000,
-        oos_panel,
-        risk_store,
-        res_t1.returns,
-        bench_1000,
-        cost_drag=_compute_cost_drag_series(res_t1),
+    attr_results["ZZ1000_T1_Top10_EW"] = attribute_stock_backtest_result(
+        res_t1, w_b_1000, oos_panel, risk_store, bench_1000
     )
 
     print("[S-Exp3] 运行 ZZ1000_T2_IndNeut_Top10...", flush=True)
@@ -979,32 +976,30 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     t_s = time.perf_counter()
     opt_t3 = BarraPortfolioOptimizer(
         _make_opt_cfg(guard_enabled=False),
+        require_covariance=True,
         risk_store=risk_store,
         benchmark_weights=w_b_1000,
     )
-    w_t3 = opt_t3.build_weights(
+    res_t3 = run_stock_closed_loop_backtest(
         oos_panel,
         oos_scores,
+        opt_t3,
+        config=bt_cfg,
+        fees=fees_real,
+        benchmark_returns=bench_1000,
         factor_returns=fr_aligned,
         dates=list(oos_panel.dates),
-        reserve_cash=bt_cfg.execution.reserve_cash,
     )
     t3_solve_s = time.perf_counter() - t_s
-    res_t3 = run_stock_backtest_pipeline(
-        oos_panel, w_t3, config=bt_cfg, fees=fees_real, benchmark_returns=bench_1000
-    )
     bt_summaries["ZZ1000_T3_Barra_QP"] = _summarize_backtest_with_excess(
         "ZZ1000_T3_Barra_QP", res_t3, bench_1000, solve_seconds=t3_solve_s
     )
+    bt_summaries["ZZ1000_T3_Barra_QP"]["optimizer_diagnostics"] = res_t3.extras[
+        "optimizer_diagnostics"
+    ]
     results["ZZ1000_T3_Barra_QP"] = res_t3
-    attr_results["ZZ1000_T3_Barra_QP"] = attribute_barra_portfolio_returns(
-        w_t3,
-        w_b_1000,
-        oos_panel,
-        risk_store,
-        res_t3.returns,
-        bench_1000,
-        cost_drag=_compute_cost_drag_series(res_t3),
+    attr_results["ZZ1000_T3_Barra_QP"] = attribute_stock_backtest_result(
+        res_t3, w_b_1000, oos_panel, risk_store, bench_1000
     )
     print(
         f"  [T3] AnnEx={bt_summaries['ZZ1000_T3_Barra_QP']['annualized_active_return'] * 100:+.2f}% | "
@@ -1017,32 +1012,30 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     t_s = time.perf_counter()
     opt_t4 = BarraPortfolioOptimizer(
         _make_opt_cfg(guard_enabled=True),
+        require_covariance=True,
         risk_store=risk_store,
         benchmark_weights=w_b_1000,
     )
-    w_t4 = opt_t4.build_weights(
+    res_t4 = run_stock_closed_loop_backtest(
         oos_panel,
         oos_scores,
+        opt_t4,
+        config=bt_cfg,
+        fees=fees_real,
+        benchmark_returns=bench_1000,
         factor_returns=fr_aligned,
         dates=list(oos_panel.dates),
-        reserve_cash=bt_cfg.execution.reserve_cash,
     )
     t4_solve_s = time.perf_counter() - t_s
-    res_t4 = run_stock_backtest_pipeline(
-        oos_panel, w_t4, config=bt_cfg, fees=fees_real, benchmark_returns=bench_1000
-    )
     bt_summaries["ZZ1000_T4_Barra_QP_Guard"] = _summarize_backtest_with_excess(
         "ZZ1000_T4_Barra_QP_Guard", res_t4, bench_1000, solve_seconds=t4_solve_s
     )
+    bt_summaries["ZZ1000_T4_Barra_QP_Guard"]["optimizer_diagnostics"] = res_t4.extras[
+        "optimizer_diagnostics"
+    ]
     results["ZZ1000_T4_Barra_QP_Guard"] = res_t4
-    attr_results["ZZ1000_T4_Barra_QP_Guard"] = attribute_barra_portfolio_returns(
-        w_t4,
-        w_b_1000,
-        oos_panel,
-        risk_store,
-        res_t4.returns,
-        bench_1000,
-        cost_drag=_compute_cost_drag_series(res_t4),
+    attr_results["ZZ1000_T4_Barra_QP_Guard"] = attribute_stock_backtest_result(
+        res_t4, w_b_1000, oos_panel, risk_store, bench_1000
     )
     print(
         f"  [T4] AnnEx={bt_summaries['ZZ1000_T4_Barra_QP_Guard']['annualized_active_return'] * 100:+.2f}% | "
@@ -1051,43 +1044,53 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         flush=True,
     )
 
-    res_t4_2x = run_stock_backtest_pipeline(
-        oos_panel, w_t4, config=bt_cfg, fees=fees_2x, benchmark_returns=bench_1000
+    t_s = time.perf_counter()
+    res_t4_2x = run_stock_closed_loop_backtest(
+        oos_panel,
+        oos_scores,
+        opt_t4,
+        config=bt_cfg,
+        fees=fees_2x,
+        benchmark_returns=bench_1000,
+        factor_returns=fr_aligned,
+        dates=list(oos_panel.dates),
     )
+    t4_2x_solve_s = time.perf_counter() - t_s
     bt_summaries["ZZ1000_T4_Stress_2x"] = _summarize_backtest_with_excess(
-        "ZZ1000_T4_Stress_2x", res_t4_2x, bench_1000, solve_seconds=0.0
+        "ZZ1000_T4_Stress_2x", res_t4_2x, bench_1000, solve_seconds=t4_2x_solve_s
     )
+    bt_summaries["ZZ1000_T4_Stress_2x"]["optimizer_diagnostics"] = res_t4_2x.extras[
+        "optimizer_diagnostics"
+    ]
 
     print("[S-Exp3] 求解 ZZ500_Barra_QP_Guard (中证500对照)...", flush=True)
     t_s = time.perf_counter()
     opt_500 = BarraPortfolioOptimizer(
         _make_opt_cfg(guard_enabled=True),
+        require_covariance=True,
         risk_store=risk_store,
         benchmark_weights=w_b_500,
     )
-    w_500 = opt_500.build_weights(
+    res_500 = run_stock_closed_loop_backtest(
         oos_panel,
         oos_scores,
+        opt_500,
+        config=bt_cfg,
+        fees=fees_real,
+        benchmark_returns=bench_500,
         factor_returns=fr_aligned,
         dates=list(oos_panel.dates),
-        reserve_cash=bt_cfg.execution.reserve_cash,
     )
     t500_solve_s = time.perf_counter() - t_s
-    res_500 = run_stock_backtest_pipeline(
-        oos_panel, w_500, config=bt_cfg, fees=fees_real, benchmark_returns=bench_500
-    )
     bt_summaries["ZZ500_Barra_QP_Guard"] = _summarize_backtest_with_excess(
         "ZZ500_Barra_QP_Guard", res_500, bench_500, solve_seconds=t500_solve_s
     )
+    bt_summaries["ZZ500_Barra_QP_Guard"]["optimizer_diagnostics"] = res_500.extras[
+        "optimizer_diagnostics"
+    ]
     results["ZZ500_Barra_QP_Guard"] = res_500
-    attr_results["ZZ500_Barra_QP_Guard"] = attribute_barra_portfolio_returns(
-        w_500,
-        w_b_500,
-        oos_panel,
-        risk_store,
-        res_500.returns,
-        bench_500,
-        cost_drag=_compute_cost_drag_series(res_500),
+    attr_results["ZZ500_Barra_QP_Guard"] = attribute_stock_backtest_result(
+        res_500, w_b_500, oos_panel, risk_store, bench_500
     )
     print(
         f"  [ZZ500] AnnEx={bt_summaries['ZZ500_Barra_QP_Guard']['annualized_active_return'] * 100:+.2f}% | "
@@ -1125,6 +1128,8 @@ def run_stage_b(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
                         "country",
                         "transaction_cost",
                         "specific_alpha",
+                        "trading_timing_gap",
+                        "residual",
                     )
                 },
                 **{f"style_{style}": value for style, value in period["style_details"].items()},

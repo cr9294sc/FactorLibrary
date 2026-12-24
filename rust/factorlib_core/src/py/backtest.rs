@@ -4,10 +4,13 @@ use crate::backtest::futures::{
     run_futures_backtest_v2 as run_futures_backtest_v2_impl, FeeType, FuturesBacktestConfig,
     FuturesDynamicInputs, RoundingMode, SymbolSpec,
 };
-use crate::backtest::stocks::{run_stock_backtest as run_stock_backtest_impl, StockBacktestConfig};
+use crate::backtest::stocks::{
+    run_stock_backtest_with_actions, StockBacktestConfig, StockBacktestResult, StockLedger,
+    StockStepResult, UnfilledOrder,
+};
 use crate::error::CoreError;
 use ndarray::Array2;
-use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{Element, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -399,7 +402,9 @@ pub fn run_futures_backtest<'py>(
     slip_ticks=1.0,
     tick_size=0.01,
     slip_bps=0.0,
-    flat_fee_rate=0.0
+    flat_fee_rate=0.0,
+    split_ratio=None,
+    cash_dividend=None
 ))]
 pub fn run_stock_backtest<'py>(
     py: Python<'py>,
@@ -422,6 +427,8 @@ pub fn run_stock_backtest<'py>(
     tick_size: f64,
     slip_bps: f64,
     flat_fee_rate: f64,
+    split_ratio: Option<PyReadonlyArray2<'_, f64>>,
+    cash_dividend: Option<PyReadonlyArray2<'_, f64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let w_mat = view_to_fortran_f64(target_weights.as_array());
     let ep_mat = view_to_fortran_f64(exec_price.as_array());
@@ -429,6 +436,8 @@ pub fn run_stock_backtest<'py>(
     let cb_mat = view_to_fortran_bool(can_buy_mask.as_array());
     let cs_mat = view_to_fortran_bool(can_sell_mask.as_array());
     let sp_mat = view_to_fortran_bool(is_suspended.as_array());
+    let split = split_ratio.map(|v| v.as_array().to_owned());
+    let dividend = cash_dividend.map(|v| v.as_array().to_owned());
     let bench_vec: Option<Vec<f64>> = benchmark_returns.map(|b| b.as_array().to_vec());
 
     let cfg = StockBacktestConfig {
@@ -448,7 +457,7 @@ pub fn run_stock_backtest<'py>(
 
     let res = py
         .allow_threads(move || {
-            run_stock_backtest_impl(
+            run_stock_backtest_with_actions(
                 &w_mat,
                 &ep_mat,
                 &cp_mat,
@@ -457,11 +466,32 @@ pub fn run_stock_backtest<'py>(
                 &sp_mat,
                 bench_vec.as_deref(),
                 &cfg,
+                split.as_ref(),
+                dividend.as_ref(),
             )
         })
         .map_err(CoreError::Backtest)?;
 
+    stock_result_dict(py, res)
+}
+
+fn stock_result_dict(py: Python<'_>, res: StockBacktestResult) -> PyResult<Bound<'_, PyDict>> {
     let out = PyDict::new_bound(py);
+    out.set_item(
+        "actual_weights",
+        PyArray2::from_owned_array_bound(py, res.actual_weights),
+    )?;
+    out.set_item(
+        "valuation_prices",
+        PyArray2::from_owned_array_bound(py, res.valuation_prices),
+    )?;
+    out.set_item("holding_pnl", PyArray1::from_vec_bound(py, res.holding_pnl))?;
+    out.set_item("trading_pnl", PyArray1::from_vec_bound(py, res.trading_pnl))?;
+    out.set_item(
+        "trading_timing_gap",
+        PyArray1::from_vec_bound(py, res.trading_timing_gap),
+    )?;
+    out.set_item("unfilled_orders", order_dicts(py, res.unfilled_orders)?)?;
     out.set_item("equity", PyArray1::from_vec_bound(py, res.equity))?;
     out.set_item("returns", PyArray1::from_vec_bound(py, res.returns))?;
     out.set_item("cash", PyArray1::from_vec_bound(py, res.cash))?;
@@ -542,4 +572,221 @@ pub fn run_stock_backtest<'py>(
     out.set_item("metrics", m)?;
 
     Ok(out)
+}
+
+fn order_dicts(py: Python<'_>, orders: Vec<UnfilledOrder>) -> PyResult<Vec<Bound<'_, PyDict>>> {
+    orders
+        .into_iter()
+        .map(|order| {
+            let out = PyDict::new_bound(py);
+            out.set_item("day", order.day)?;
+            out.set_item("symbol_idx", order.symbol_idx)?;
+            out.set_item("side", order.side)?;
+            out.set_item("requested_shares", order.requested_shares)?;
+            out.set_item("filled_shares", order.filled_shares)?;
+            out.set_item("unfilled_shares", order.unfilled_shares)?;
+            out.set_item("reason", order.reason)?;
+            Ok(out)
+        })
+        .collect()
+}
+
+fn step_dict(py: Python<'_>, row: StockStepResult) -> PyResult<Bound<'_, PyDict>> {
+    let out = PyDict::new_bound(py);
+    out.set_item("day", row.day)?;
+    out.set_item("equity", row.equity)?;
+    out.set_item("returns", row.returns)?;
+    out.set_item("cash", row.cash)?;
+    out.set_item("leverage", row.leverage)?;
+    out.set_item("gross_pnl", row.gross_pnl)?;
+    out.set_item("holding_pnl", row.holding_pnl)?;
+    out.set_item("trading_pnl", row.trading_pnl)?;
+    out.set_item("trading_timing_gap", row.trading_timing_gap)?;
+    out.set_item("net_pnl", row.net_pnl)?;
+    out.set_item("fee", row.fee)?;
+    out.set_item("slippage", row.slippage)?;
+    out.set_item("tax", row.tax)?;
+    out.set_item("turnover", row.turnover)?;
+    out.set_item("blocked_orders", row.blocked_orders)?;
+    out.set_item("blocked_t1", row.blocked_t1)?;
+    out.set_item("blocked_susp", row.blocked_susp)?;
+    out.set_item("blocked_limit", row.blocked_limit)?;
+    out.set_item("shares", PyArray1::from_vec_bound(py, row.shares))?;
+    out.set_item(
+        "actual_weights",
+        PyArray1::from_vec_bound(py, row.actual_weights),
+    )?;
+    out.set_item(
+        "valuation_prices",
+        PyArray1::from_vec_bound(py, row.valuation_prices),
+    )?;
+    out.set_item("unfilled_orders", order_dicts(py, row.unfilled_orders)?)?;
+    Ok(out)
+}
+
+fn snapshot<'py, T: Element + Copy>(py: Python<'py>, values: &[T]) -> Bound<'py, PyArray1<T>> {
+    let array = PyArray1::from_slice_bound(py, values);
+    array.readwrite().make_nonwriteable();
+    array
+}
+
+#[pyclass(name = "StockLedger")]
+pub struct PyStockLedger {
+    ledger: StockLedger,
+}
+
+#[pymethods]
+impl PyStockLedger {
+    #[new]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        init_close_price, init_exec_price, init_is_suspended,
+        init_cash=10000000.0,
+        lot_size=100,
+        t_plus_one=true,
+        allow_short=false,
+        commission_rate=0.0001,
+        min_commission=5.0,
+        stamp_duty_rate=0.0005,
+        transfer_fee_rate=0.00001,
+        slip_ticks=1.0,
+        tick_size=0.01,
+        slip_bps=0.0,
+        flat_fee_rate=0.0,
+        init_shares=None, init_locked_shares=None
+    ))]
+    fn new(
+        init_close_price: PyReadonlyArray1<'_, f64>,
+        init_exec_price: PyReadonlyArray1<'_, f64>,
+        init_is_suspended: PyReadonlyArray1<'_, bool>,
+        init_cash: f64,
+        lot_size: i64,
+        t_plus_one: bool,
+        allow_short: bool,
+        commission_rate: f64,
+        min_commission: f64,
+        stamp_duty_rate: f64,
+        transfer_fee_rate: f64,
+        slip_ticks: f64,
+        tick_size: f64,
+        slip_bps: f64,
+        flat_fee_rate: f64,
+        init_shares: Option<PyReadonlyArray1<'_, i64>>,
+        init_locked_shares: Option<PyReadonlyArray1<'_, i64>>,
+    ) -> PyResult<Self> {
+        let cfg = StockBacktestConfig {
+            init_cash,
+            lot_size,
+            t_plus_one,
+            allow_short,
+            commission_rate,
+            min_commission,
+            stamp_duty_rate,
+            transfer_fee_rate,
+            slip_ticks,
+            tick_size,
+            slip_bps,
+            flat_fee_rate,
+        };
+
+        let ledger = StockLedger::new(
+            &init_close_price.as_array().to_vec(),
+            &init_exec_price.as_array().to_vec(),
+            &init_is_suspended.as_array().to_vec(),
+            cfg,
+            init_shares.map(|v| v.as_array().to_vec()).as_deref(),
+            init_locked_shares.map(|v| v.as_array().to_vec()).as_deref(),
+        )
+        .map_err(CoreError::Backtest)?;
+        Ok(Self { ledger })
+    }
+
+    #[getter]
+    fn n_symbols(&self) -> usize {
+        self.ledger.current().shares.len()
+    }
+
+    #[getter]
+    fn day_index(&self) -> usize {
+        self.ledger.current().day
+    }
+
+    #[getter]
+    fn cash(&self) -> f64 {
+        self.ledger.current().cash
+    }
+
+    #[getter]
+    fn equity(&self) -> f64 {
+        self.ledger.current().equity
+    }
+
+    #[getter]
+    fn shares<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
+        snapshot(py, &self.ledger.current().shares)
+    }
+
+    #[getter]
+    fn actual_weights<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        snapshot(py, &self.ledger.current().actual_weights)
+    }
+
+    #[getter]
+    fn valuation_prices<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        snapshot(py, &self.ledger.current().valuation_prices)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (target_weights, exec_price, close_price, can_buy_mask, can_sell_mask, is_suspended, split_ratio=None, cash_dividend=None, same_day=false))]
+    fn step<'py>(
+        &mut self,
+        py: Python<'py>,
+        target_weights: PyReadonlyArray1<'_, f64>,
+        exec_price: PyReadonlyArray1<'_, f64>,
+        close_price: PyReadonlyArray1<'_, f64>,
+        can_buy_mask: PyReadonlyArray1<'_, bool>,
+        can_sell_mask: PyReadonlyArray1<'_, bool>,
+        is_suspended: PyReadonlyArray1<'_, bool>,
+        split_ratio: Option<PyReadonlyArray1<'_, f64>>,
+        cash_dividend: Option<PyReadonlyArray1<'_, f64>>,
+        same_day: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let weights = target_weights.as_array().to_vec();
+        let exec = exec_price.as_array().to_vec();
+        let close = close_price.as_array().to_vec();
+        let buy = can_buy_mask.as_array().to_vec();
+        let sell = can_sell_mask.as_array().to_vec();
+        let suspended = is_suspended.as_array().to_vec();
+        let split = split_ratio.map(|v| v.as_array().to_vec());
+        let dividend = cash_dividend.map(|v| v.as_array().to_vec());
+        let row = py
+            .allow_threads(|| {
+                self.ledger.step(
+                    &weights,
+                    &exec,
+                    &close,
+                    &buy,
+                    &sell,
+                    &suspended,
+                    split.as_deref(),
+                    dividend.as_deref(),
+                    same_day,
+                )
+            })
+            .map_err(CoreError::Backtest)?;
+        step_dict(py, row)
+    }
+
+    #[pyo3(signature = (benchmark_returns=None))]
+    fn finalize<'py>(
+        &self,
+        py: Python<'py>,
+        benchmark_returns: Option<PyReadonlyArray1<'_, f64>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let benchmark = benchmark_returns.map(|v| v.as_array().to_vec());
+        let res = py
+            .allow_threads(|| self.ledger.finalize(benchmark.as_deref()))
+            .map_err(CoreError::Backtest)?;
+        stock_result_dict(py, res)
+    }
 }

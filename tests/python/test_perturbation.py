@@ -1309,3 +1309,78 @@ def test_future_return_gaps_leave_selection_turnover_and_prediction_pool_unchang
     assert after["return_missing_ratio"] == [0, 0, 1, 1, 1]
     assert np.isfinite(perturbed).all()
     np.testing.assert_array_equal(perturbed, pred)
+
+
+def test_stock_ledger_feedback_perturbation() -> None:
+    from factorlib.core.backtest import BacktestResult
+    from factorlib.markets.stocks.backtest import run_stock_closed_loop_backtest
+    from factorlib.markets.stocks.config import StockBacktestConfig, StockExecutionConfig
+    from factorlib.markets.stocks.optimizer import BarraOptimizerConfig, BarraPortfolioOptimizer
+
+    cutoff = 3
+    future = slice(cutoff + 1, None)
+    history = slice(None, cutoff + 1)
+    shape = (8, 12)
+    config = StockBacktestConfig(
+        execution=StockExecutionConfig(
+            entry_window="vwap_open_30m", price_basis="raw", reserve_cash=0.98
+        )
+    )
+    cfg = BarraOptimizerConfig(
+        solver_priority=("CLARABEL",),
+        proxy_rank_range=(1, shape[1]),
+        max_single_weight=0.15,
+        max_active_weight=1.0,
+        max_daily_turnover=1.0,
+    )
+
+    def run(perturb: bool) -> BacktestResult:
+        rng = np.random.default_rng(31)
+        scores = rng.normal(size=shape)
+        close = rng.uniform(9.0, 11.0, size=shape)
+        execution = close * 0.995
+        buy = np.ones(shape)
+        sell = np.ones(shape)
+        suspended = np.zeros(shape)
+        split = np.ones(shape)
+        dividend = np.zeros(shape)
+        if perturb:
+            scores[future] *= -10
+            execution[future] *= 0.6
+            close[future] *= 0.7
+            suspended[future, 0] = 1
+            buy[future, 1] = sell[future, 2] = 0
+            split[cutoff + 1] = 2.0
+            dividend[cutoff + 2] = 0.2
+        panel = Panel(
+            dates=np.array([f"202401{i + 1:02d}" for i in range(shape[0])]),
+            symbols=[f"S{i:03d}" for i in range(shape[1])],
+            mask=np.ones(shape, dtype=bool),
+            fields={
+                "close_raw": close,
+                "vwap_open_30m_raw": execution,
+                "can_buy_mask": buy,
+                "can_sell_mask": sell,
+                "is_suspended": suspended,
+                "split_ratio": split,
+                "cash_dividend": dividend,
+                "mkt_cap": rng.uniform(1e9, 1e10, size=shape),
+                "barra_size": rng.normal(size=shape),
+            },
+        )
+        result = run_stock_closed_loop_backtest(
+            panel, scores, BarraPortfolioOptimizer(cfg), config, benchmark_mode="absolute"
+        )
+        assert result.extras["optimizer_diagnostics"]["solver_counts"] == {"CLARABEL": shape[0]}
+        return result
+
+    base, changed = run(False), run(True)
+    for key in ("target_weights", "actual_weights"):
+        assert np.max(np.abs(base.extras[key][history] - changed.extras[key][history])) < 1e-12, key
+    for key in ("positions", "equity", "cash"):
+        assert (
+            np.max(np.abs(getattr(base, key)[history] - getattr(changed, key)[history])) < 1e-12
+        ), key
+    assert np.any(base.positions[cutoff] > 0)
+    assert np.any(base.positions[future] != changed.positions[future])
+    assert np.any(np.abs(base.equity[future] - changed.equity[future]) > 1.0)

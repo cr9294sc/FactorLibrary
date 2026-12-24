@@ -25,6 +25,7 @@ use pyo3::prelude::*;
 #[pymodule]
 fn factorlib_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<py::PyEngine>()?;
+    m.add_class::<py::PyStockLedger>()?;
     m.add_function(wrap_pyfunction!(py::parse_and_canonicalize, m)?)?;
     m.add_function(wrap_pyfunction!(py::check_expr, m)?)?;
     m.add_function(wrap_pyfunction!(py::list_operators, m)?)?;

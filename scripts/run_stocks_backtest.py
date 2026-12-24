@@ -382,20 +382,24 @@ def main(cli_args: list[str] | None = None, root_dir: Path | None = None) -> int
         f"[INFO] 构建目标权重: mode={bt_cfg.portfolio.mode}, "
         f"T={exec_panel.T} 日 ({exec_panel.dates[0]} ~ {exec_panel.dates[-1]}), N={exec_panel.N}"
     )
-    weights = profile.build_weights(
-        exec_scores,
-        np.zeros_like(exec_scores),
-        exec_panel.mask,
-        config=bt_cfg.portfolio,
-        panel=exec_panel,
-        reserve_cash=bt_cfg.execution.reserve_cash,
-    )
-
     print(
         f"[INFO] 调用 Rust 状态机撮合: entry_window={bt_cfg.execution.entry_window}, "
         f"fee_mode={fees_cfg.fee_mode}, reserve_cash={bt_cfg.execution.reserve_cash}"
     )
-    result = run_stock_backtest_pipeline(exec_panel, weights, config=bt_cfg, fees=fees_cfg)
+    if bt_cfg.portfolio.mode == "barra_qp":
+        result = profile.run_barra_backtest(exec_panel, exec_scores, config=bt_cfg, fees=fees_cfg)
+    elif bt_cfg.portfolio.mode == "quantile":
+        weights = profile.build_weights(
+            exec_scores,
+            np.zeros_like(exec_scores),
+            exec_panel.mask,
+            config=bt_cfg.portfolio,
+            panel=exec_panel,
+            reserve_cash=bt_cfg.execution.reserve_cash,
+        )
+        result = run_stock_backtest_pipeline(exec_panel, weights, config=bt_cfg, fees=fees_cfg)
+    else:
+        raise ConfigError(f"不支持的组合模式 {bt_cfg.portfolio.mode!r}")
 
     out_dir = (
         Path(args.output_dir)
@@ -423,6 +427,10 @@ def main(cli_args: list[str] | None = None, root_dir: Path | None = None) -> int
     summary["fee_mode"] = fees_cfg.fee_mode
     summary["fee_rate"] = fees_cfg.effective_flat_fee_rate
     summary["reserve_cash"] = bt_cfg.execution.reserve_cash
+    if "optimizer_diagnostics" in result.extras:
+        summary["optimizer_diagnostics"] = result.extras["optimizer_diagnostics"]
+    if "unfilled_orders" in result.extras:
+        summary["unfilled_orders_count"] = len(result.extras["unfilled_orders"])
     if bridge_report is not None:
         summary["bridge_audit"] = bridge_report.to_dict()
 

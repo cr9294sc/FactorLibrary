@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import cast
 
 import numpy as np
 from scipy.stats import rankdata, spearmanr
@@ -82,7 +83,7 @@ class RollingICIRModel:
             # 没有日期分组时退化为全样本截面相关性
             icirs = np.zeros(self.n_features_, dtype=np.float64)
             for k in range(self.n_features_):
-                corr, _ = spearmanr(X[:, k], y)
+                corr = cast(float | np.float64, spearmanr(X[:, k], y)[0])
                 icirs[k] = float(corr) if not np.isnan(corr) else 0.0
         else:
             d_arr = np.asarray(date_indices)
@@ -124,7 +125,9 @@ class RollingICIRModel:
                                 daily_ics[k_idx].append(float(c_val))
                 else:
                     for k in range(self.n_features_):
-                        corr, _ = spearmanr(x_sub[:, k], y_sub, nan_policy="omit")
+                        corr = cast(
+                            float | np.float64, spearmanr(x_sub[:, k], y_sub, nan_policy="omit")[0]
+                        )
                         if not np.isnan(corr):
                             daily_ics[k].append(float(corr))
 
@@ -281,6 +284,7 @@ class RidgeModel:
             )
             rcv.fit(X, y)
             self.model_ = rcv
+            assert rcv.alpha_ is not None
             self.best_alpha_ = float(rcv.alpha_)
         return self
 
@@ -297,7 +301,9 @@ class RidgeModel:
     def coef_(self) -> np.ndarray:
         if self.model_ is None:
             raise RuntimeError("模型尚未拟合")
-        return self.model_.coef_
+        coef = self.model_.coef_
+        assert coef is not None
+        return coef
 
     @property
     def intercept_(self) -> float:

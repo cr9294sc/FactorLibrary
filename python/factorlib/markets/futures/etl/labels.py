@@ -19,7 +19,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
 import factorlib_core
 import numpy as np
@@ -57,8 +57,8 @@ def _compute_clock_labels(
         .otherwise(None)
     )
 
-    min_idx = int(grid["date_idx"].min())
-    max_idx = int(grid["date_idx"].max())
+    min_idx = int(cast(int, grid["date_idx"].min()))
+    max_idx = int(cast(int, grid["date_idx"].max()))
     t_span = max_idx - min_idx + 1
     unique_syms = sorted(grid["symbol"].unique().to_list())
     n_syms = len(unique_syms)

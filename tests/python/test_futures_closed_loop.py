@@ -84,9 +84,11 @@ def test_futures_risk_model_zero_sum_cov_and_causality_perturbation() -> None:
 
     # 特质标签与基准
     idio_lbls = rm.compute_idiosyncratic_labels(horizons=(1, 5))
-    assert "y_idio_1" in idio_lbls and "y_idio_5" in idio_lbls
+    assert "y_idio_1" in idio_lbls
+    assert "y_idio_5" in idio_lbls
     b_ret, b_nav = compute_equal_weight_benchmark(panel)
-    assert b_ret.shape == (100,) and b_nav[0] == pytest.approx(1.0)
+    assert b_ret.shape == (100,)
+    assert b_nav[0] == pytest.approx(1.0)
 
     # 归因加和恒等检查
     w = np.full((100, panel.N), 0.02, dtype=np.float64, order="F")
@@ -268,7 +270,8 @@ class SignedCtaSandboxStrategy(StrategyBase):
     )
     res_cust = opt_custom.solve_one_day(alpha_row, panel=panel, t_idx=85)
     assert res_cust.solver_used == "StrategyBase:SignedCtaSandboxStrategy"
-    assert np.any(res_cust.weights > 0.0) and np.any(res_cust.weights < 0.0)
+    assert np.any(res_cust.weights > 0.0)
+    assert np.any(res_cust.weights < 0.0)
     w_cust, _ = opt_custom.build_weights(panel, np.ones(panel.shape, dtype=np.float64))
     assert w_cust.shape == panel.shape
 

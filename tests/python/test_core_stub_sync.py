@@ -31,7 +31,8 @@ def test_type_metadata_is_packaged() -> None:
 
 def _assert_signature(node: ast.FunctionDef, runtime: object) -> None:
     args = node.args
-    assert args.vararg is None and args.kwarg is None
+    assert args.vararg is None
+    assert args.kwarg is None
     positional = args.posonlyargs + args.args
     defaults = [None] * (len(positional) - len(args.defaults)) + args.defaults + args.kw_defaults
     param = inspect.Parameter
@@ -40,6 +41,7 @@ def _assert_signature(node: ast.FunctionDef, runtime: object) -> None:
         + [param.POSITIONAL_OR_KEYWORD] * len(args.args)
         + [param.KEYWORD_ONLY] * len(args.kwonlyargs)
     )
+    assert callable(runtime)
     expected = list(inspect.signature(runtime).parameters.values())
     # PyO3 在类上公开 #[new] 的调用签名，__init__ 本身只有通用签名。
     if node.name == "__init__":
@@ -123,7 +125,8 @@ def _assert_result(annotation: ast.expr, result: object) -> None:
                 for item in result:
                     _assert_result(annotation.slice, item)
             case "tuple":
-                assert isinstance(result, tuple) and isinstance(annotation.slice, ast.Tuple)
+                assert isinstance(result, tuple)
+                assert isinstance(annotation.slice, ast.Tuple)
                 for item_type, item in zip(annotation.slice.elts, result, strict=True):
                     _assert_result(item_type, item)
             case "NDArray":
@@ -136,7 +139,8 @@ def _assert_result(annotation: ast.expr, result: object) -> None:
                 else:
                     assert result == choices
             case "dict":
-                assert isinstance(result, dict) and isinstance(annotation.slice, ast.Tuple)
+                assert isinstance(result, dict)
+                assert isinstance(annotation.slice, ast.Tuple)
                 key_type, value_type = annotation.slice.elts
                 for key, value in result.items():
                     _assert_result(key_type, key)
@@ -227,7 +231,8 @@ def test_stock_ledger_schemas() -> None:
     step = ledger.step(weights[0], prices[1], prices[1], buy[1], sell[1], suspended[1])
     assert step["unfilled_orders"][0]["reason"] == "limit_up"
     assert ledger.day_index == 1
-    assert ledger.shares[0] > 0 and initial_shares[0] == 0
+    assert ledger.shares[0] > 0
+    assert initial_shares[0] == 0
     ledger.step(
         weights[1], prices[2], prices[2], buy[2], sell[2], suspended[2], split[2], dividend[2]
     )

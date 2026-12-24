@@ -26,7 +26,7 @@ def load_instruments(raw_dir: Path) -> pl.DataFrame:
     列: contract, symbol, exchange, multiplier, margin_rate, listed_date, maturity_date
     """
     inst = read_single(raw_dir, "instruments_info")
-    out = (
+    return (
         inst.select(
             pl.col("order_book_id").alias("contract"),
             pl.col("underlying_symbol").alias("symbol"),
@@ -39,7 +39,6 @@ def load_instruments(raw_dir: Path) -> pl.DataFrame:
         .unique(subset=["contract"], keep="first", maintain_order=True)
         .sort("contract")
     )
-    return out
 
 
 def first_listed_dates(instruments: pl.DataFrame) -> pl.DataFrame:

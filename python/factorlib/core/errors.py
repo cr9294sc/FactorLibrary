@@ -1,12 +1,12 @@
 """FactorLibrary 各领域的公共异常。"""
 
 __all__ = [
-    "FactorLibError",
     "ConfigError",
     "DataAlignmentError",
+    "FactorLibError",
     "LookaheadViolationError",
-    "SolverError",
     "RegistryError",
+    "SolverError",
 ]
 
 

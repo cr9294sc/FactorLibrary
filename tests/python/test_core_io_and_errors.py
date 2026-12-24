@@ -1,15 +1,19 @@
 import json
 import os
+import re
 import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 from typing import BinaryIO
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
+import numpy as np
 import polars as pl
 import pytest
 from factorlib import core
 from factorlib.core import errors, io
+from factorlib.core.runs import RunTracker
 
 
 def test_domain_errors_are_exported() -> None:
@@ -77,7 +81,7 @@ def test_failed_write_preserves_previous_bytes(
     else:
         monkeypatch.setattr(os, "replace", fail_replace)
 
-    with pytest.raises(OSError) as exc:
+    with pytest.raises(OSError, match=rf"^{stage}$") as exc:
         core.write_parquet_atomic(target, pl.DataFrame({"score": [1]}))
     assert exc.value is failure
     assert target.read_bytes() == b"\x00previous\xff"
@@ -169,7 +173,8 @@ def test_versioned_publish_rollback(
         raise OSError("manifest replace failed")
 
     expected = {"interrupt": KeyboardInterrupt, "missing": ValueError, "replace": OSError}
-    with pytest.raises(expected[failure]):
+
+    def stage_second_version() -> None:
         with core.stage_versioned_dir(manifest, required_files=files) as second:
             core.write_text_atomic(second / "a", "new")
             if failure == "interrupt":
@@ -178,8 +183,19 @@ def test_versioned_publish_rollback(
                 core.write_text_atomic(second / "b", "new")
                 monkeypatch.setattr(os, "replace", fail_replace)
 
+    with pytest.raises(expected[failure]):
+        stage_second_version()
+
     assert manifest.read_bytes() == previous
     assert set(tmp_path.iterdir()) == {first, manifest}
+    assert all((first / name).read_bytes() == b"old" for name in files)
+
+    if failure == "replace":
+        monkeypatch.undo()
+    with core.stage_versioned_dir(manifest, required_files=files) as recovered:
+        for name in files:
+            core.write_text_atomic(recovered / name, "recovered")
+    assert json.loads(manifest.read_bytes()) == {"version": recovered.name, "files": files}
     assert all((first / name).read_bytes() == b"old" for name in files)
 
 
@@ -195,9 +211,11 @@ def test_interruption_after_manifest_replace_keeps_artifacts(
             raise KeyboardInterrupt
 
     monkeypatch.setattr(os, "replace", interrupt_after_replace)
-    with pytest.raises(KeyboardInterrupt):
-        with core.stage_versioned_dir(manifest, required_files=["a"]) as version:
-            core.write_text_atomic(version / "a", "complete")
+    with (
+        pytest.raises(KeyboardInterrupt),
+        core.stage_versioned_dir(manifest, required_files=["a"]) as version,
+    ):
+        core.write_text_atomic(version / "a", "complete")
 
     current = json.loads(manifest.read_bytes())
     assert (tmp_path / current["version"] / "a").read_bytes() == b"complete"
@@ -205,7 +223,166 @@ def test_interruption_after_manifest_replace_keeps_artifacts(
 
 @pytest.mark.parametrize("names", [[], ["../outside"], ["/outside"], "file"])
 def test_invalid_manifest_entries(tmp_path: Path, names: list[str] | str) -> None:
-    with pytest.raises(ValueError):
-        with core.stage_versioned_dir(tmp_path / "latest.json", required_files=names):
-            pytest.fail("invalid artifact names must be rejected before staging")
+    message = (
+        "产物路径必须在版本目录内"
+        if isinstance(names, list) and names
+        else "required_files 必须是非空的相对文件名序列"
+    )
+    with (
+        pytest.raises(ValueError, match=message),
+        core.stage_versioned_dir(tmp_path / "latest.json", required_files=names),
+    ):
+        pytest.fail("invalid artifact names must be rejected before staging")
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("compressed", [True, False])
+def test_npz_round_trip(tmp_path: Path, compressed: bool) -> None:
+    path = tmp_path / "checkpoint"
+    for value in (1, 2):
+        scores = np.full(128, value)
+        core.write_npz_atomic(path, compressed=compressed, scores=scores)
+        with np.load(path, allow_pickle=False) as archive:
+            np.testing.assert_array_equal(archive["scores"], scores)
+        with ZipFile(path) as zipped:
+            assert zipped.getinfo("scores.npy").compress_type == (
+                ZIP_DEFLATED if compressed else ZIP_STORED
+            )
+        assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("compressed", [True, False])
+@pytest.mark.parametrize("stage", ["interrupt", "write", "replace"])
+def test_npz_failure_preserves_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compressed: bool, stage: str
+) -> None:
+    path = tmp_path / "checkpoint.npz"
+    core.write_npz_atomic(path, compressed=compressed, scores=np.arange(3))
+    previous = path.read_bytes()
+    failure = KeyboardInterrupt() if stage == "interrupt" else OSError(stage)
+
+    def fail_write(stream: BinaryIO, **arrays: object) -> None:
+        stream.write(b"partial")
+        raise failure
+
+    def fail_replace(src: str, dst: Path) -> None:
+        assert dst == path
+        raise failure
+
+    with monkeypatch.context() as patch:
+        if stage == "replace":
+            patch.setattr(os, "replace", fail_replace)
+        else:
+            patch.setattr(np, "savez_compressed" if compressed else "savez", fail_write)
+        with pytest.raises(type(failure)) as caught:
+            core.write_npz_atomic(path, compressed=compressed, scores=np.arange(4))
+    assert caught.value is failure
+    assert path.read_bytes() == previous
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("suffix", ["json", "npz"])
+def test_concurrent_snapshot_readers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    path = tmp_path / f"snapshot.{suffix}"
+    ready = Barrier(3, timeout=10)
+    release = Barrier(3, timeout=10)
+    replace = os.replace
+
+    def publish(version: int) -> None:
+        values = np.full(4096, version)
+        if suffix == "json":
+            core.write_json_atomic(path, {"version": version, "values": values.tolist()})
+        else:
+            core.write_npz_atomic(path, version=version, values=values)
+
+    def read() -> int:
+        if suffix == "json":
+            snapshot = json.loads(path.read_bytes())
+            version = snapshot["version"]
+            assert snapshot["values"] == [version] * 4096
+        else:
+            with np.load(path, allow_pickle=False) as archive:
+                version = archive["version"].item()
+                np.testing.assert_array_equal(archive["values"], np.full(4096, version))
+        return version
+
+    def synchronized_replace(src: str, dst: Path) -> None:
+        ready.wait()
+        release.wait()
+        replace(src, dst)
+
+    publish(0)
+    monkeypatch.setattr(os, "replace", synchronized_replace)
+    previous = 0
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for first in range(1, 16, 2):
+            versions = (first, first + 1)
+            writers = [pool.submit(publish, version) for version in versions]
+            ready.wait()
+            assert read() == previous
+            release.wait()
+            for _ in range(3):
+                assert read() in (previous, *versions)
+            for writer in writers:
+                writer.result()
+            previous = read()
+            assert previous in versions
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_tracker_snapshot_recovery_preserves_generation_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tracker = RunTracker(runs_root=tmp_path)
+    directory = tracker.run_dir
+    meta = directory / "run_meta.json"
+    heartbeat = directory / "heartbeat.json"
+    log = directory / "generations.jsonl"
+    first = {"generation": 1}
+    second = {"generation": 2}
+    tracker.log_generation(first)
+    prefix = log.read_bytes()
+    tracker.update_heartbeat(first)
+    extra = tracker.save_json("meta.json", first)
+    previous = {path: path.read_bytes() for path in (meta, heartbeat, extra)}
+
+    def fail_replace(src: str, dst: Path) -> None:
+        assert dst in previous
+        raise OSError("snapshot failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail_replace)
+        with pytest.raises(OSError, match="snapshot failed"):
+            tracker.update_heartbeat(second)
+        with pytest.raises(OSError, match="snapshot failed"):
+            tracker.save_json("meta.json", second)
+        with pytest.raises(OSError, match="snapshot failed"):
+            tracker.finish(n_evaluated=2)
+        tracker.log_generation(second)
+    assert set(directory.iterdir()) == {*previous, log}
+    for path, content in previous.items():
+        assert path.read_bytes() == content
+        path.write_bytes(b'{"truncated":')
+
+    tracker.update_heartbeat(second)
+    tracker.save_json("meta.json", second)
+    tracker.finish(n_evaluated=2)
+    final = json.loads(meta.read_bytes())
+    assert final["status"] == "completed"
+    assert final["n_evaluated"] == 2
+    assert json.loads(heartbeat.read_bytes())["progress"] == second
+    assert json.loads(extra.read_bytes()) == second
+    records = log.read_bytes()
+    assert records.startswith(prefix)
+    assert records.endswith(b"\n")
+    assert [json.loads(line) for line in records.splitlines()] == [first, second]
+
+
+def test_no_ble001_exemptions_in_package() -> None:
+    package = Path(__file__).resolve().parents[2] / "python" / "factorlib"
+    pattern = re.compile(r"#\s*noqa\s*:[^\n#]*\bBLE001\b", re.IGNORECASE)
+    sources = list(package.rglob("*.py"))
+    assert sources
+    assert not [path for path in sources if pattern.search(path.read_text(encoding="utf-8"))]

@@ -10,6 +10,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
+import yaml
+from polars.exceptions import PolarsError
+
+from factorlib.core.errors import FactorLibError
+from factorlib.core.io import write_json_atomic, write_parquet_atomic
+
 if TYPE_CHECKING:
     from factorlib.core.panel import Panel
     from factorlib.markets.futures.config import DataConfig
@@ -175,7 +181,7 @@ def _build(args: argparse.Namespace, root: Path) -> int:
             _save_synthetic(panel, cfg)
         print(json.dumps(panel.meta, default=str))
         return 0
-    if futures:
+    if isinstance(cfg, DataConfig):
         from factorlib.markets.futures.etl.build import build_panel
 
         universe = root / (args.universe or "configs/futures/universe.yaml")
@@ -274,6 +280,7 @@ def _save_synthetic(panel: Panel, cfg: DataConfig | StockDataConfig) -> None:
     import numpy as np
     import polars as pl
 
+    from factorlib.markets.stocks.config import StockDataConfig
     from factorlib.markets.stocks.panel_loader import write_stock_panel
 
     target = cfg.panel_dir
@@ -297,6 +304,7 @@ def _save_synthetic(panel: Panel, cfg: DataConfig | StockDataConfig) -> None:
         staged = Path(tmp) / "panel"
         staged.mkdir()
         if meta["market"] == "stocks":
+            assert isinstance(cfg, StockDataConfig)
             meta.update(
                 benchmark_id=cfg.benchmark_id,
                 source=cfg.source,
@@ -307,9 +315,9 @@ def _save_synthetic(panel: Panel, cfg: DataConfig | StockDataConfig) -> None:
             fields_doc = {"fields": [{"name": key} for key in panel.fields]}
             write_stock_panel(staged, cfg, daily, labels, fields_doc, meta)
         else:
-            daily.write_parquet(staged / "panel_daily.parquet")
-            labels.write_parquet(staged / "labels.parquet")
-            (staged / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+            write_parquet_atomic(staged / "panel_daily.parquet", daily)
+            write_parquet_atomic(staged / "labels.parquet", labels)
+            write_json_atomic(staged / "meta.json", meta)
         staged.rename(target)
 
 
@@ -415,13 +423,22 @@ def _validate(args: argparse.Namespace, root: Path) -> int:
         targets = _targets(args, root)
         if not targets:
             raise FileNotFoundError("未找到匹配的派生面板")
-    except Exception as exc:
+    except (FactorLibError, ValueError, TypeError, KeyError, OSError, yaml.YAMLError) as exc:
         reports.append({"status": "error", "error": str(exc)})
         targets = []
     for market, path, cfg in targets:
         try:
             result = _check_panel(market, path, cfg, args.version)
-        except Exception as exc:
+        except (
+            FactorLibError,
+            ValueError,
+            TypeError,
+            LookupError,
+            OSError,
+            RuntimeError,
+            MemoryError,
+            PolarsError,
+        ) as exc:
             result = {"status": "error", "error": str(exc)}
         reports.append({"panel_dir": str(path), **result})
     ok = all(r["status"] == "ok" for r in reports)

@@ -25,7 +25,7 @@ import polars as pl
 import pyarrow.parquet as pq
 
 from factorlib.core.errors import DataAlignmentError
-from factorlib.core.io import write_json_atomic, write_parquet_atomic
+from factorlib.core.io import write_json_atomic, write_npz_atomic, write_parquet_atomic
 from factorlib.core.labels import STOCK_LABEL_HORIZONS
 from factorlib.markets.stocks.config import StockDataConfig
 from factorlib.markets.stocks.panel_loader import (
@@ -439,7 +439,7 @@ def _build_risk_store(
             if cov_mats
             else np.empty((0, len(factor_cols), len(factor_cols)), dtype=np.float64)
         )
-        np.savez_compressed(
+        write_npz_atomic(
             risk_store_dir / "factor_cov.npz",
             dates=np.array(cov_dates, dtype=str),
             factors=np.array(factor_cols, dtype=str),

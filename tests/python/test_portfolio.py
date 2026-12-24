@@ -24,7 +24,8 @@ def test_compute_daily_returns():
     )
     rets = compute_daily_returns_from_prices(prices)
     assert rets.shape == (3, 2)
-    assert rets[0, 0] == 0.0 and rets[0, 1] == 0.0
+    assert rets[0, 0] == 0.0
+    assert rets[0, 1] == 0.0
     assert pytest.approx(rets[1, 0], 1e-6) == 0.05
     assert pytest.approx(rets[1, 1], 1e-6) == -0.04
     assert pytest.approx(rets[2, 0], 1e-6) == (110.0 - 105.0) / 105.0

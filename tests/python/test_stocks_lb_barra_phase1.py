@@ -99,7 +99,7 @@ def _make_synthetic_lb_assets(
     susp_mask[10, 1] = np.nan  # t=10 股票 1 停牌
     close_raw[10, 1] = np.nan
     pre_close_raw[10, 1] = np.nan
-    if 11 < T:
+    if T > 11:
         pre_close_raw[11, 1] = close_raw[9, 1]
     limit_mask[12, 2] = np.nan  # t=12 股票 2 涨跌停
     base_mask[20, 3] = np.nan  # t=20 股票 3 不在基础池
@@ -231,7 +231,7 @@ def test_build_lb_barra_panel_end_to_end_and_probe_guard(tmp_path: Path) -> None
         label_horizons=(1, 2, 5),
         include_idiosyncratic_labels=True,
     )
-    panel_df, labels_df, meta = build_lb_barra_panel(cfg, pack_cov=True, show_progress=False)
+    _panel_df, labels_df, meta = build_lb_barra_panel(cfg, pack_cov=True, show_progress=False)
 
     assert meta["total_trading_days"] == 44  # 第 0 行 CNE5SpecRet 全 NaN 被跳过
     assert meta["total_symbols"] == 5
@@ -242,7 +242,8 @@ def test_build_lb_barra_panel_end_to_end_and_probe_guard(tmp_path: Path) -> None
     assert (cfg.panel_dir / "risk_store" / "factor_returns.parquet").exists()
     assert (cfg.panel_dir / "risk_store" / "factor_cov.npz").exists()
     assert (cfg.panel_dir / "risk_store" / "store.json").exists()
-    assert "y_idio_1" in labels_df.columns and "y_idio_2" in labels_df.columns
+    assert "y_idio_1" in labels_df.columns
+    assert "y_idio_2" in labels_df.columns
 
     # 通过 StocksProfile 加载独立派生面板
     prof = StocksProfile(root=tmp_path)
@@ -251,9 +252,12 @@ def test_build_lb_barra_panel_end_to_end_and_probe_guard(tmp_path: Path) -> None
     assert "vwap_open_30m_adj" in panel.fields
     assert "spec_ret_vwap30" in panel.fields
     assert "spec_vol_ewma" in panel.fields
-    assert "barra_beta" in panel.fields and "barra_liquidty" in panel.fields
-    assert "close_raw" in panel.aux_fields and "close_raw" not in panel.fields
-    assert "vwap_open_30m_raw" in panel.aux_fields and "vwap_open_30m_raw" not in panel.fields
+    assert "barra_beta" in panel.fields
+    assert "barra_liquidty" in panel.fields
+    assert "close_raw" in panel.aux_fields
+    assert "close_raw" not in panel.fields
+    assert "vwap_open_30m_raw" in panel.aux_fields
+    assert "vwap_open_30m_raw" not in panel.fields
 
     # 校验反极性掩码与 exclude_bjse=True
     bj_idx = panel.symbols.index("430047")

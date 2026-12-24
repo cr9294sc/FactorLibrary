@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from factorlib import core
@@ -44,7 +45,7 @@ def test_config_error_compatibility() -> None:
     assert config.ConfigError is errors.ConfigError is core.ConfigError
     assert issubclass(ConfigError, ValueError)
     assert issubclass(ConfigError, core.FactorLibError)
-    with pytest.raises(ValueError) as caught:
+    with pytest.raises(ValueError, match=r"dominant\.rule") as caught:
         DominantConfig(rule=4)
     assert type(caught.value) is ConfigError
 
@@ -52,14 +53,15 @@ def test_config_error_compatibility() -> None:
 def test_dominant_config_validation():
     # 合法取值
     c = DominantConfig(rule=3, rank=1)
-    assert c.rule == 3 and c.rank == 1
+    assert c.rule == 3
+    assert c.rank == 1
 
     # 非法 rule
-    with pytest.raises(ConfigError, match="dominant.rule"):
+    with pytest.raises(ConfigError, match=r"dominant\.rule"):
         DominantConfig(rule=4, rank=1)
 
     # 非法 rank
-    with pytest.raises(ConfigError, match="dominant.rank"):
+    with pytest.raises(ConfigError, match=r"dominant\.rank"):
         DominantConfig(rule=3, rank=0)
 
 
@@ -103,7 +105,8 @@ labels:
     h1 = cfg.hash()
     h2 = cfg.hash()
     assert h1 == h2
-    assert isinstance(h1, str) and len(h1) == 64
+    assert isinstance(h1, str)
+    assert len(h1) == 64
 
 
 def test_load_universe_config(tmp_path: Path):
@@ -256,7 +259,7 @@ execution:
     # 非法参数校验
     with pytest.raises(ConfigError, match="init_cash"):
         CapitalConfig(init_cash=0.0)
-    with pytest.raises(ConfigError, match="portfolio.mode"):
+    with pytest.raises(ConfigError, match=r"portfolio\.mode"):
         PortfolioConfig(mode="invalid_mode")
     with pytest.raises(ConfigError, match="target_volatility"):
         PortfolioConfig(target_volatility=-0.1)
@@ -322,7 +325,7 @@ def test_stock_portfolio_rejects_unsupported_mode(mode: str) -> None:
 def test_builtin_profiles_are_read_only(market: str) -> None:
     factory = PROFILES[market]
     with pytest.raises(TypeError):
-        PROFILES[market] = factory
+        cast(Any, PROFILES)[market] = factory
     with pytest.raises(ValueError, match="注册表已冻结"):
         register_profile(f" {market.upper()} ", factory)
 
@@ -521,7 +524,8 @@ def test_futures_fees_yaml_covers_all_97_products():
     assert fees_path.exists()
     raw = yaml.safe_load(fees_path.read_text(encoding="utf-8"))
     products = raw.get("products", {})
-    assert isinstance(products, dict) and len(products) >= 97
+    assert isinstance(products, dict)
+    assert len(products) >= 97
 
     for sym, spec in products.items():
         assert spec["fee_type"] in ("rate", "fixed"), f"{sym} fee_type 非法"
@@ -592,7 +596,7 @@ def test_invalid_label_rejected(label: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "fragment, bad_key",
+    ("fragment", "bad_key"),
     [
         ("dataset: barra\ndataset: barra", "重复键"),
         ("portfolio: {optimizer: {solver: {priority: [MOSEK], priority: [CLARABEL]}}}", "重复键"),
@@ -643,7 +647,8 @@ profiles:
     fees = stock_config.StockFeesConfig()
     flat, flat_fees = stock_config.apply_stock_backtest_profile(bt, fees, "flat_fee")
     assert flat == bt
-    assert flat_fees.fee_mode == "flat" and flat_fees.fee_rate == 0.003
+    assert flat_fees.fee_mode == "flat"
+    assert flat_fees.fee_rate == 0.003
     with pytest.raises(ConfigError, match="cash_buffer_max"):
         stock_config.apply_stock_backtest_profile(bt, fees, "default")
     path.write_text(base.replace("0.97", "0.99"), encoding="utf-8")

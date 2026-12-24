@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import argparse
 import logging
+import sqlite3
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from factorlib.core.errors import ConfigError
+import yaml
+from polars.exceptions import PolarsError
+
+from factorlib.core.errors import ConfigError, FactorLibError
 
 from .audit import register_audit_subparser
 from .backtest import register_backtest_subparser
@@ -48,7 +52,20 @@ def main(argv: Sequence[str] | None = None, *, root_dir: Path | None = None) -> 
     except ConfigError as exc:
         print(f"{args.domain} {args.command} 配置错误: {exc}", file=sys.stderr)
         return 1
-    except Exception as exc:
+    except (
+        FactorLibError,
+        ValueError,
+        TypeError,
+        LookupError,
+        ArithmeticError,
+        OSError,
+        RuntimeError,
+        ImportError,
+        MemoryError,
+        PolarsError,
+        yaml.YAMLError,
+        sqlite3.Error,
+    ) as exc:
         logging.error("%s %s 失败: %s", args.domain, args.command, exc)
         return 1
 

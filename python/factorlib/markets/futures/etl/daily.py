@@ -172,7 +172,7 @@ def build_daily(
         .then(pl.col("_phys_old_unilateral"))
         .otherwise(pl.col("_phys_unilateral")),
     )
-    df = df.select(
+    return df.select(
         "trading_date",
         "symbol",
         "contract",
@@ -205,4 +205,3 @@ def build_daily(
         "traded",
         "turnover_fallback",
     ).sort(["trading_date", "symbol"])
-    return df

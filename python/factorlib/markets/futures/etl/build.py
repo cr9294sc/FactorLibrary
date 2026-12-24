@@ -16,15 +16,15 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import time
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import polars as pl
 
+from factorlib.core.io import write_json_atomic, write_parquet_atomic
 from factorlib.markets.futures.config import DataConfig, UniverseConfig, load_universe_config
 from factorlib.markets.futures.universe import build_universe
 
@@ -147,10 +147,7 @@ def build_panel(
             ucfg = load_universe_config(universe_path)
         else:
             default_u = Path("configs/futures/universe.yaml")
-            if default_u.exists():
-                ucfg = load_universe_config(default_u)
-            else:
-                ucfg = UniverseConfig()
+            ucfg = load_universe_config(default_u) if default_u.exists() else UniverseConfig()
 
     output_dir = cfg.panel_dir
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -251,7 +248,7 @@ def build_panel(
         )
 
     # 7. 衍生特征清洗 (展期收益率、仓单库存、会员排名)
-    max_date = daily["trading_date"].max()
+    max_date = cast(date, daily["trading_date"].max())
 
     if cfg.features.roll_yield:
         _step("清洗展期收益率 (roll_yield)...")
@@ -367,9 +364,9 @@ def build_panel(
     fields_path = output_dir / "fields.json"
     meta_path = output_dir / "meta.json"
 
-    panel_daily.write_parquet(panel_path, compression="zstd")
-    labels.write_parquet(labels_path, compression="zstd")
-    rolls.write_parquet(rolls_path, compression="zstd")
+    write_parquet_atomic(panel_path, panel_daily)
+    write_parquet_atomic(labels_path, labels)
+    write_parquet_atomic(rolls_path, rolls)
 
     # 生成 fields.json
     fields_doc = {
@@ -380,8 +377,7 @@ def build_panel(
         "fields": [spec.to_dict() for spec in PANEL_FIELDS],
         "labels": LABEL_DESCRIPTIONS,
     }
-    with fields_path.open("w", encoding="utf-8") as fh:
-        json.dump(fields_doc, fh, indent=2, ensure_ascii=False)
+    write_json_atomic(fields_path, fields_doc, indent=2)
 
     total_time = time.time() - start_time
     source_fp = source_fingerprint(
@@ -419,8 +415,7 @@ def build_panel(
         "universe_config": ucfg.to_dict(),
         "adjust_verification": adjust_report,
     }
-    with meta_path.open("w", encoding="utf-8") as fh:
-        json.dump(meta_doc, fh, indent=2, ensure_ascii=False)
+    write_json_atomic(meta_path, meta_doc, indent=2)
 
     logger.info("=== 期货标准研究面板构建圆满完成! 耗时: %.2fs ===", total_time)
     logger.info(

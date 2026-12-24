@@ -7,11 +7,13 @@ import copy
 import dataclasses
 import json
 import logging
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any
 
 import yaml
+from polars.exceptions import PolarsError
 
 from factorlib.core.admission_audit import audit_candidates
 from factorlib.core.config import (
@@ -23,6 +25,7 @@ from factorlib.core.config import (
     load_ml_config,
     ml_config_from_dict,
 )
+from factorlib.core.errors import FactorLibError
 from factorlib.core.panel import Panel
 from factorlib.core.panel_utils import to_json_safe
 from factorlib.core.registry import FactorRegistry, ResearchRecipeRecord
@@ -37,6 +40,21 @@ from factorlib.markets.registry import get_profile
 from factorlib.ml.dataset import parse_label_horizon
 from factorlib.ml.pipeline import WalkForwardPipeline, WalkForwardResult
 from factorlib.research import pipeline
+
+_TRAINING_ERRORS = (
+    FactorLibError,
+    ValueError,
+    TypeError,
+    LookupError,
+    ArithmeticError,
+    OSError,
+    RuntimeError,
+    ImportError,
+    MemoryError,
+    PolarsError,
+    yaml.YAMLError,
+    sqlite3.Error,
+)
 
 
 def register_train_subparser(commands: argparse._SubParsersAction) -> None:
@@ -277,21 +295,27 @@ def _format_gp_report(
         lines.extend(
             [
                 f"- **Step 1 (Top-K 名人堂初筛)**: `{summary.n_step1_top_k}`",
-                f"- **Step 2 (验证集同向 & |ICIR| >= {engine.cfg.admission.min_valid_ic_ir})**: `{summary.n_step2_valid_ic}`",
-                f"- **Step 3 (截面换手率 <= {engine.cfg.admission.max_turnover})**: `{summary.n_step3_turnover}`",
-                f"- **Step 4 (贪心正交化去相关 max|ρ| < {engine.cfg.admission.max_library_corr})**: `{summary.n_step4_orthogonal}`",
+                f"- **Step 2 (验证集同向 & |ICIR| >= {engine.cfg.admission.min_valid_ic_ir})**: "
+                f"`{summary.n_step2_valid_ic}`",
+                f"- **Step 3 (截面换手率 <= {engine.cfg.admission.max_turnover})**: "
+                f"`{summary.n_step3_turnover}`",
+                f"- **Step 4 (贪心正交化去相关 max|ρ| < "
+                f"{engine.cfg.admission.max_library_corr})**: "
+                f"`{summary.n_step4_orthogonal}`",
                 f"- **Step 5 (原子化入库登记)**: `{summary.n_step5_registered}`",
                 "",
                 "## 3. 入围合格因子清单",
                 "",
-                "| ID | 状态 | 推荐方向 | 规范化表达式 | 训练集 ICIR | 验证集 ICIR | 验证集换手率 | 最大相关性 |",
+                "| ID | 状态 | 推荐方向 | 规范化表达式 | 训练集 ICIR | "
+                "验证集 ICIR | 验证集换手率 | 最大相关性 |",
                 "|---|---|---|---|---|---|---|---|",
             ]
         )
         for f in summary.admitted:
             fid_str = str(f.factor_id) if f.factor_id is not None else "-"
             lines.append(
-                f"| {fid_str} | {f.status} | {f.sign:+d} | `{f.canon_expr}` | {f.train_ic_ir:+.3f} | "
+                f"| {fid_str} | {f.status} | {f.sign:+d} | `{f.canon_expr}` | "
+                f"{f.train_ic_ir:+.3f} | "
                 f"{f.valid_ic_ir:+.3f} | {f.valid_turnover:.2%} | {f.max_corr:.3f} |"
             )
     return "\n".join(lines) + "\n"
@@ -352,7 +376,7 @@ def run_gp_cli(args: argparse.Namespace, root_dir: Path | None = None) -> int:
 
     if recipe is not None:
         cfg = _build_gp_config_from_recipe(recipe, cfg_path if cfg_path.exists() else None)
-        extensions = list(dict.fromkeys([*recipe.extensions, *(args.extension or [])]))
+        extensions: list[str] = list(dict.fromkeys([*recipe.extensions, *(args.extension or [])]))
         feature_set: dict[str, Any] | None = recipe.feature_set or None
         register_status = args.register_status or "candidate"
         panel_override = recipe.params.get("panel_dir")
@@ -424,7 +448,7 @@ def run_gp_cli(args: argparse.Namespace, root_dir: Path | None = None) -> int:
             recipe_id=recipe.recipe_id if recipe is not None else None,
         )
         tracker.save_text("summary.md", md_report)
-    except Exception as exc:
+    except _TRAINING_ERRORS as exc:
         logging.exception("GP 挖掘运行异常中断: %s", exc)
         tracker.finish(status="failed")
         return 1
@@ -616,7 +640,8 @@ def _format_ml_report(
         f"- **市场域**: `{market}`",
         f"- **实验配方 ID**: `{recipe_id or 'cli_yaml'}`",
         f"- **预测目标标签**: `{cfg.target_label}`",
-        f"- **预测时段**: `{cfg.walk_forward.start_predict_year}` ~ `{cfg.walk_forward.end_predict_year}`",
+        f"- **预测时段**: `{cfg.walk_forward.start_predict_year}` ~ "
+        f"`{cfg.walk_forward.end_predict_year}`",
         f"- **窗口模式**: `{cfg.walk_forward.train_window}`",
         f"- **时序净化隔离带 (Purge)**: `{cfg.walk_forward.purge_window}` 天",
         f"- **参与特征因子数**: `{len(result.feature_names)}` 个",
@@ -628,14 +653,16 @@ def _format_ml_report(
         "",
         "## 3. 逐年切片滚动对账明细",
         "",
-        "| 折索引 | 预测年份 | 训练样本数 | 验证样本数 | 测试样本数 | EqualWeight | RollingICIR | Ridge | LightGBM |",
+        "| 折索引 | 预测年份 | 训练样本数 | 验证样本数 | 测试样本数 | "
+        "EqualWeight | RollingICIR | Ridge | LightGBM |",
         "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
 
     for f in result.fold_metrics:
         m = f.get("models", {})
         lines.append(
-            f"| {f['fold_idx']} | {f['predict_year']} | {f['n_train']} | {f['n_val']} | {f['n_test']} | "
+            f"| {f['fold_idx']} | {f['predict_year']} | {f['n_train']} | "
+            f"{f['n_val']} | {f['n_test']} | "
             f"{m.get('equal_weight', 0.0):+.4f} | "
             f"{m.get('rolling_icir', 0.0):+.4f} | "
             f"{m.get('ridge', 0.0):+.4f} | "
@@ -684,7 +711,7 @@ def run_ml_cli(args: argparse.Namespace, root_dir: Path | None = None) -> int:
 
     if recipe is not None:
         cfg = _build_ml_config_from_recipe(recipe, cfg_path if cfg_path.exists() else None)
-        extensions = list(dict.fromkeys([*recipe.extensions, *(args.extension or [])]))
+        extensions: list[str] = list(dict.fromkeys([*recipe.extensions, *(args.extension or [])]))
         feature_set: dict[str, Any] | None = recipe.feature_set or None
         strict_min_years = bool(recipe.params.get("strict_min_years", args.strict_min_years))
         panel_override = recipe.params.get("panel_dir")
@@ -770,7 +797,7 @@ def run_ml_cli(args: argparse.Namespace, root_dir: Path | None = None) -> int:
         tracker.save_text("summary.md", report_md)
         tracker.finish(status="completed")
 
-    except Exception as exc:
+    except _TRAINING_ERRORS as exc:
         logging.exception("ML 多因子合成运行异常: %s", exc)
         tracker.finish(status="failed")
         return 1
@@ -1063,6 +1090,7 @@ def run_dl_cli(args: argparse.Namespace, root_dir: Path | None = None) -> int:
 
         # 生成唯一候选名称（体现市场、模型架构与配方尾缀）
         rid_tag = recipe.recipe_id if recipe is not None else tracker.run_id
+        assert rid_tag is not None
         cand_name = f"dl_{arch_key}_{rid_tag[-6:]}"
         mat_dir = db_path.parent / "materialized"
         fid, eval_metrics = evaluate_and_materialize_dl_alpha(
@@ -1072,7 +1100,7 @@ def run_dl_cli(args: argparse.Namespace, root_dir: Path | None = None) -> int:
             market=market,
             name=cand_name,
             recipe_id=rid_tag,
-            content_hash=recipe.content_hash if recipe is not None else tracker.run_id,
+            content_hash=(recipe.content_hash or "") if recipe is not None else rid_tag,
             run_id=tracker.run_id,
             horizon=horizon,
             min_names=max(3, min(5, panel.N // 2)),
@@ -1138,7 +1166,7 @@ def run_dl_cli(args: argparse.Namespace, root_dir: Path | None = None) -> int:
             }
         )
         return 0
-    except Exception as exc:
+    except _TRAINING_ERRORS as exc:
         logging.exception("DL Alpha 运行失败: %s", exc)
         log_lines.append(f"[{tracker.run_id}] ERROR: {exc}")
         tracker.update_heartbeat(log_tail="\n".join(log_lines[-30:]))

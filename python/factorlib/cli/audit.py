@@ -5,10 +5,11 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import numpy as np
 import polars as pl
+
+from factorlib.core.io import write_text_atomic
 
 _DATE_COL_ALIASES = {"date", "trading_date", "datetime", "time", "timestamp"}
 
@@ -162,12 +163,7 @@ def _overfitting(args: argparse.Namespace, root: Path) -> int:
             if args.output_dir is None:
                 continue
             path = args.output_dir / f"audit.{suffix}"
-        target = root / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=target.parent) as directory:
-            tmp = Path(directory) / target.name
-            tmp.write_text(render(), encoding="utf-8")
-            tmp.replace(target)
+        write_text_atomic(root / path, render())
     if args.json:
         print(payload)
         return 0

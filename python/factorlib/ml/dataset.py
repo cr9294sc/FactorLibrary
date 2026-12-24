@@ -296,7 +296,7 @@ class MLDatasetBuilder:
 
     def _slice_bytes(self, counts: np.ndarray) -> int:
         row_bytes = len(self.feature_names) * self.feature_dtype.itemsize + 3 * 8
-        return int(counts.sum()) * row_bytes + np.count_nonzero(counts) * counts.itemsize
+        return int(counts.sum()) * row_bytes + int(np.count_nonzero(counts)) * counts.itemsize
 
     def check_train_val_budget(self, fold: WalkForwardFold) -> None:
         if self.memory_budget_bytes is None:

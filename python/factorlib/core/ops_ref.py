@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, SupportsFloat, cast
 
 import numpy as np
 
@@ -1216,7 +1216,7 @@ def ref_rank_ic(
     horizon: int = 1,
 ) -> dict[str, Any]:
     """截面 IC 纯 NumPy 参考实现。"""
-    T, N = factor.shape
+    T, _N = factor.shape
     daily_ic = np.full(T, np.nan, dtype=np.float64)
 
     valid_f = 0
@@ -1308,7 +1308,7 @@ def ref_quantile_returns(
     sign: int = 1,
 ) -> dict[str, Any]:
     """分位数分组与多空收益纯 NumPy 参考实现。"""
-    T, N = factor.shape
+    T, _N = factor.shape
     group_daily_returns = [np.full(T, np.nan, dtype=np.float64) for _ in range(n_quantiles)]
     ls_daily_returns = np.full(T, np.nan, dtype=np.float64)
     daily_top_list: list[list[int]] = []
@@ -1393,7 +1393,7 @@ def ref_quantile_returns(
         "mean_top_turnover": mean_top_turnover,
         "top_turnover_series": top_turnover_series,
         "top_indices": daily_top_list,
-        "top_turnover_valid_days": int(len(valid_to)),
+        "top_turnover_valid_days": len(valid_to),
     }
 
 
@@ -1403,7 +1403,7 @@ def ref_turnover(
     min_names: int = 5,
 ) -> dict[str, Any]:
     """因子截面排名自相关与换手率纯 NumPy 参考实现。"""
-    T, N = factor.shape
+    T, _N = factor.shape
     if T < 2:
         return {
             "turnover": 0.0,
@@ -1459,7 +1459,7 @@ def ref_top_quantile_turnover(
     sign: int = 1,
 ) -> dict[str, Any]:
     """多头 Top 分位日度单边持仓权重换手率纯 NumPy 参考实现。"""
-    T, N = factor.shape
+    T, _N = factor.shape
     if T < 2:
         return {
             "turnover": 0.0,
@@ -1503,7 +1503,7 @@ def ref_pairwise_correlation(
     rank: bool = True,
 ) -> float:
     """双因子截面平均相关系数纯 NumPy 参考实现。"""
-    T, N = factor_a.shape
+    T, _N = factor_a.shape
     daily_corrs = []
 
     for t in range(T):
@@ -2124,7 +2124,7 @@ def sign_power(x: np.ndarray) -> np.ndarray:
 
 def unique_count(x: np.ndarray) -> np.ndarray:
     """`unique_count(x)`：逐截面不同非 NaN 数值个数（容差合并）。"""
-    T, N = x.shape
+    T, _N = x.shape
     agg = np.full(T, np.nan, dtype=np.float64)
     for t in range(T):
         vals = np.sort(x[t, np.isfinite(x[t, :])])
@@ -2280,7 +2280,7 @@ def cs_nonan_num(x: np.ndarray) -> np.ndarray:
 
 
 def cs_argmax(x: np.ndarray) -> np.ndarray:
-    T, N = x.shape
+    T, _N = x.shape
     agg = np.full(T, np.nan, dtype=np.float64)
     for t in range(T):
         row = x[t, :]
@@ -2298,7 +2298,7 @@ def cs_argmax(x: np.ndarray) -> np.ndarray:
 
 
 def cs_argmin(x: np.ndarray) -> np.ndarray:
-    T, N = x.shape
+    T, _N = x.shape
     agg = np.full(T, np.nan, dtype=np.float64)
     for t in range(T):
         row = x[t, :]
@@ -2389,7 +2389,7 @@ def cs_kurt(x: np.ndarray) -> np.ndarray:
 
 
 def cs_pct_rank(x: np.ndarray) -> np.ndarray:
-    T, N = x.shape
+    T, _N = x.shape
     out = np.full(x.shape, np.nan, dtype=np.float64, order="F")
     for t in range(T):
         finite = np.isfinite(x[t, :])
@@ -2405,7 +2405,7 @@ def cs_pct_rank(x: np.ndarray) -> np.ndarray:
 
 
 def _cs_dense(x: np.ndarray, pct: bool) -> np.ndarray:
-    T, N = x.shape
+    T, _N = x.shape
     out = np.full(x.shape, np.nan, dtype=np.float64, order="F")
     for t in range(T):
         finite = np.isfinite(x[t, :])
@@ -3006,7 +3006,7 @@ def _split_multi_args(
     items = list(args)
     intercept = False
     if items and np.isscalar(items[-1]):
-        intercept = bool(float(items[-1]) != 0.0)
+        intercept = float(cast(SupportsFloat | str | bytes, items[-1])) != 0.0
         items = items[:-1]
     w: np.ndarray | None = None
     if weighted:

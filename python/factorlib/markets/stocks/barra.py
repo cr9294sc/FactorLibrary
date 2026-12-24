@@ -4,7 +4,8 @@
 按照架构设计 §3.2 ~ §3.3 实现：
 1. `BarraRiskModelStore`：加载并管理 `risk_store/`（`store.json`、`factor_returns.parquet`、
    `factor_cov.npz` 与可选 `specific_variance.parquet`），提供对称化与最小特征值截断
-   ($\\lambda_{\\min} \\ge 10^{-10}$) 后的日频因子协方差阵 $F_t$ 与平方根因子 $L_t$（$F_t = L_t L_t^\\top$）；
+   ($\\lambda_{\\min} \\ge 10^{-10}$) 后的日频因子协方差阵 $F_t$ 与平方根因子 $L_t$
+   （$F_t = L_t L_t^\\top$）；
 2. `compute_constrained_wls_idiosyncratic_returns`：因果横截面 Constrained WLS 动态分解，
    施加 Barra 市值加权行业收益零和约束 $\\sum_k \\omega_{k, t-\\Delta} f^{\\text{ind}}_{k,t} = 0$；
 3. `estimate_dynamic_specific_variance`：严格因果滚动估计日频对角特质方差 $\\Delta_t$
@@ -25,6 +26,7 @@ import polars as pl
 
 from factorlib.core.backtest import BacktestResult
 from factorlib.core.errors import DataAlignmentError
+from factorlib.core.io import write_parquet_atomic
 from factorlib.markets.stocks.ares_bridge import BARRA_FACTOR_ORDER, BARRA_STYLE_FACTORS
 
 
@@ -218,7 +220,7 @@ class BarraRiskModelStore:
             }
         )
         out_path = self.store_dir / "specific_variance.parquet"
-        df.write_parquet(out_path, compression="zstd")
+        write_parquet_atomic(out_path, df)
         return out_path
 
     def load_specific_variance(
@@ -288,7 +290,8 @@ def compute_constrained_wls_idiosyncratic_returns(
 
     在每个交易日 ``t >= exposure_lag_days`` 上，仅使用事前暴露 $X_{t-\\Delta}$、
     市值权重 $W_{t-\\Delta}$ 与当日收益 $r_t$ 进行截面加权最小二乘回归：
-    - 施加 Barra CNE5 标准市值加权行业零和约束 $\\sum_k \\omega_{k, t-\\Delta} f^{\\text{ind}}_{k,t} = 0$；
+    - 施加 Barra CNE5 标准市值加权行业零和约束
+      $\\sum_k \\omega_{k, t-\\Delta} f^{\\text{ind}}_{k,t} = 0$；
     - 估计 $\\hat{f}_t$ 时可选对极端收益 $|r_{i,t}| > \\text{return\\_winsor\\_abs}$ 缩尾；
     - 计算残差 $u_{i,t} = r_{i,t} - X_{i,t-\\Delta} \\hat{f}_t$ 时保留原始未缩尾收益。
     """
@@ -327,7 +330,7 @@ def compute_constrained_wls_idiosyncratic_returns(
     )
     k_ind = len(ind_codes)
     ind_to_pos = {c: idx for idx, c in enumerate(ind_codes)}
-    factor_names = s_names + ("country",) + tuple(str(c) for c in ind_codes)
+    factor_names = (*s_names, "country", *(str(c) for c in ind_codes))
     n_factors = k_styles + 1 + k_ind
 
     spec_ret = np.full((T, N), np.nan, dtype=np.float64, order="F")
@@ -438,7 +441,7 @@ def compute_constrained_wls_idiosyncratic_returns(
         e_idx = np.flatnonzero(eval_ok)
         if len(e_idx) > 0:
             e_ind_pos = np.array(
-                [ind_to_pos.get(int(round(float(c))), -1) for c in ind_lag[e_idx]], dtype=np.int64
+                [ind_to_pos.get(round(float(c)), -1) for c in ind_lag[e_idx]], dtype=np.int64
             )
             e_valid = e_ind_pos >= 0
             e_idx = e_idx[e_valid]
@@ -478,7 +481,8 @@ def estimate_dynamic_specific_variance(
     """严格因果滚动估计每日对角特质方差矩阵 $\\Delta_t$（日频方差量纲，``(T, N, order='F')``）。
 
     管线步骤（每步在 ``t`` 日仅访问 ``<= t`` 数据）：
-    1. 截断窗口 EWMA 原始方差 + $q$ 阶 Bartlett 核 Newey-West 自相关修正（$0.25 \\hat{v}^{\\text{raw}}$ 正定保护）；
+    1. 截断窗口 EWMA 原始方差 + $q$ 阶 Bartlett 核 Newey-West 自相关修正
+       （$0.25 \\hat{v}^{\\text{raw}}$ 正定保护）；
     2. 市值分层贝叶斯收缩（按当日市值分 $D$ 组向同组市值加权均值收缩）；
     3. 波动率体制调整 VRA（以昨日预测标准差标准化今日残差并按短半衰期平滑乘子）。
     """
@@ -592,10 +596,7 @@ def estimate_dynamic_specific_variance(
         # 2. 市值分层贝叶斯收缩
         cap_t = caps[t, :]
         cap_ok = np.isfinite(cap_t) & (cap_t > 0.0)
-        if valid_mask is not None:
-            pool_ok = cap_ok & valid_mask[t, :]
-        else:
-            pool_ok = cap_ok
+        pool_ok = cap_ok & valid_mask[t, :] if valid_mask is not None else cap_ok
 
         fit_ok = pool_ok & np.isfinite(sigma_nw)
         fit_idx = np.flatnonzero(fit_ok)

@@ -576,13 +576,15 @@ def load_stock_universe_config(path: Path) -> StockUniverseConfig:
     legacy_min = liquidity.get("min_names_per_day")
     if "min_names_per_day" in liquidity and (type(legacy_min) is not int or legacy_min < 1):
         raise ConfigError("liquidity.min_names_per_day 必须为正整数")
-    return StockUniverseConfig(
-        min_adv20_turnover=liquidity.get("min_adv20_turnover"),
-        min_listed_days=liquidity.get("min_listed_days"),
-        exclude_suspended=filters.get("exclude_suspended"),
-        exclude_st=filters.get("exclude_st"),
-        min_names_per_day=evaluation.get("min_names_per_day", legacy_min),
-    )
+    # 保留缺失值，由 StockUniverseConfig.__post_init__ 按原顺序校验。
+    values: dict[str, Any] = {
+        "min_adv20_turnover": liquidity.get("min_adv20_turnover"),
+        "min_listed_days": liquidity.get("min_listed_days"),
+        "exclude_suspended": filters.get("exclude_suspended"),
+        "exclude_st": filters.get("exclude_st"),
+        "min_names_per_day": evaluation.get("min_names_per_day", legacy_min),
+    }
+    return StockUniverseConfig(**values)
 
 
 def _validate_stock_optimizer(raw: dict[str, Any]) -> None:

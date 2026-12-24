@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 import polars as pl
 
@@ -203,7 +204,7 @@ def verify_against_official(
     fallback = rolls.filter(pl.col("k_fallback")).select(
         ["symbol", "trading_date", "contract", "prev_contract"]
     )
-    max_err = float(joined["rel_err"].max()) if joined.height else 0.0
+    max_err = float(cast(float, joined["rel_err"].max())) if joined.height else 0.0
 
     iu_n = 0
     iu_max = 0.0
@@ -211,7 +212,7 @@ def verify_against_official(
     if has_iu:
         iu = joined.filter(pl.col("in_universe").fill_null(False))
         iu_n = iu.height
-        iu_max = float(iu["rel_err"].max()) if iu.height else 0.0
+        iu_max = float(cast(float, iu["rel_err"].max())) if iu.height else 0.0
         iu_failures = (
             iu.filter(pl.col("rel_err") > tol)
             .group_by("symbol")

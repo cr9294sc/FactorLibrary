@@ -16,6 +16,7 @@ from __future__ import annotations
 import gc
 import time
 from datetime import date, timedelta
+from typing import Any, TypedDict, cast
 
 import factorlib_core
 import numpy as np
@@ -539,9 +540,9 @@ def test_rust_blocks_r_exec_next_reserved_field():
         ["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04"],
         ["A", "B"],
     )
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="r_exec_next"):
         panel_engine.eval("r_exec_next")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="r_exec_next"):
         panel_engine.eval("ts_mean(r_exec_next, 2)")
 
 
@@ -569,7 +570,8 @@ def test_zero_copy_c_and_f_order_parity_across_metrics_and_postprocess():
     # 非连续跨步视图（逐行重复后取奇数/偶数行，保证数值与 f_c / r_c 完全一致且步长非紧致）
     f_strided = np.repeat(f_c, 2, axis=0)[::2, :]
     r_strided = np.repeat(r_c, 2, axis=0)[::2, :]
-    assert not f_strided.flags["C_CONTIGUOUS"] and not f_strided.flags["F_CONTIGUOUS"]
+    assert not f_strided.flags["C_CONTIGUOUS"]
+    assert not f_strided.flags["F_CONTIGUOUS"]
 
     for cand_f, cand_r, cand_m in (
         (f_c, r_c, mask_c),
@@ -606,7 +608,12 @@ def test_zero_copy_c_and_f_order_parity_across_metrics_and_postprocess():
     corr_c = factorlib_core.calc_correlation_matrix([f_c, b_c], mask_c, 4, True)
     assert np.allclose(corr_f, corr_c, rtol=0.0, atol=1e-13)
 
-    for op, kw in (
+    class PostprocessOptions(TypedDict, total=False):
+        param: float
+        x2: np.ndarray
+        exposures: list[np.ndarray]
+
+    cases: tuple[tuple[str, PostprocessOptions], ...] = (
         ("zScore", {}),
         ("rank", {}),
         ("MAD", {"param": 3.0}),
@@ -615,8 +622,9 @@ def test_zero_copy_c_and_f_order_parity_across_metrics_and_postprocess():
         ("emadecay", {"param": 4.0}),
         ("riskNeut", {"x2": b_c}),
         ("riskNeutMulti", {"exposures": [b_c]}),
-    ):
-        kw_f = dict(kw)
+    )
+    for op, kw in cases:
+        kw_f = kw.copy()
         if "x2" in kw_f:
             kw_f["x2"] = np.asfortranarray(kw_f["x2"])
         if "exposures" in kw_f:
@@ -739,7 +747,7 @@ def test_build_forward_labels_parity_and_extremes():
         for h in horizons:
             arr = rust_res[h]
             assert arr.flags.writeable is False, "Rust 导出标签矩阵必须不可写"
-            with pytest.raises(ValueError):
+            with pytest.raises(ValueError, match="read-only"):
                 arr[0, 0] = 0.0
             np.testing.assert_allclose(arr, ref_res[h], rtol=1e-12, atol=1e-12, equal_nan=True)
 
@@ -794,6 +802,11 @@ def test_spanning_test_rust_parity_and_collinearity():
     assert rust_res["row_indices"] == ref_res["row_indices"]
     assert rust_res["daily_ic"].flags.writeable is False
     assert rust_res["cum_ic"].flags.writeable is False
+    assert isinstance(ref_res["mean_ic"], float)
+    assert isinstance(ref_res["icir"], float)
+    assert isinstance(ref_res["t_stat"], float)
+    assert isinstance(ref_res["t_stat_adj"], float)
+    assert isinstance(ref_res["daily_ic"], np.ndarray)
     assert abs(rust_res["mean_ic"] - ref_res["mean_ic"]) < 1e-10
     assert abs(rust_res["icir"] - ref_res["icir"]) < 1e-10
     assert abs(rust_res["t_stat"] - ref_res["t_stat"]) < 1e-9
@@ -816,6 +829,7 @@ def test_spanning_test_rust_parity_and_collinearity():
     sub_ref = ops_ref.spanning_test_ref(
         cand[10:35], [b1[10:35]], lbl[10:35], mask[10:35], min_names=5, horizon=5
     )
+    assert isinstance(sub_ref["icir"], float)
     assert abs(slice_res["icir"] - sub_ref["icir"]) < 1e-9
     assert [r - 10 for r in slice_res["row_indices"]] == sub_ref["row_indices"]
 
@@ -935,10 +949,8 @@ def test_factorlab_mcp_1d_operator_full_reconciliation():
         # 4. 时序窗口扩充算子
         for dw in [3, 5, 20]:
             for op_name in _FACTORLAB_WINDOW_OPS:
-                if op_name == "ts_group":
-                    expr = f"ts_group(x, {dw})"
-                else:
-                    expr = f"{op_name}(x, {dw})"
+                expr = f"{op_name}(x, {dw})"
+
                 rust_res = eng.eval(expr, use_cache=False)
                 ref_res = ops_ref.OPS_REF_REGISTRY[op_name](x, dw)
                 _assert_close_with_nan(rust_res, ref_res, f"seed={seed} {expr}")
@@ -969,10 +981,7 @@ def test_factorlab_mcp_1d_operator_full_reconciliation():
         for op_name, expr, exps, wmat, icpt in nary_cases:
             rust_res = eng.eval(expr, use_cache=False)
             fn = ops_ref.OPS_REF_REGISTRY[op_name]
-            if wmat is None:
-                ref_res = fn(x, *exps, icpt)
-            else:
-                ref_res = fn(x, wmat, *exps, icpt)
+            ref_res = fn(x, *exps, icpt) if wmat is None else fn(x, wmat, *exps, icpt)
             _assert_close_with_nan(rust_res, ref_res, f"seed={seed} {expr}")
 
 
@@ -1068,11 +1077,12 @@ def test_engine_export_lifetime_and_cache_parity() -> None:
     single = engine.eval(expr)
     (batch,) = engine.eval_batch([expr])
     safe, invalid = engine.eval_batch_safe([expr, "("])
-    assert invalid is None and safe is not None
+    assert invalid is None
+    assert safe is not None
     matrices = (single, batch, safe)
     for matrix in matrices:
         assert not matrix.flags.writeable
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="read-only"):
             matrix[-1, 0] = -1.0
         np.testing.assert_array_equal(matrix, reference, strict=True)
 
@@ -1095,9 +1105,9 @@ def test_engine_domain_errors() -> None:
         engine.eval("missing_field")
     with pytest.raises(KeyError, match="missing_label"):
         engine.rank_ic(x, label_name="missing_label")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="语法错误"):
         engine.eval("(")
-    with pytest.raises(ValueError):
-        factorlib_core.Engine({"close": x.astype(np.float32)}, mask)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="float64"):
+        factorlib_core.Engine({"close": cast(Any, x.astype(np.float32))}, mask)
+    with pytest.raises(ValueError, match="矩阵维度必须完全一致"):
         factorlib_core.calc_ic(x, x, mask[:-1])

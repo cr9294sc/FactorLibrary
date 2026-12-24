@@ -101,10 +101,10 @@ def build_dl_model(
 
 
 __all__ = [
-    "CausalTCNAlpha",
-    "GatedMLPAlpha",
-    "GRUAlpha",
     "MODEL_ARCHITECTURES",
+    "CausalTCNAlpha",
+    "GRUAlpha",
+    "GatedMLPAlpha",
     "SpatioTemporalAttentionAlpha",
     "build_dl_model",
     "default_model_hparams",

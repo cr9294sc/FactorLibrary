@@ -194,7 +194,8 @@ def test_barra_risk_store_and_dynamic_specific_variance(tmp_path: Path) -> None:
     assert store.get_factor_cov("2015-01-01", asof_fallback=True) is None
     F_t = store.get_factor_cov(earliest_cov, min_eigenvalue=1e-10)
     L_t = store.get_factor_cov_sqrt(earliest_cov, min_eigenvalue=1e-10)
-    assert F_t is not None and L_t is not None
+    assert F_t is not None
+    assert L_t is not None
     evals = np.linalg.eigvalsh(F_t)
     assert float(np.min(evals)) >= 1e-10 - 1e-15
     np.testing.assert_allclose(L_t @ L_t.T, F_t, atol=1e-12)
@@ -231,7 +232,8 @@ def test_barra_risk_store_and_dynamic_specific_variance(tmp_path: Path) -> None:
     )
     # 低观测新股在未收缩前 <15 日为 NaN，经市值分层收缩后在最后一日获得稳定先验估计
     assert np.isnan(sv_nw[70, 0])
-    assert np.isfinite(sv_full[70, 0]) and sv_full[70, 0] > 0.0
+    assert np.isfinite(sv_full[70, 0])
+    assert sv_full[70, 0] > 0.0
 
     sv_dates = [date.fromordinal(date(2024, 1, 2).toordinal() + i) for i in range(T_sv)]
     sv_syms = [f"{i + 1:06d}" for i in range(N_sv)]
@@ -349,18 +351,20 @@ def test_risk_view_adaptive_styles_and_ml_dl_y_idio(tmp_path: Path) -> None:
         dynamic_horizons=(1, 5),
     )
     assert "barra_beta" in attached["fields"]
-    assert "y_idio_1" in rq_panel.labels and "y_idio_5" in rq_panel.labels
+    assert "y_idio_1" in rq_panel.labels
+    assert "y_idio_5" in rq_panel.labels
     assert rq_panel.fields["barra_beta"].flags.writeable is False
     assert rq_panel.labels["y_idio_5"].flags.writeable is False
     assert rq_panel.meta["label_clocks"]["y_idio_5"] == "open_adj"
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="read-only"):
         rq_panel.fields["barra_beta"][0, 0] = 999.0
 
     # 挂载后 style_factors 自适应升级为 10 维 Barra CNE5 风格 + 兼容别名
     styles_10 = prof.style_factors(rq_panel)
     for s_name in BARRA_STYLE_FACTORS:
         assert s_name in styles_10
-    assert "LIQUIDITY" in styles_10 and "VOLATILITY" in styles_10
+    assert "LIQUIDITY" in styles_10
+    assert "VOLATILITY" in styles_10
 
     # probe_factor 与 apply_postprocess_pipeline 支持 riskNeutMulti:BETA,BTOP,SIZE,SIZENL
     p_res = probe_factor(
@@ -588,7 +592,7 @@ def test_barra_portfolio_attribution_identity_causality_and_slice() -> None:
 
     style_names = ("BETA", "SIZE", "RESVOL")
     ind_codes = ("1", "2", "3")
-    factors = style_names + ("country",) + ind_codes
+    factors = (*style_names, "country", *ind_codes)
 
     fields: dict[str, np.ndarray] = {
         "barra_industry": np.asfortranarray(np.tile(np.array([1.0, 2.0, 3.0] * 4), (T, 1))),

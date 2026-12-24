@@ -118,10 +118,7 @@ def _camp_corr_and_slope(
     corr_mat = c_v.T @ c_v
     tri_idx = np.triu_indices(n_valid, k=1)
     mean_corr = float(np.mean(corr_mat[tri_idx]))
-    if not math.isfinite(mean_corr):
-        mean_corr = float("nan")
-    else:
-        mean_corr = max(-1.0, min(1.0, mean_corr))
+    mean_corr = float("nan") if not math.isfinite(mean_corr) else max(-1.0, min(1.0, mean_corr))
     return mean_corr, slope
 
 
@@ -226,7 +223,7 @@ def _compute_symbol_member_signals(
         if m_days >= w and k_members >= 2 * camp_size:
             tau_c = np.arange(w, dtype=np.float64) - 0.5 * float(w - 1)
             tau_ss = float(np.dot(tau_c, tau_c))
-            min_fallback_cnt = max(2, int(math.ceil(0.80 * float(w))))
+            min_fallback_cnt = max(2, math.ceil(0.80 * float(w)))
 
             for t in range(w - 1, m_days):
                 win_cnt = on_ls_csum[t + 1, :] - on_ls_csum[t + 1 - w, :]

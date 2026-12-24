@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import logging
 import math
 import sys
 import time
@@ -31,8 +32,9 @@ from factorlib.core.config import (
     MLConfig,
     WalkForwardConfig,
 )
-from factorlib.core.errors import ConfigError, DataAlignmentError
+from factorlib.core.errors import ConfigError, DataAlignmentError, FactorLibError
 from factorlib.core.evaluate import calc_active_performance_metrics
+from factorlib.core.io import write_json_atomic, write_npz_atomic, write_text_atomic
 from factorlib.core.overfitting_audit import compute_dsr, run_overfitting_audit
 from factorlib.core.panel import Panel
 from factorlib.core.probe import (
@@ -145,7 +147,7 @@ def _eval_signal_metrics(
             cnt = int(np.sum(ok))
             if cnt < 20:
                 continue
-            k_top = max(1, int(math.ceil(cnt * 0.10)))
+            k_top = max(1, math.ceil(cnt * 0.10))
             idx_ok = np.flatnonzero(ok)
             top_idx = idx_ok[np.argsort(-sub_p[t, idx_ok])[:k_top]]
             daily_exp.append(float(np.mean(s_mat[t, top_idx])))
@@ -328,17 +330,14 @@ def run_stage_a1(out_dir: Path, *, root: Path, reuse_pool: bool, skip_gp: bool) 
             candidates, db_path=db_path, default_postprocess=default_pp_str
         )
         manual_summary = [c.to_summary_dict() for c in candidates]
-        pool_json.write_text(
-            json.dumps(
-                {
-                    "total_candidates": len(candidates),
-                    "selected_count": sum(1 for c in candidates if c.selected),
-                    "factors": manual_summary,
-                },
-                indent=2,
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
+        write_json_atomic(
+            pool_json,
+            {
+                "total_candidates": len(candidates),
+                "selected_count": sum(1 for c in candidates if c.selected),
+                "factors": manual_summary,
+            },
+            indent=2,
         )
         feature_matrices = {
             c.name: np.asarray(c.matrix, dtype=np.float32)
@@ -454,7 +453,19 @@ def run_stage_a1(out_dir: Path, *, root: Path, reuse_pool: bool, skip_gp: bool) 
                     defn, rq_panel, engine=eng_small, profile=profile
                 )
                 eng_small.clear_cache()
-            except Exception:
+            except (
+                FactorLibError,
+                ValueError,
+                TypeError,
+                LookupError,
+                ArithmeticError,
+                OSError,
+                RuntimeError,
+                pl.exceptions.PolarsError,
+            ):
+                logging.warning(
+                    "跳过求值失败的 GP 候选 %d，表达式 %s", g_idx, g_expr, exc_info=True
+                )
                 continue
 
             tr_ic = factorlib_core.calc_ic(
@@ -547,8 +558,9 @@ def run_stage_a1(out_dir: Path, *, root: Path, reuse_pool: bool, skip_gp: bool) 
 
     all_feat_names = sorted(feature_matrices.keys())
     pool_npz = out_dir / "s_exp1_pool.npz"
-    np.savez_compressed(
+    write_npz_atomic(
         pool_npz,
+        compressed=True,
         feature_names=np.array(all_feat_names),
         **{f"feat__{k}": feature_matrices[k] for k in all_feat_names},
     )
@@ -560,9 +572,7 @@ def run_stage_a1(out_dir: Path, *, root: Path, reuse_pool: bool, skip_gp: bool) 
         "gp_summary": gp_summary,
         "final_feature_names": all_feat_names,
     }
-    (out_dir / "s_exp1_summary.json").write_text(
-        json.dumps(s1_summary, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    write_json_atomic(out_dir / "s_exp1_summary.json", s1_summary, indent=2)
     print(
         f"[Step A1] 完成 ({s1_summary['elapsed_seconds']}s), 特征池 {len(all_feat_names)} 个已保存至 {pool_npz}",
         file=sys.stderr,
@@ -807,7 +817,7 @@ def run_stage_a2(out_dir: Path, *, root: Path, skip_dl: bool, device: str) -> di
     }
     for k, m in oos_preds.items():
         save_dict[f"pred_{k}"] = np.asarray(m, dtype=np.float32)
-    np.savez_compressed(ckpt_path, **save_dict)
+    write_npz_atomic(ckpt_path, **save_dict)
 
     stage_a_summary = {
         **s1_summary,
@@ -816,9 +826,7 @@ def run_stage_a2(out_dir: Path, *, root: Path, skip_dl: bool, device: str) -> di
         "model_metrics": model_metrics,
         "model_corr": model_corr,
     }
-    (out_dir / "stage_a_summary.json").write_text(
-        json.dumps(stage_a_summary, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    write_json_atomic(out_dir / "stage_a_summary.json", stage_a_summary, indent=2)
     del rq_panel, feature_matrices_f32, oos_preds, save_dict
     gc.collect()
     print(
@@ -899,7 +907,7 @@ def run_stage_b(out_dir: Path, *, root: Path, report_md: Path) -> dict[str, Any]
     idx_pq = root / "data/raw/stocks/rq/benchmark/index_bar_1d.parquet"
     bench_1000 = _load_official_index_returns(idx_pq, "000852.XSHG", oos_panel.dates)
     bench_500 = _load_official_index_returns(idx_pq, "000905.XSHG", oos_panel.dates)
-    fr_aligned = risk_store.align_factor_returns(oos_panel.dates)
+    fr_aligned = risk_store.align_factor_returns(list(oos_panel.dates))
 
     fees_real = StockFeesConfig(
         market="stocks",
@@ -1169,12 +1177,11 @@ def run_stage_b(out_dir: Path, *, root: Path, report_md: Path) -> dict[str, Any]
         metric="sharpe",
         title="A 股中证 1000/500 指增组合样本外过拟合统计审计 (2022–2026)",
     )
-    (out_dir / "overfitting_audit.json").write_text(
-        json.dumps(audit_rep.to_dict(include_series=True), indent=2, ensure_ascii=False),
-        encoding="utf-8",
+    write_json_atomic(
+        out_dir / "overfitting_audit.json", audit_rep.to_dict(include_series=True), indent=2
     )
-    (out_dir / "overfitting_audit.md").write_text(audit_rep.to_markdown(), encoding="utf-8")
-    (out_dir / "overfitting_audit.html").write_text(audit_rep.to_html(), encoding="utf-8")
+    write_text_atomic(out_dir / "overfitting_audit.md", audit_rep.to_markdown())
+    write_text_atomic(out_dir / "overfitting_audit.html", audit_rep.to_html())
 
     stage_b_summary = {
         "elapsed_seconds": round(time.perf_counter() - t0, 1),
@@ -1189,9 +1196,7 @@ def run_stage_b(out_dir: Path, *, root: Path, report_md: Path) -> dict[str, Any]
         "crisis_2024_attribution": crisis_attr,
         "overfitting_audit": audit_rep.to_dict(include_series=False),
     }
-    (out_dir / "stage_b_summary.json").write_text(
-        json.dumps(stage_b_summary, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    write_json_atomic(out_dir / "stage_b_summary.json", stage_b_summary, indent=2)
     _write_research_report(stage_a_summary, stage_b_summary, report_md)
     print(
         f"[Step B] 完成 ({stage_b_summary['elapsed_seconds']}s), 研报已写入 {report_md}",
@@ -1371,7 +1376,7 @@ def _write_research_report(
         ]
     )
 
-    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_text_atomic(report_path, "\n".join(lines) + "\n")
 
 
 def build_parser() -> argparse.ArgumentParser:

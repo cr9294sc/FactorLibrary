@@ -48,21 +48,33 @@ class WalkForwardFold:
             if np.any(idx < 0) or np.any(idx[1:] <= idx[:-1]):
                 raise ValueError(f"{name} 必须非负且严格单调递增，禁止随机切分或重复索引")
 
-        if len(self.train_indices) > 0 and len(self.val_indices) > 0:
-            if np.max(self.train_indices) >= np.min(self.val_indices):
-                raise ValueError("训练集最大索引必须严格小于验证集最小索引 (存在信息交叉)")
+        if (
+            len(self.train_indices) > 0
+            and len(self.val_indices) > 0
+            and np.max(self.train_indices) >= np.min(self.val_indices)
+        ):
+            raise ValueError("训练集最大索引必须严格小于验证集最小索引 (存在信息交叉)")
 
-        if len(self.val_indices) > 0 and len(self.test_indices) > 0:
-            if np.max(self.val_indices) >= np.min(self.test_indices):
-                raise ValueError("验证集最大索引必须严格小于测试集最小索引 (存在信息交叉)")
+        if (
+            len(self.val_indices) > 0
+            and len(self.test_indices) > 0
+            and np.max(self.val_indices) >= np.min(self.test_indices)
+        ):
+            raise ValueError("验证集最大索引必须严格小于测试集最小索引 (存在信息交叉)")
 
-        if len(self.purge_train_indices) > 0 and len(self.train_indices) > 0:
-            if np.max(self.train_indices) >= np.min(self.purge_train_indices):
-                raise ValueError("Purge 训练隔离区必须位于训练集有效数据之后")
+        if (
+            len(self.purge_train_indices) > 0
+            and len(self.train_indices) > 0
+            and np.max(self.train_indices) >= np.min(self.purge_train_indices)
+        ):
+            raise ValueError("Purge 训练隔离区必须位于训练集有效数据之后")
 
-        if len(self.purge_val_indices) > 0 and len(self.val_indices) > 0:
-            if np.max(self.val_indices) >= np.min(self.purge_val_indices):
-                raise ValueError("Purge 验证隔离区必须位于验证集有效数据之后")
+        if (
+            len(self.purge_val_indices) > 0
+            and len(self.val_indices) > 0
+            and np.max(self.val_indices) >= np.min(self.purge_val_indices)
+        ):
+            raise ValueError("Purge 验证隔离区必须位于验证集有效数据之后")
 
     @property
     def n_train(self) -> int:
@@ -171,7 +183,7 @@ class PurgedWalkForwardSplitter:
             horizon=horizon,
         )
 
-    def split(self, dates: Sequence[Any]) -> list[WalkForwardFold]:
+    def split(self, dates: Sequence[Any] | np.ndarray) -> list[WalkForwardFold]:
         """对给定的交易日期时间序列执行全流程 Purged Walk-Forward 切分。
 
         Parameters

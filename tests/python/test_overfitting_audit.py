@@ -115,13 +115,16 @@ def test_dsr_monotonic_in_trials_and_edge_cases() -> None:
     nan_ret = ret.copy()
     nan_ret[:20] = np.nan
     r_nan = compute_dsr(nan_ret, n_trials=5)
-    assert r_nan.n_obs == 480 and math.isfinite(r_nan.dsr)
+    assert r_nan.n_obs == 480
+    assert math.isfinite(r_nan.dsr)
 
     r_zero = compute_dsr(np.zeros(50), n_trials=10)
-    assert r_zero.sr_observed == 0.0 and math.isfinite(r_zero.dsr)
+    assert r_zero.sr_observed == 0.0
+    assert math.isfinite(r_zero.dsr)
 
     r_short = compute_dsr(np.array([0.01, -0.005]), n_trials=10)
-    assert r_short.n_obs == 2 and r_short.dsr == 0.5
+    assert r_short.n_obs == 2
+    assert r_short.dsr == 0.5
 
 
 def test_effective_trials_participation_ratio() -> None:
@@ -266,6 +269,8 @@ def test_audit_report_and_cli_execution(tmp_path: Path) -> None:
         check=False,
     )
     assert cli_proc.returncode == 0, cli_proc.stderr
-    assert out_json.exists() and out_md.exists() and out_html.exists()
+    assert out_json.exists()
+    assert out_md.exists()
+    assert out_html.exists()
     parsed = json.loads(out_json.read_text(encoding="utf-8"))
     assert parsed["selected_trial"] == "alpha_core"

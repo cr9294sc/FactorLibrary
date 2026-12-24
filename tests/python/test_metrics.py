@@ -268,7 +268,8 @@ def test_stock_active_metrics_rust_parity() -> None:
     benchmark = np.array([np.nan, 0.24, np.nan, 0.021, -0.012, 0.008, -0.036])
     res = factorlib_core.run_stock_backtest(*inputs, benchmark_returns=benchmark)
     metrics = res["metrics"]
-    assert metrics["stat_start"] == 3 and metrics["n_active_days"] == 4
+    assert metrics["stat_start"] == 3
+    assert metrics["n_active_days"] == 4
     assert metrics["benchmark_available"] is True
     assert np.isnan(res["excess_returns"][:3]).all()
     np.testing.assert_array_equal(res["excess_returns"][3:], res["returns"][3:] - benchmark[3:])

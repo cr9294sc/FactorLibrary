@@ -35,10 +35,7 @@ def cs_zscore_matrix(
         vals = arr[t, idx]
         mu = float(np.mean(vals))
         sd = float(np.std(vals))
-        if sd > 1e-12:
-            z = np.clip((vals - mu) / sd, -clip, clip)
-        else:
-            z = np.zeros_like(vals)
+        z = np.clip((vals - mu) / sd, -clip, clip) if sd > 1e-12 else np.zeros_like(vals)
         out[t, idx] = z
     return out
 

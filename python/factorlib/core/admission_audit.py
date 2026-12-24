@@ -1,63 +1,104 @@
 """候选因子三关正交增量准入审计与多因子 A/B 对比引擎 (core/admission_audit.py)。
 
 严格遵循架构设计 §5.4 与 M7/M8 规范：
-- 关 1 (基础门槛 + 两两去重): 校验 OOS |ICIR|、年度方向一致性、截面换手率，以及与现存 accepted/active 库（含公式、GP、DL）的两两截面 Rank 相关系数 max|ρ| < 0.60（调用 Rust `factor_correlation_matrix` / `cross_correlation`）。
-- 关 2 (Spanning Test 多因子正交残差检验): 每日横截面对已有 active 因子库做多元 OLS 回归，校验正交残差序列的 Residual RankICIR 与 t-stat。
-- 关 3 (二层合成消融校验): 对比 `Base Active Pool` 与 `Base Active Pool + Candidate` 在因果 Ridge 滚动合成下的 OOS 夏普与回撤净改善 ΔSharpe。
-- 多因子 A/B 对比 (`compare_factors`): 强制对齐 2~6 个因子的严格交集 OOS 日期区间，计算同台指标、两两截面 Rank 相关性热力图与目标因子对基准组的正交残差累积 IC 曲线。
+- 关 1 校验 OOS |ICIR|、年度方向一致性、截面换手率，以及与 accepted/active 库
+  （含公式、GP、DL）的两两截面 Rank 相关系数 max|ρ| < 0.60。
+  相关性由 Rust `factor_correlation_matrix` / `cross_correlation` 计算。
+- 关 2 (Spanning Test) 每日横截面对已有 active 因子库做多元 OLS 回归，
+  校验正交残差序列的 Residual RankICIR 与 t-stat。
+- 关 3 对比 `Base Active Pool` 与 `Base Active Pool + Candidate`
+  在因果 Ridge 滚动合成下的 OOS 夏普与回撤净改善。
+- 多因子 A/B 对比 (`compare_factors`) 强制对齐 2~6 个因子的 OOS 日期交集，
+  计算同台指标、两两截面 Rank 相关性热力图与目标因子对基准组的正交残差累积 IC 曲线。
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import math
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Protocol
+from zipfile import BadZipFile
 
 import factorlib_core
 import numpy as np
 
+from factorlib.core.errors import FactorLibError
 from factorlib.core.evaluate import _evaluate_factor_matrix_core
 from factorlib.core.panel import Panel
-from factorlib.core.probe import FactorDefinition, evaluate_factor_definition
+from factorlib.core.probe import (
+    FactorDefinition,
+    PostprocessSpec,
+    evaluate_factor_definition,
+    parse_postprocess_pipeline,
+)
 from factorlib.core.protocols import require_profile, resolve_panel_market
 from factorlib.core.registry import FactorRecord, FactorRegistry
 from factorlib.core.styles import _spearman_corr_1d
 
+logger = logging.getLogger(__name__)
+_EVALUATION_ERRORS = (
+    ValueError,
+    TypeError,
+    LookupError,
+    ArithmeticError,
+    RuntimeError,
+    SyntaxError,
+    NameError,
+    AttributeError,
+    ImportError,
+    OSError,
+    EOFError,
+    BadZipFile,
+    FactorLibError,
+)
 
-def _factor_record_to_definition(rec: FactorRecord, profile: Any | None = None) -> FactorDefinition:
+
+class _AuditProfile(Protocol):
+    @property
+    def name(self) -> str: ...
+
+    def default_postprocess(self) -> PostprocessSpec | None: ...
+
+
+def _factor_record_to_definition(
+    rec: FactorRecord, profile: _AuditProfile | None = None
+) -> FactorDefinition:
     """将 SQLite `FactorRecord` 还原为可求值与统一后处理的 `FactorDefinition`。"""
     if rec.definition_json:
         try:
             raw = json.loads(rec.definition_json)
-            if isinstance(raw, dict):
-                defn = FactorDefinition.from_dict(raw)
-                if not defn.materialization_path and rec.materialization_path:
-                    defn.materialization_path = rec.materialization_path
-                if not defn.recipe_id and rec.recipe_id:
-                    defn.recipe_id = rec.recipe_id
-                if not defn.postprocess and profile is not None:
-                    defn = FactorDefinition(
-                        name=defn.name,
-                        factor_type=defn.factor_type,
-                        expression=defn.expression,
-                        code=defn.code,
-                        postprocess=defn.postprocess,
-                        description=defn.description,
-                        market=defn.market or rec.market,
-                        recipe_id=defn.recipe_id or rec.recipe_id,
-                        materialization_path=defn.materialization_path or rec.materialization_path,
-                    )
-                return defn
-        except Exception:
-            pass
+            if not isinstance(raw, dict):
+                raise TypeError("definition_json 必须是 JSON 对象")
+            defn = FactorDefinition.from_dict(raw)
+        except (ValueError, TypeError, LookupError, OverflowError, FactorLibError):
+            logger.warning("因子 id=%s 定义解析失败，改用注册表字段", rec.id, exc_info=True)
+        else:
+            if not defn.materialization_path and rec.materialization_path:
+                defn.materialization_path = rec.materialization_path
+            if not defn.recipe_id and rec.recipe_id:
+                defn.recipe_id = rec.recipe_id
+            if not defn.postprocess and profile is not None:
+                defn = FactorDefinition(
+                    name=defn.name,
+                    factor_type=defn.factor_type,
+                    expression=defn.expression,
+                    code=defn.code,
+                    postprocess=defn.postprocess,
+                    description=defn.description,
+                    market=defn.market or rec.market,
+                    recipe_id=defn.recipe_id or rec.recipe_id,
+                    materialization_path=defn.materialization_path or rec.materialization_path,
+                )
+            return defn
 
     default_pp = profile.default_postprocess() if profile is not None else "standard"
     return FactorDefinition(
         name=rec.name or f"factor_{rec.id or 0}",
         factor_type=rec.factor_type or "expression",
         expression=rec.canon_expr if rec.factor_type == "expression" else "",
-        postprocess=default_pp,
+        postprocess=parse_postprocess_pipeline(default_pp),
         market=rec.market,
         recipe_id=rec.recipe_id,
         materialization_path=rec.materialization_path,
@@ -68,7 +109,7 @@ def _evaluate_record_matrix(
     rec: FactorRecord,
     panel: Panel,
     engine: Any,
-    profile: Any,
+    profile: _AuditProfile,
 ) -> tuple[np.ndarray, int]:
     """求值单条因子记录并返回 `(directed_matrix, sign)`。"""
     defn = _factor_record_to_definition(rec, profile=profile)
@@ -99,7 +140,10 @@ def _daily_cs_ols_residual_ic(
     min_names: int = 5,
     horizon: int = 5,
 ) -> dict[str, Any]:
-    """调用 Rust `calc_spanning_test` 对指定交易日执行 `target ~ 1 + X_bench` OLS 回归并计算正交残差 RankIC。"""
+    """调用 Rust `calc_spanning_test` 计算指定交易日的正交残差 RankIC。
+
+    每日按 `target ~ 1 + X_bench` 执行 OLS 回归。
+    """
     if len(row_indices) == 0:
         return {
             "n_days": 0,
@@ -229,7 +273,7 @@ def audit_candidates(
     factor_ids: Sequence[int],
     market: str = "",
     *,
-    profile: Any | None = None,
+    profile: _AuditProfile | None = None,
     horizon: int = 5,
     min_valid_icir: float = 0.25,
     max_turnover: float = 0.85,
@@ -270,10 +314,11 @@ def audit_candidates(
     for rec in lib_records:
         try:
             mat, _ = _evaluate_record_matrix(rec, panel, engine, profile)
-            lib_mats.append(mat)
-            lib_names.append(rec.name or rec.canon_expr[:24])
-        except Exception:
+        except _EVALUATION_ERRORS:
+            logger.warning("跳过求值失败的基线因子 id=%s (%s)", rec.id, rec.name, exc_info=True)
             continue
+        lib_mats.append(mat)
+        lib_names.append(rec.name or rec.canon_expr[:24])
 
     # 预先计算 Base Active Pool 消融基准夏普
     base_ablation = _quick_ridge_oos_sharpe(
@@ -300,7 +345,8 @@ def audit_candidates(
         fname = rec.name or f"factor_{rec.id}"
         try:
             cand_mat, _ = _evaluate_record_matrix(rec, panel, engine, profile)
-        except Exception as exc:
+        except _EVALUATION_ERRORS as exc:
+            logger.warning("候选因子 id=%s (%s) 求值失败", fid, fname, exc_info=True)
             results.append(
                 {
                     "factor_id": int(fid),
@@ -450,7 +496,7 @@ def audit_candidates(
                 rcp = registry.get_recipe(rec.recipe_id)
                 if rcp is not None and rcp.feature_set_id is not None:
                     fs_tag = f"fs_{rcp.feature_set_id}"
-                elif rcp is not None:
+                elif rcp is not None and rcp.content_hash is not None:
                     fs_tag = f"h_{rcp.content_hash[:8]}"
             family_key = f"dl_alpha:{fs_tag}"
 
@@ -513,7 +559,7 @@ def compare_factors(
     factor_ids: Sequence[int],
     market: str = "",
     *,
-    profile: Any | None = None,
+    profile: _AuditProfile | None = None,
     horizon: int = 5,
     min_names: int = 5,
     n_quantiles: int = 5,

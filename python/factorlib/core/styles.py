@@ -146,7 +146,7 @@ def _normalize_style_matrix(raw: np.ndarray, mask: np.ndarray | None = None) -> 
 def _causal_rolling_mean_allow_partial(x: np.ndarray, window: int) -> np.ndarray:
     """严格因果的滚动均值：若有效长度达到 window 则采用标准 ts_mean，对前段样本做因果累积均值兜底。"""
     T, N = x.shape
-    if T >= window and N > 200:
+    if window <= T and N > 200:
         # 大截面矩阵优先调用 Rust 向量化单次扫描，并对前 window-1 行补充因果累积均值
         f_x = np.asfortranarray(x, dtype=np.float64)
         mask_all = np.ones((T, N), dtype=bool, order="F")
@@ -180,7 +180,7 @@ def _causal_pct_change_allow_short(close: np.ndarray, window: int) -> np.ndarray
             curr = close[t, :]
             ok = np.isfinite(curr) & np.isfinite(prev) & (np.abs(prev) > 1e-12)
             out[t, ok] = curr[ok] / prev[ok] - 1.0
-        if T > window:
+        if window < T:
             prev_m = close[:-window, :]
             curr_m = close[window:, :]
             ok_m = np.isfinite(curr_m) & np.isfinite(prev_m) & (np.abs(prev_m) > 1e-12)
@@ -234,8 +234,8 @@ def compute_style_exposures(
         # 按因子值升序切分 n_quantiles 组 (G1 最小, G{n_quantiles} 最大即多头组)
         order = valid_idx[np.argsort(f_row[valid_idx], kind="mergesort")]
         for q in range(n_quantiles):
-            start_i = int(round(q * m / n_quantiles))
-            end_i = int(round((q + 1) * m / n_quantiles))
+            start_i = round(q * m / n_quantiles)
+            end_i = round((q + 1) * m / n_quantiles)
             g_idx = order[start_i:end_i]
             if len(g_idx) == 0:
                 continue

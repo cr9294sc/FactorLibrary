@@ -240,7 +240,7 @@ def run_futures_backtest_pipeline(
         roll_cost=raw_res["roll_cost"],
         turnover=raw_res["turnover"],
         positions=raw_res["positions"],
-        metrics=raw_res["metrics"],
+        metrics=dict(raw_res["metrics"]),
         extras=extras,
     )
 

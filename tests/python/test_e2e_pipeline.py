@@ -49,9 +49,12 @@ def test_e2e_pipeline_single_factor_flow(panel_dir: Path, tmp_path: Path) -> Non
     equity_csv = out_dir / "equity.csv"
     pipeline_summary = out_dir / "pipeline_summary.json"
 
-    assert report_html.exists() and report_html.stat().st_size > 1000
-    assert summary_json.exists() and summary_json.stat().st_size > 50
-    assert equity_csv.exists() and equity_csv.stat().st_size > 100
+    assert report_html.exists()
+    assert report_html.stat().st_size > 1000
+    assert summary_json.exists()
+    assert summary_json.stat().st_size > 50
+    assert equity_csv.exists()
+    assert equity_csv.stat().st_size > 100
     assert pipeline_summary.exists()
 
     # 2. 验证指标合理性

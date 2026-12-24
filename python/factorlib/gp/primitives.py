@@ -12,7 +12,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
 
 import factorlib_core
 
@@ -152,7 +151,7 @@ def load_core_operators(include_group_ops: bool = False) -> tuple[OperatorPrimit
     1. 默认剔除 `group_binary`（板块分组算子需额外分组矩阵终端，由后处理链注入）；
     2. 剔除 `GP_EXCLUDED_OPERATORS` 中语义不适合作为 GP 原语的算子。
     """
-    raw_specs: list[dict[str, Any]] = factorlib_core.list_operators()
+    raw_specs = factorlib_core.list_operators()
     ops: list[OperatorPrimitive] = []
     for sp in raw_specs:
         cat = str(sp["category"])

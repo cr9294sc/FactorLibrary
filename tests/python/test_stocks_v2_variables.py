@@ -20,7 +20,12 @@ import polars as pl
 import pytest
 from factorlib.core.catalog import FactorCatalog
 from factorlib.core.panel import Panel
-from factorlib.core.probe import FactorDefinition, evaluate_factor_definition, probe_factor
+from factorlib.core.probe import (
+    FactorDefinition,
+    evaluate_factor_definition,
+    parse_postprocess_pipeline,
+    probe_factor,
+)
 from factorlib.core.variable_aliases import (
     RQ_VARIABLE_ALIASES,
     UNMAPPED_MCP_VARIABLES,
@@ -61,7 +66,7 @@ def _write_parquet(path: Path, df: pl.DataFrame) -> None:
     df.write_parquet(path)
 
 
-@pytest.fixture()
+@pytest.fixture
 def synthetic_raw_dir(tmp_path: Path) -> Path:
     """构造含 bar_1d / daily_basic / trade_status / benchmark 的最小合成原始库。"""
     raw = tmp_path / "raw"
@@ -371,7 +376,7 @@ def test_probe_and_evaluate_resolve_aliases() -> None:
         name="alias_probe",
         factor_type="expression",
         expression="neg(ts_std(daily_derived_returns_c2c_1d, 5))",
-        postprocess=["baseUniMask", "trdMask", "zScore"],
+        postprocess=parse_postprocess_pipeline(["baseUniMask", "trdMask", "zScore"]),
     )
     rep = probe_factor(defn, panel=panel)
     assert rep["status"] == "ok", rep["errors"]
@@ -409,4 +414,5 @@ def test_catalog_exposes_alias_entries_for_panel() -> None:
     alias_names = {v["name"] for v in cat.variables if v.get("category") == "factorlab_alias"}
     assert "daily_derived_returns_c2c_1d" in alias_names
     hit = cat.get_entry("daily_derived_returns_c2c_1d", catalog="variables")
-    assert hit is not None and hit["resolves_to"] == "c2c_ret"
+    assert hit is not None
+    assert hit["resolves_to"] == "c2c_ret"

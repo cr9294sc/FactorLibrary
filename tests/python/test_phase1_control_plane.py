@@ -28,7 +28,12 @@ from factorlib.core.extensions import (
     save_extension_pack,
 )
 from factorlib.core.panel import Panel
-from factorlib.core.probe import FactorDefinition, evaluate_factor_definition, probe_factor
+from factorlib.core.probe import (
+    FactorDefinition,
+    evaluate_factor_definition,
+    parse_postprocess_pipeline,
+    probe_factor,
+)
 from factorlib.core.registry import (
     SCHEMA_VERSION,
     ExperimentRunRecord,
@@ -250,12 +255,15 @@ def test_sqlite_wal_market_isolation_and_legacy_migration(legacy_db: Path, tmp_p
 def test_migrated_registry_reopen(legacy_db: Path) -> None:
     reg = FactorRegistry(legacy_db)
     factor = reg.get_factor_by_hash("hash_shared_mom20")
-    assert factor is not None and factor.id is not None
+    assert factor is not None
+    assert factor.id is not None
     first = reg.lock_factor_version(factor.id, probe_report={"ok": True})
-    assert isinstance(first, FactorVersionRecord) and first.version == 1
+    assert isinstance(first, FactorVersionRecord)
+    assert first.version == 1
     fs_id = reg.save_feature_set(FeatureSetRecord(name="legacy", aux_factor_ids=[factor.id]))
     recipe = reg.create_recipe(feature_set_id=fs_id)
-    assert isinstance(recipe, ResearchRecipeRecord) and recipe.recipe_id
+    assert isinstance(recipe, ResearchRecipeRecord)
+    assert recipe.recipe_id
     reg.update_run_heartbeat("legacy_run", progress={"step": 2}, log_tail="running")
 
     reopened = FactorRegistry(legacy_db)
@@ -270,12 +278,18 @@ def test_migrated_registry_reopen(legacy_db: Path) -> None:
     assert reopened.get_recipe(recipe.recipe_id) == recipe
     assert reopened.create_recipe(feature_set_id=fs_id) == recipe
     run = reopened.get_run("legacy_run")
-    assert run is not None and run.market == "futures" and run.n_evaluated == 7
-    assert run.heartbeat_at and run.log_tail == "running"
-    assert run.progress_json and json.loads(run.progress_json) == {"step": 2}
+    assert run is not None
+    assert run.market == "futures"
+    assert run.n_evaluated == 7
+    assert run.heartbeat_at
+    assert run.log_tail == "running"
+    assert run.progress_json
+    assert json.loads(run.progress_json) == {"step": 2}
     reopened.finish_run("legacy_run")
     completed = reg.get_run("legacy_run")
-    assert completed is not None and completed.status == "completed" and completed.finished_at
+    assert completed is not None
+    assert completed.status == "completed"
+    assert completed.finished_at
 
 
 def test_failed_factor_rebuild_rolls_back(legacy_db: Path) -> None:
@@ -319,7 +333,8 @@ def test_feature_set_and_immutable_research_recipe(tmp_path: Path) -> None:
         seed=99,
         name="exp_gp_v1",
     )
-    assert recipe.recipe_id is not None and recipe.recipe_id.startswith("rcp_")
+    assert recipe.recipe_id is not None
+    assert recipe.recipe_id.startswith("rcp_")
     assert recipe.feature_set["base_fields"] == ["close", "volume", "ry_ann"]
     assert recipe.extensions == ["micro_fut_1m@v1"]
 
@@ -351,12 +366,11 @@ def test_feature_set_and_immutable_research_recipe(tmp_path: Path) -> None:
     assert dup_recipe.recipe_id == recipe.recipe_id
 
     # SQLite 触发器拒绝直接 UPDATE research_recipe
-    with pytest.raises(sqlite3.DatabaseError, match="immutable"):
-        with reg._get_connection() as conn:
-            conn.execute(
-                "UPDATE research_recipe SET target_label = 'y_10' WHERE recipe_id = ?",
-                (recipe.recipe_id,),
-            )
+    with pytest.raises(sqlite3.DatabaseError, match="immutable"), reg._get_connection() as conn:
+        conn.execute(
+            "UPDATE research_recipe SET target_label = 'y_10' WHERE recipe_id = ?",
+            (recipe.recipe_id,),
+        )
 
 
 def test_dl_alpha_contract_probe_postprocess_and_ml_pipeline(tmp_path: Path) -> None:
@@ -373,7 +387,7 @@ def test_dl_alpha_contract_probe_postprocess_and_ml_pipeline(tmp_path: Path) -> 
         name="gru_futures_v1",
         market="futures",
         matrix=raw_oos,
-        dates=panel.dates,
+        dates=list(panel.dates),
         symbols=panel.symbols,
         recipe_id="rcp_dl_demo_01",
         run_id="dl_run_01",
@@ -401,7 +415,7 @@ def test_dl_alpha_contract_probe_postprocess_and_ml_pipeline(tmp_path: Path) -> 
         market="futures",
         recipe_id="rcp_dl_demo_01",
         materialization_path=rec.materialization_path,
-        postprocess="standard",
+        postprocess=parse_postprocess_pipeline("standard"),
     )
     rep = probe_factor(defn, panel=panel)
     assert rep["status"] == "ok"
@@ -613,6 +627,7 @@ def test_run_gp_and_run_ml_with_recipe_id(tmp_path: Path) -> None:
     )
 
     # 1. 执行 run_gp --recipe <id>
+    assert gp_recipe.recipe_id is not None
     gp_args = train.parse_gp_args(
         [
             "--recipe",
@@ -664,6 +679,7 @@ def test_run_gp_and_run_ml_with_recipe_id(tmp_path: Path) -> None:
         },
         seed=7,
     )
+    assert ml_recipe.recipe_id is not None
     ml_args = train.parse_ml_args(
         [
             "--recipe",
@@ -753,6 +769,7 @@ def test_run_gp_stocks_recipe_isolation(tmp_path: Path) -> None:
         seed=11,
     )
 
+    assert stk_recipe.recipe_id is not None
     gp_args = train.parse_gp_args(
         [
             "--recipe",

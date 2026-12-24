@@ -1,11 +1,13 @@
 """因子双模态定义、静态探针 (probe_factor) 与声明式后处理执行管线 (core/probe.py)。
 
-对标 FactorLab MCP 架构的 Stage 2 (Authoring)、Stage 3 (Static Probe) 与 Stage 4 (Materialization Compute)：
-- 支持 `expression` (Rust DSL 向量化表达式) 与 `code` (Python `def compute(context):` 因果沙箱) 双模态编写；
-- 支持 12 个 C++ 级语义的声明式后处理算子链 (`baseUniMask`, `trdMask`, `dropNewStock`, `MAD`, `winsor`,
+对标 FactorLab MCP 的 Stage 2 (Authoring)、Stage 3 (Static Probe)
+与 Stage 4 (Materialization Compute)。
+- 支持 `expression` (Rust DSL 向量化表达式) 与 `code` (Python `def compute(context):` 因果沙箱)。
+- 支持 12 个声明式后处理算子 (`baseUniMask`, `trdMask`, `dropNewStock`, `MAD`, `winsor`,
   `indNeut`, `riskNeut`, `riskNeutMulti`, `zScore`, `rank`, `decay`, `emadecay`)；
 - 静态探针 `probe_factor()` 在不运行全量回测的前提下，静态提取显式与隐式依赖、校验无未来函数、
-  推导 4 级预热回看窗口 (`expression_lookback`, `postprocess_lookback`, `total_required_lookback`, `warmup_bars`)，
+  推导 4 级预热回看窗口 (`expression_lookback`, `postprocess_lookback`,
+  `total_required_lookback`, `warmup_bars`)，
   并精确复现隐式依赖在时序平滑算子 (`decay`/`emadecay`) 下的窗口放大效应。
 """
 
@@ -23,6 +25,7 @@ import factorlib_core
 import numpy as np
 
 from factorlib.core.catalog import POSTPROCESS_SPECS, RECOMMENDED_POSTPROCESS_PRESETS
+from factorlib.core.errors import FactorLibError
 from factorlib.core.panel import Panel, compute_limit_mask
 from factorlib.core.protocols import require_profile
 from factorlib.core.styles import STYLE_DEFINITIONS, STYLE_NAMES
@@ -170,7 +173,7 @@ def parse_postprocess_pipeline(
 
 @dataclass
 class FactorDefinition:
-    """统一因子定义模型（支持 DSL 表达式、Python `compute(context)` 与 `dl_alpha` 物化因子 + 声明式后处理管线）。"""
+    """统一定义 DSL 表达式、Python `compute(context)`、`dl_alpha` 物化因子及其后处理管线。"""
 
     name: str = "unnamed_factor"
     factor_type: str = "expression"  # "expression" | "code" | "dl_alpha"
@@ -253,15 +256,30 @@ class FactorDefinition:
 # ==============================================================================
 
 
+_PROBE_ERRORS = (
+    SyntaxError,
+    NameError,
+    AttributeError,
+    TypeError,
+    ValueError,
+    LookupError,
+    ArithmeticError,
+    RuntimeError,
+    ImportError,
+    OSError,
+    FactorLibError,
+)
+
+
 def _extract_python_code_dependencies(code: str) -> tuple[list[tuple[str, int]], list[str]]:
-    """通过 Python AST 静态扫描 `def compute(context):` 中的 `context.history(field, window)` 调用与安全性。"""
+    """通过 AST 检查 `compute(context)` 的安全性与 `context.history(field, window)` 调用。"""
     errors: list[str] = []
     field_windows: dict[str, int] = {}
 
     try:
         tree = py_ast.parse(code)
     except SyntaxError as exc:
-        return [], [f"Python 语法错误 (line {exc.lineno}): {exc.msg}"]
+        return [], [f"Python 语法错误 (line {exc.lineno}): {type(exc).__name__}: {exc.msg}"]
 
     forbidden_io_attrs = {
         "load",
@@ -297,26 +315,33 @@ def _extract_python_code_dependencies(code: str) -> tuple[list[tuple[str, int]],
                 errors.append(f"因子沙箱禁止访问文件或内存 I/O 接口: {node.attr!r}")
         if isinstance(node, py_ast.Name) and node.id.startswith("__"):
             errors.append(f"因子沙箱禁止引用双下划线内置名称: {node.id!r}")
-        if isinstance(node, py_ast.Call) and isinstance(node.func, py_ast.Attribute):
-            if node.func.attr == "history" and len(node.args) >= 1:
-                arg0 = node.args[0]
-                f_name = (
-                    arg0.value
-                    if isinstance(arg0, py_ast.Constant) and isinstance(arg0.value, str)
-                    else None
-                )
-                win = 1
-                if len(node.args) >= 2:
-                    arg1 = node.args[1]
-                    if isinstance(arg1, py_ast.Constant) and isinstance(arg1.value, (int, float)):
-                        win = int(arg1.value)
-                for kw in node.keywords:
-                    if kw.arg == "window" and isinstance(kw.value, py_ast.Constant):
-                        win = int(kw.value.value)
-                if win <= 0:
-                    errors.append(f"context.history 窗口参数必须 > 0, 收到: {win}")
-                if f_name:
-                    field_windows[f_name] = max(field_windows.get(f_name, 0), max(1, win))
+        if (
+            isinstance(node, py_ast.Call)
+            and isinstance(node.func, py_ast.Attribute)
+            and node.func.attr == "history"
+            and len(node.args) >= 1
+        ):
+            arg0 = node.args[0]
+            f_name = (
+                arg0.value
+                if isinstance(arg0, py_ast.Constant) and isinstance(arg0.value, str)
+                else None
+            )
+            win = 1
+            if len(node.args) >= 2:
+                arg1 = node.args[1]
+                if isinstance(arg1, py_ast.Constant) and isinstance(arg1.value, (int, float)):
+                    win = int(arg1.value)
+            for kw in node.keywords:
+                if kw.arg == "window" and isinstance(kw.value, py_ast.Constant):
+                    value = kw.value.value
+                    if not isinstance(value, (int, float, str, bytes)):
+                        raise TypeError(f"invalid window constant: {value!r}")
+                    win = int(value)
+            if win <= 0:
+                errors.append(f"context.history 窗口参数必须 > 0, 收到: {win}")
+            if f_name:
+                field_windows[f_name] = max(field_windows.get(f_name, 0), max(1, win))
 
     if not has_compute:
         errors.append("Python 因子代码必须定义入口函数 `def compute(context):`")
@@ -413,7 +438,7 @@ def probe_factor(
         else:
             try:
                 v_info = factorlib_core.check_expr(defn.expression, sorted(known_fields))
-                if not v_info.get("valid", True):
+                if v_info["valid"] is False:
                     errors.append(str(v_info.get("error", "DSL 表达式静态检查未通过")))
                 else:
                     base_canon_expr = str(v_info["canon_expr"])
@@ -427,10 +452,13 @@ def probe_factor(
                     fw_items = fw_raw.items() if isinstance(fw_raw, dict) else fw_raw
                     for f_name, f_win in sorted(fw_items):
                         explicit_vars.append({"name": str(f_name), "window": int(f_win)})
-            except Exception as exc:
-                errors.append(str(exc))
+            except _PROBE_ERRORS as exc:
+                errors.append(f"{type(exc).__name__}: {exc}")
     elif defn.factor_type == "code":
-        fw_list, code_errs = _extract_python_code_dependencies(defn.code)
+        try:
+            fw_list, code_errs = _extract_python_code_dependencies(defn.code)
+        except _PROBE_ERRORS as exc:
+            fw_list, code_errs = [], [f"{type(exc).__name__}: {exc}"]
         errors.extend(code_errs)
         for f_name, f_win in fw_list:
             if f_name not in known_fields:
@@ -606,15 +634,16 @@ class PythonFactorContext:
     """严格因果的 Python 自定义因子运行时上下文 (`def compute(context):`)。
 
     在每个交易日截面步 `t` 上，`context.history(field, window)` 仅能读取 `[max(0, t-window+1) .. t]`
-    的历史切片（不足 `window` 行时顶部填充 NaN 保持 `(window, N)` 形状），从物理内存视图上彻底阻断未来数据访问。
+    的历史切片。不足 `window` 行时顶部填充 NaN，保持 `(window, N)` 形状，
+    从物理内存视图上阻断未来数据访问。
     """
 
-    __slots__ = ("_dates", "_symbols", "_t", "_n_symbols", "_history_fn")
+    __slots__ = ("_dates", "_history_fn", "_n_symbols", "_symbols", "_t")
 
     def __init__(
         self,
         fields: dict[str, np.ndarray],
-        dates: Sequence[Any],
+        dates: Sequence[Any] | np.ndarray,
         symbols: Sequence[str],
         current_t: int,
     ) -> None:
@@ -663,7 +692,7 @@ class PythonFactorContext:
         return list(self._symbols)
 
     def history(self, field_name: str, window: int = 1) -> np.ndarray:
-        """获取截至当前交易日 t 的过去 `window` 日面板切片，返回形状固定为 `(window, N)` 的只读数组。"""
+        """返回截至交易日 t 的 `window` 日历史切片，形状为 `(window, N)`，只读。"""
         return self._history_fn(field_name, window)
 
 
@@ -725,7 +754,8 @@ def _execute_python_factor(code: str, panel: Panel) -> np.ndarray:
             arr = arr[0]
         if arr.shape != (N,):
             raise ValueError(
-                f"`compute(context)` 在 t={t} 必须返回长度为 N={N} 的一维截面向量，实际形状: {arr.shape}"
+                f"`compute(context)` 在 t={t} 必须返回长度为 N={N} 的一维截面向量，"
+                f"实际形状: {arr.shape}"
             )
         out[t, :] = arr
 
@@ -779,7 +809,7 @@ def _resolve_implicit_field(
     ):
         if styles_cache is None:
             styles_cache = require_profile(profile).style_factors(panel)
-        if field_name in styles_cache:
+        if styles_cache is not None and field_name in styles_cache:
             return np.asfortranarray(styles_cache[field_name], dtype=np.float64), styles_cache
 
     raise KeyError(f"无法解析后处理依赖字段或风格因子: {field_name!r}")

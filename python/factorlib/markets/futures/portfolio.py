@@ -7,7 +7,10 @@
 
 from __future__ import annotations
 
+import logging
 import warnings
+from collections.abc import Sequence
+from typing import SupportsIndex
 
 import numpy as np
 from sklearn.covariance import LedoitWolf
@@ -19,10 +22,20 @@ from factorlib.core.portfolio import (
 )
 from factorlib.markets.futures.config import PortfolioConfig
 
+logger = logging.getLogger(__name__)
+_COVARIANCE_ERRORS = (
+    ValueError,
+    KeyError,
+    TypeError,
+    ArithmeticError,
+    np.linalg.LinAlgError,
+    RuntimeError,
+)
+
 
 def _estimate_shrinkage_covariance(
     returns_sub: np.ndarray,
-    active_indices: list[int],
+    active_indices: Sequence[SupportsIndex],
     fallback_vols: np.ndarray,
 ) -> np.ndarray:
     """使用 Ledoit-Wolf 估计收益率收缩协方差矩阵 (年化)。"""
@@ -54,8 +67,10 @@ def _estimate_shrinkage_covariance(
                 if min_eig < 1e-8:
                     cov += (1e-8 - min_eig) * np.eye(k)
                 return cov
-        except Exception:
-            pass
+        except _COVARIANCE_ERRORS:
+            logger.warning(
+                "Ledoit-Wolf 估计失败，改用样本协方差，窗口=%d，品种数=%d", w_len, k, exc_info=True
+            )
 
     try:
         sample_cov = np.cov(clean_r, rowvar=False) * 252.0
@@ -63,9 +78,11 @@ def _estimate_shrinkage_covariance(
             sample_cov = np.array([[float(sample_cov)]])
         diag = np.diag(np.diag(sample_cov))
         cov = 0.8 * sample_cov + 0.2 * diag
-        cov = 0.5 * (cov + cov.T)
-        return cov
-    except Exception:
+        return 0.5 * (cov + cov.T)
+    except _COVARIANCE_ERRORS:
+        logger.warning(
+            "样本协方差估计失败，改用对角矩阵，窗口=%d，品种数=%d", w_len, k, exc_info=True
+        )
         diag_vals = np.maximum(fallback_vols * fallback_vols, 1e-6)
         return np.diag(diag_vals)
 

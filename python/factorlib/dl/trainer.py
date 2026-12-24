@@ -318,6 +318,7 @@ def _train_single_fold(
                 loss_mask_t = torch.from_numpy(prepared.loss_mask[day_b]).to(device)
 
                 prev_pred_t: torch.Tensor | None = None
+                both: np.ndarray | None = None
                 if cfg.turnover_weight > 0.0:
                     prev_days = np.maximum(day_b - 1, 0)
                     prev_signal = prepared.signal_mask[prev_days] & (day_b[:, None] > 0)
@@ -345,7 +346,7 @@ def _train_single_fold(
                     valid_mask=signal_t,
                 )
                 loss, _ = loss_fn(pred_t, y_t, loss_mask_t)
-                if prev_pred_t is not None:
+                if prev_pred_t is not None and both is not None:
                     both_t = torch.from_numpy(both).to(device)
                     diff = pred_t[both_t] - prev_pred_t[both_t]
                     loss = loss + cfg.turnover_weight * (diff * diff).mean()

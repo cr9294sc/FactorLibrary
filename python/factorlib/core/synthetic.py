@@ -127,7 +127,7 @@ def create_synthetic_futures_panel(n_days: int = 120, seed: int = 42) -> Panel:
     labels: dict[str, np.ndarray] = {}
     for h in (1, 3, 5, 10, 20):
         yh = np.full((T, N), np.nan, dtype=np.float64, order="F")
-        if T > h + 1:
+        if h + 1 < T:
             yh[: -(h + 1), :] = exec_vwap[1 + h :, :] / exec_vwap[1:-h, :] - 1.0
         labels[f"y_{h}"] = yh
     labels["r_exec_next"] = labels["y_1"].copy(order="F")
@@ -289,7 +289,7 @@ def create_synthetic_stocks_panel(
     labels: dict[str, np.ndarray] = {}
     for h in (1, 2, 5, 10):
         yh = np.full((T, N), np.nan, dtype=np.float64, order="F")
-        if T > h + 1:
+        if h + 1 < T:
             yh[: -(h + 1), :] = open_p[1 + h :, :] / np.maximum(open_p[1:-h, :], 1e-6) - 1.0
         labels[f"y_{h}"] = yh
     labels["r_exec_next"] = labels["y_1"].copy(order="F")

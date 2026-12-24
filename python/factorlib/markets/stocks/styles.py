@@ -117,7 +117,7 @@ def compute_stocks_styles(panel: Panel) -> dict[str, np.ndarray]:
     # 2. VOLATILITY: c2c_ret 或 close_hfq 日收益 20 日标准差
     vol_win = min(20, max(2, T))
     if "c2c_ret" in fields:
-        if T >= vol_win and N > 200:
+        if vol_win <= T and N > 200:
             raw_vol = np.asarray(
                 panel.to_rust_engine().eval(f"ts_std(c2c_ret, {vol_win})"), dtype=np.float64
             )

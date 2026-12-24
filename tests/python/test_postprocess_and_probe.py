@@ -327,7 +327,9 @@ def test_dual_mode_and_postprocess_perturbation_zero_lookahead():
         name="pert_expr",
         factor_type="expression",
         expression="pct_change(close, 5) - ts_mean(rv, 5)",
-        postprocess="baseUniMask,trdMask,MAD:3.0,indNeut,riskNeutMulti:SIZE+VOLATILITY,zScore,emadecay:3",
+        postprocess=parse_postprocess_pipeline(
+            "baseUniMask,trdMask,MAD:3.0,indNeut,riskNeutMulti:SIZE+VOLATILITY,zScore,emadecay:3"
+        ),
     )
     mat_orig_e, _ = evaluate_factor_definition(expr_def, panel_orig, profile=get_profile("futures"))
     mat_pert_e, _ = evaluate_factor_definition(expr_def, panel_pert, profile=get_profile("futures"))
@@ -350,7 +352,9 @@ def compute(context):
     v_norm = v[-1] / np.nanmean(v, axis=0)
     return ret * v_norm
 """,
-        postprocess="baseUniMask,trdMask,winsor:0.05,indNeut,riskNeut:CARRY,rank,decay:3",
+        postprocess=parse_postprocess_pipeline(
+            "baseUniMask,trdMask,winsor:0.05,indNeut,riskNeut:CARRY,rank,decay:3"
+        ),
     )
     mat_orig_p, _ = evaluate_factor_definition(py_def, panel_orig, profile=get_profile("futures"))
     mat_pert_p, _ = evaluate_factor_definition(py_def, panel_pert, profile=get_profile("futures"))
@@ -371,7 +375,7 @@ def test_end_to_end_run_factor_workflow_and_versioning(tmp_path: Path):
         name="carry_mom_combo",
         factor_type="expression",
         expression="ry_ann + pct_change(close, 5)",
-        postprocess="standard",
+        postprocess=parse_postprocess_pipeline("standard"),
         description="期限结构展期叠加短期动量并做标准截面后处理",
     )
 

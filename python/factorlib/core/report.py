@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,9 @@ import numpy as np
 
 from factorlib.core.backtest import BacktestResult
 from factorlib.core.evaluate import calc_active_performance_metrics
+from factorlib.core.io import write_text_atomic
+
+_logger = logging.getLogger(__name__)
 
 
 def summary_dict(
@@ -109,6 +113,7 @@ def _build_monthly_table(dates: np.ndarray, returns: np.ndarray) -> str:
             year = int(d_s[:4])
             month = int(d_s[4:6])
         except ValueError:
+            _logger.warning("月度收益表跳过无效日期 %r", d_str)
             continue
         months = monthly_map.setdefault(year, {})
         months[month] = (1.0 + months.get(month, 0.0)) * (1.0 + r) - 1.0
@@ -209,7 +214,7 @@ def _build_svg_equity_chart(equity: np.ndarray, dates: np.ndarray) -> str:
     d_start = str(dates[0])
     d_end = str(dates[-1])
 
-    svg = f"""
+    return f"""
     <svg viewBox="0 0 {width} {total_h}" class="chart-svg" xmlns="http://www.w3.org/2000/svg">
       <defs>
         <linearGradient id="eqGrad" x1="0" y1="0" x2="0" y2="1">
@@ -223,28 +228,35 @@ def _build_svg_equity_chart(equity: np.ndarray, dates: np.ndarray) -> str:
       </defs>
 
       <!-- 净值图背景网格 -->
-      <rect x="{padding_left}" y="10" width="{plot_w}" height="{height_eq - 20}" fill="#fdfdfd" stroke="#e9ecef" stroke-width="1"/>
-      <line x1="{padding_left}" y1="{height_eq / 2}" x2="{padding_left + plot_w}" y2="{height_eq / 2}" stroke="#f1f3f5" stroke-dasharray="4"/>
+      <rect x="{padding_left}" y="10" width="{plot_w}" height="{height_eq - 20}"
+        fill="#fdfdfd" stroke="#e9ecef" stroke-width="1"/>
+      <line x1="{padding_left}" y1="{height_eq / 2}" x2="{padding_left + plot_w}"
+        y2="{height_eq / 2}" stroke="#f1f3f5" stroke-dasharray="4"/>
       <text x="15" y="25" fill="#495057" font-size="11" font-weight="bold">净值 {max_eq:.2f}</text>
-      <text x="15" y="{height_eq - 15}" fill="#495057" font-size="11" font-weight="bold">净值 {min_eq:.2f}</text>
+      <text x="15" y="{height_eq - 15}" fill="#495057"
+        font-size="11" font-weight="bold">净值 {min_eq:.2f}</text>
 
       <!-- 净值折线 -->
-      <polyline fill="none" stroke="#0066cc" stroke-width="2" points="{poly_eq}" stroke-linejoin="round" stroke-linecap="round"/>
+      <polyline fill="none" stroke="#0066cc" stroke-width="2"
+        points="{poly_eq}" stroke-linejoin="round" stroke-linecap="round"/>
 
       <!-- 回撤图背景网格 -->
-      <rect x="{padding_left}" y="{height_eq + 20}" width="{plot_w}" height="{height_dd}" fill="#fff9f9" stroke="#f5c2c7" stroke-width="1"/>
-      <text x="15" y="{height_eq + 35}" fill="#842029" font-size="11" font-weight="bold">回撤 0%</text>
-      <text x="15" y="{height_eq + height_dd + 15}" fill="#842029" font-size="11" font-weight="bold">最大 {min_dd * 100:.1f}%</text>
+      <rect x="{padding_left}" y="{height_eq + 20}" width="{plot_w}" height="{height_dd}"
+        fill="#fff9f9" stroke="#f5c2c7" stroke-width="1"/>
+      <text x="15" y="{height_eq + 35}" fill="#842029"
+        font-size="11" font-weight="bold">回撤 0%</text>
+      <text x="15" y="{height_eq + height_dd + 15}" fill="#842029"
+        font-size="11" font-weight="bold">最大 {min_dd * 100:.1f}%</text>
 
       <!-- 回撤区域 -->
       <polygon fill="url(#ddGrad)" stroke="#dc3545" stroke-width="1.5" points="{poly_dd}"/>
 
       <!-- 时间刻度 -->
       <text x="{padding_left}" y="{total_h - 10}" fill="#6c757d" font-size="11">{d_start}</text>
-      <text x="{padding_left + plot_w - 70}" y="{total_h - 10}" fill="#6c757d" font-size="11">{d_end}</text>
+      <text x="{padding_left + plot_w - 70}" y="{total_h - 10}" fill="#6c757d"
+        font-size="11">{d_end}</text>
     </svg>
     """
-    return svg
 
 
 def _infer_report_market(result: BacktestResult, market: str = "auto") -> str:
@@ -301,7 +313,10 @@ def _build_cost_waterfall_html(result: BacktestResult, *, market: str = "futures
             <td>{slippage / max(gross_pnl, 1.0) * 100:.2f}%</td>
             <td>依据最小变动价位 tick_size 与设定滑点 bps 测算的撮合冲击</td>
           </tr>"""
-        card_desc = "综合交易费率、印花税与滑点占毛收益的耗散比重。低于 20% 表明组合具备良好的容量与换手控制能力。"
+        card_desc = (
+            "综合交易费率、印花税与滑点占毛收益的耗散比重。"
+            "低于 20% 表明组合具备良好的容量与换手控制能力。"
+        )
     else:
         cost_rows_html = f"""
           <tr class="wf-cost">
@@ -322,8 +337,12 @@ def _build_cost_waterfall_html(result: BacktestResult, *, market: str = "futures
             <td>{roll_cost / max(gross_pnl, 1.0) * 100:.2f}%</td>
             <td>主力换月平旧开新独立发生的手续费与滑点</td>
           </tr>"""
-        card_desc = "综合手续费与滑点占毛收益的耗散比重。低于 20% 表明因子具备极佳的容量与抗摩擦抗衰减能力。"
+        card_desc = (
+            "综合手续费与滑点占毛收益的耗散比重。"
+            "低于 20% 表明因子具备极佳的容量与抗摩擦抗衰减能力。"
+        )
 
+    badge = "badge-danger" if cost_drag > 30 else "badge-success"
     return f"""
     <div class="waterfall-container">
       <table class="waterfall-table">
@@ -352,7 +371,8 @@ def _build_cost_waterfall_html(result: BacktestResult, *, market: str = "futures
         </tbody>
       </table>
       <div class="friction-card">
-        <p><b>摩擦磨损损耗率 (Cost Drag)</b>: <span class="badge {"badge-danger" if cost_drag > 30 else "badge-success"}">{cost_drag:.2f}%</span></p>
+        <p><b>摩擦磨损损耗率 (Cost Drag)</b>:
+          <span class="badge {badge}">{cost_drag:.2f}%</span></p>
         <p class="desc">{card_desc}</p>
       </div>
     </div>
@@ -407,7 +427,8 @@ def _build_svg_quantile_nav_chart(
             pts.append(f"{x:.1f},{y:.1f}")
         stroke_w = "2.4" if idx in (0, len(sorted_keys) - 1) else "1.5"
         lines_svg.append(
-            f'<polyline fill="none" stroke="{color}" stroke-width="{stroke_w}" points="{" ".join(pts)}"/>'
+            f'<polyline fill="none" stroke="{color}" stroke-width="{stroke_w}" '
+            f'points="{" ".join(pts)}"/>'
         )
         lx = pad_l + idx * 95
         end_v = float(vals[-1]) if vals else 1.0
@@ -425,12 +446,15 @@ def _build_svg_quantile_nav_chart(
             y = pad_t + (1.0 - (val_f - min_v) / span) * plot_h
             pts_b.append(f"{x:.1f},{y:.1f}")
         lines_svg.append(
-            f'<polyline fill="none" stroke="#64748b" stroke-width="1.6" stroke-dasharray="4,3" points="{" ".join(pts_b)}"/>'
+            '<polyline fill="none" stroke="#64748b" stroke-width="1.6" '
+            f'stroke-dasharray="4,3" points="{" ".join(pts_b)}"/>'
         )
         lx = pad_l + len(sorted_keys) * 95
         legends_svg.append(
-            f'<line x1="{lx}" y1="11" x2="{lx + 14}" y2="11" stroke="#64748b" stroke-width="2" stroke-dasharray="3,2"/>'
-            f'<text x="{lx + 18}" y="15" fill="#475569" font-size="11">前瞻基准 ({float(bench_nav[-1]):.2f})</text>'
+            f'<line x1="{lx}" y1="11" x2="{lx + 14}" y2="11" '
+            'stroke="#64748b" stroke-width="2" stroke-dasharray="3,2"/>'
+            f'<text x="{lx + 18}" y="15" fill="#475569" font-size="11">'
+            f"前瞻基准 ({float(bench_nav[-1]):.2f})</text>"
         )
 
     d_start = str(dates[0]) if len(dates) > 0 else ""
@@ -438,10 +462,14 @@ def _build_svg_quantile_nav_chart(
 
     return f"""
     <svg viewBox="0 0 {width} {height}" class="chart-svg" xmlns="http://www.w3.org/2000/svg">
-      <rect x="{pad_l}" y="{pad_t}" width="{plot_w}" height="{plot_h}" fill="#fcfcfd" stroke="#e2e8f0" stroke-width="1"/>
-      <line x1="{pad_l}" y1="{pad_t + plot_h / 2}" x2="{pad_l + plot_w}" y2="{pad_t + plot_h / 2}" stroke="#f1f5f9" stroke-dasharray="4"/>
-      <text x="10" y="{pad_t + 10}" fill="#475569" font-size="11" font-weight="bold">{max_v:.2f}</text>
-      <text x="10" y="{pad_t + plot_h}" fill="#475569" font-size="11" font-weight="bold">{min_v:.2f}</text>
+      <rect x="{pad_l}" y="{pad_t}" width="{plot_w}" height="{plot_h}"
+        fill="#fcfcfd" stroke="#e2e8f0" stroke-width="1"/>
+      <line x1="{pad_l}" y1="{pad_t + plot_h / 2}" x2="{pad_l + plot_w}"
+        y2="{pad_t + plot_h / 2}" stroke="#f1f5f9" stroke-dasharray="4"/>
+      <text x="10" y="{pad_t + 10}" fill="#475569"
+        font-size="11" font-weight="bold">{max_v:.2f}</text>
+      <text x="10" y="{pad_t + plot_h}" fill="#475569"
+        font-size="11" font-weight="bold">{min_v:.2f}</text>
       {"".join(legends_svg)}
       {"".join(lines_svg)}
       <text x="{pad_l}" y="{height - 8}" fill="#64748b" font-size="11">{d_start}</text>
@@ -509,24 +537,34 @@ def _build_svg_ic_and_excess_chart(
         max_ex = float(np.max(cum_ex))
         span_ex = max(max_ex - min_ex, 1e-4)
         pts_ex = _to_pts(cum_ex, min_ex, span_ex)
-        ex_svg = f'<polyline fill="none" stroke="#16a34a" stroke-width="2" stroke-dasharray="5,2" points="{pts_ex}"/>'
+        ex_svg = (
+            '<polyline fill="none" stroke="#16a34a" stroke-width="2" '
+            f'stroke-dasharray="5,2" points="{pts_ex}"/>'
+        )
 
     d_start = str(dates[0]) if len(dates) > 0 else ""
     d_end = str(dates[-1]) if len(dates) > 0 else ""
 
     return f"""
     <svg viewBox="0 0 {width} {height}" class="chart-svg" xmlns="http://www.w3.org/2000/svg">
-      <rect x="{pad_l}" y="{pad_t}" width="{plot_w}" height="{plot_h}" fill="#fcfcfd" stroke="#e2e8f0" stroke-width="1"/>
-      <text x="10" y="{pad_t + 10}" fill="#1e40af" font-size="11" font-weight="bold">累计IC {max_ic:.1f}</text>
-      <text x="10" y="{pad_t + plot_h}" fill="#1e40af" font-size="11" font-weight="bold">{min_ic:.1f}</text>
+      <rect x="{pad_l}" y="{pad_t}" width="{plot_w}" height="{plot_h}"
+        fill="#fcfcfd" stroke="#e2e8f0" stroke-width="1"/>
+      <text x="10" y="{pad_t + 10}" fill="#1e40af"
+        font-size="11" font-weight="bold">累计IC {max_ic:.1f}</text>
+      <text x="10" y="{pad_t + plot_h}" fill="#1e40af"
+        font-size="11" font-weight="bold">{min_ic:.1f}</text>
       <rect x="{pad_l}" y="6" width="12" height="10" rx="2" fill="#2563eb"/>
-      <text x="{pad_l + 16}" y="15" fill="#334155" font-size="11" font-weight="600">累计 RankIC ({cum_ric[-1]:.2f})</text>
+      <text x="{pad_l + 16}" y="15" fill="#334155" font-size="11"
+        font-weight="600">累计 RankIC ({cum_ric[-1]:.2f})</text>
       <rect x="{pad_l + 150}" y="6" width="12" height="10" rx="2" fill="#9333ea"/>
-      <text x="{pad_l + 166}" y="15" fill="#334155" font-size="11" font-weight="600">累计 PercIC ({cum_pic[-1]:.2f})</text>
+      <text x="{pad_l + 166}" y="15" fill="#334155" font-size="11"
+        font-weight="600">累计 PercIC ({cum_pic[-1]:.2f})</text>
       <rect x="{pad_l + 300}" y="6" width="12" height="10" rx="2" fill="#f59e0b"/>
-      <text x="{pad_l + 316}" y="15" fill="#334155" font-size="11" font-weight="600">累计 5d-IC ({cum_ic5[-1]:.2f})</text>
+      <text x="{pad_l + 316}" y="15" fill="#334155" font-size="11"
+        font-weight="600">累计 5d-IC ({cum_ic5[-1]:.2f})</text>
       <rect x="{pad_l + 445}" y="6" width="12" height="10" rx="2" fill="#16a34a"/>
-      <text x="{pad_l + 461}" y="15" fill="#334155" font-size="11" font-weight="600">多头累加超额曲线 (右轴归一化)</text>
+      <text x="{pad_l + 461}" y="15" fill="#334155" font-size="11"
+        font-weight="600">多头累加超额曲线 (右轴归一化)</text>
       <polyline fill="none" stroke="#2563eb" stroke-width="2.2" points="{pts_ric}"/>
       <polyline fill="none" stroke="#9333ea" stroke-width="1.6" points="{pts_pic}"/>
       <polyline fill="none" stroke="#f59e0b" stroke-width="1.5" points="{pts_ic5}"/>
@@ -559,7 +597,8 @@ def _build_v4_stats_html(
             <div class="kpi-grid">
               <div class="kpi-card">
                 <div class="kpi-label">规范化指纹 (Canon Hash)</div>
-                <div class="kpi-value" style="font-size:16px;">{probe_report.get("canon_hash", "-")}</div>
+                <div class="kpi-value"
+                  style="font-size:16px;">{probe_report.get("canon_hash", "-")}</div>
                 <div class="kpi-sub">{probe_report.get("canon_expr", "")}</div>
               </div>
               <div class="kpi-card">
@@ -627,12 +666,15 @@ def _build_v4_stats_html(
 
         blocks.append(
             f"""
-            <div class="section-title">Layer 1: 因子统计分布评价与风格暴露归因 (FactorLab Schema v4)</div>
+            <div class="section-title">
+              Layer 1: 因子统计分布评价与风格暴露归因 (FactorLab Schema v4)
+            </div>
             <div class="kpi-grid">
               <div class="kpi-card">
                 <div class="kpi-label">Rank IC 均值 / IR</div>
                 <div class="kpi-value">{ic_sum.get("rank_ic_mean", 0.0):+.4f}</div>
-                <div class="kpi-sub">Rank ICIR: {ic_sum.get("rank_ic_ir", 0.0):.2f} | 胜率: {ic_sum.get("win_rate", 0.0) * 100:.1f}%</div>
+                <div class="kpi-sub">Rank ICIR: {ic_sum.get("rank_ic_ir", 0.0):.2f}
+                  | 胜率: {ic_sum.get("win_rate", 0.0) * 100:.1f}%</div>
               </div>
               <div class="kpi-card">
                 <div class="kpi-label">首尾 20% 极值 PercIC</div>
@@ -642,12 +684,14 @@ def _build_v4_stats_html(
               <div class="kpi-card">
                 <div class="kpi-label">5 日线性 IC (Pearson)</div>
                 <div class="kpi-value">{ic_sum.get("ic_5d_mean", 0.0):+.4f}</div>
-                <div class="kpi-sub">5d ICIR: {ic_sum.get("ic_5d_ir", 0.0):.2f} | 5d RankIC: {ic_sum.get("rank_ic_5d_mean", 0.0):+.4f}</div>
+                <div class="kpi-sub">5d ICIR: {ic_sum.get("ic_5d_ir", 0.0):.2f}
+                  | 5d RankIC: {ic_sum.get("rank_ic_5d_mean", 0.0):+.4f}</div>
               </div>
               <div class="kpi-card">
                 <div class="kpi-label">FactorLab 前瞻多头几何年化超额</div>
                 <div class="kpi-value">{long_sum.get("annual_excess_return", 0.0) * 100:+.2f}%</div>
-                <div class="kpi-sub">超额夏普: {long_sum.get("excess_sharpe", 0.0):.2f} | 加法回撤: {long_sum.get("additive_max_drawdown", 0.0) * 100:.2f}%</div>
+                <div class="kpi-sub">超额夏普: {long_sum.get("excess_sharpe", 0.0):.2f}
+                  | 加法回撤: {long_sum.get("additive_max_drawdown", 0.0) * 100:.2f}%</div>
               </div>
             </div>
             <div class="chart-container">{q_svg}</div>
@@ -713,7 +757,6 @@ def generate_html_report(
         生成的报告文件绝对路径。
     """
     out_file = Path(output_path)
-    out_file.parent.mkdir(parents=True, exist_ok=True)
 
     eff_market = _infer_report_market(result, market)
     eff_title = title or (
@@ -772,6 +815,10 @@ def generate_html_report(
             f"<td class='neg'>{w_d} ({w_r:.2f}%)</td></tr>"
         )
     extreme_days_html = "\n".join(days_rows)
+    total_return = m.get("total_return", 0.0)
+    return_color = "green" if total_return >= 0 else "red"
+    sharpe = m.get("sharpe", 0.0)
+    sharpe_color = "green" if sharpe >= 1.5 else ""
 
     html_content = f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -780,7 +827,8 @@ def generate_html_report(
   <title>{eff_title}</title>
   <style>
     body {{
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+        Helvetica, Arial, sans-serif;
       margin: 0;
       padding: 24px 36px;
       background: #f8f9fa;
@@ -942,30 +990,33 @@ def generate_html_report(
   <div class="container">
     <h1>{eff_title}</h1>
     <div class="sub-meta">
-      统计区间 {summary["start_date"]} 至 {summary["end_date"]} | 交易日数 {summary["n_trading_days"]} | 标的品种数: {len(result.symbols)}
+      统计区间 {summary["start_date"]} 至 {summary["end_date"]}
+        | 交易日数 {summary["n_trading_days"]} | 标的品种数: {len(result.symbols)}
     </div>
 
     <!-- 顶层关键 KPI 卡片 -->
     <div class="kpi-grid">
       <div class="kpi-card">
         <div class="kpi-label">累计净收益率</div>
-        <div class="kpi-value {"green" if m.get("total_return", 0.0) >= 0 else "red"}">{m.get("total_return", 0.0) * 100:+.2f}%</div>
+        <div class="kpi-value {return_color}">{total_return * 100:+.2f}%</div>
         <div class="kpi-sub">年化: {m.get("annual_return", 0.0) * 100:.2f}%</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">夏普比率 (Sharpe)</div>
-        <div class="kpi-value {"green" if m.get("sharpe", 0.0) >= 1.5 else ""}">{m.get("sharpe", 0.0):.2f}</div>
+        <div class="kpi-value {sharpe_color}">{sharpe:.2f}</div>
         <div class="kpi-sub">年化波动: {m.get("annual_volatility", 0.0) * 100:.2f}%</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">最大回撤 (Max DD)</div>
         <div class="kpi-value red">{m.get("max_drawdown", 0.0) * 100:.2f}%</div>
-        <div class="kpi-sub">卡尔玛: {m.get("calmar", 0.0):.2f} | 持续: {m.get("max_drawdown_days", 0)} 天</div>
+        <div class="kpi-sub">卡尔玛: {m.get("calmar", 0.0):.2f}
+          | 持续: {m.get("max_drawdown_days", 0)} 天</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">胜率与盈亏比</div>
         <div class="kpi-value">{m.get("win_rate", 0.0) * 100:.1f}%</div>
-        <div class="kpi-sub">盈亏比: {m.get("profit_loss_ratio", 0.0):.2f} | 索提诺: {m.get("sortino", 0.0):.2f}</div>
+        <div class="kpi-sub">盈亏比: {m.get("profit_loss_ratio", 0.0):.2f}
+          | 索提诺: {m.get("sortino", 0.0):.2f}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">年化换手率</div>
@@ -979,7 +1030,9 @@ def generate_html_report(
     {v4_section_html}
 
     <!-- 净值走势与水下回撤曲线 -->
-    <div class="section-title">组合累计净值与水下回撤曲线 (Cumulative Equity & Underwater Drawdown)</div>
+    <div class="section-title">
+      组合累计净值与水下回撤曲线 (Cumulative Equity & Underwater Drawdown)
+    </div>
     <div class="chart-container">
       {eq_chart}
     </div>
@@ -1016,16 +1069,9 @@ def generate_html_report(
 </body>
 </html>
 """
-    out_file.write_text(html_content, encoding="utf-8")
-
-    # 同时输出配套 JSON 诊断文件
-    json_path = out_file.with_suffix(".json")
-    with json_path.open("w", encoding="utf-8") as fh:
-        json.dump(
-            summary,
-            fh,
-            indent=2,
-            ensure_ascii=False,
-        )
+    # 诊断指标可能含 NaN，保留原有 JSON 格式并在发布前完成序列化。
+    summary_json = json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=True)
+    write_text_atomic(out_file, html_content)
+    write_text_atomic(out_file.with_suffix(".json"), summary_json)
 
     return out_file

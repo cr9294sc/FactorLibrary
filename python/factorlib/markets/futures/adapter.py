@@ -36,6 +36,7 @@ class FuturesMarketAdapter(MarketAdapter):
                     self._fees_cache = yaml.safe_load(fh) or {}
             else:
                 self._fees_cache = {}
+        assert self._fees_cache is not None
         return self._fees_cache
 
     def calendar(self) -> np.ndarray:

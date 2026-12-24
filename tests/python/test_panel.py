@@ -265,7 +265,9 @@ def test_panel_load_isolates_aux_fields_from_dsl_and_python_sandbox(tmp_path: Pa
     for bad_field in ("exec_vwap", "is_roll", "settle_raw"):
         with pytest.raises(KeyError):
             engine.eval(bad_field)
-    with pytest.raises(ValueError):
+    with pytest.raises(
+        ValueError, match="严禁未来函数: 表达式禁止引用预测标签或保留字段 'r_exec_next'"
+    ):
         engine.eval("r_exec_next")
 
     # Python 因子沙箱与静态探针对 aux 字段不可见
@@ -287,8 +289,10 @@ def test_panel_load_isolates_aux_fields_from_dsl_and_python_sandbox(tmp_path: Pa
     # fields_subset=["close", "limit_mask"] 自动加载 traded/is_unilateral 到 aux_fields 并正确计算 limit_mask
     sub = Panel.load(panel_dir, fields_subset=["close", "limit_mask"], load_labels=False)
     assert set(sub.fields.keys()) == {"close", "limit_mask"}
-    assert "traded" in sub.aux_fields and "traded" not in sub.fields
-    assert "is_unilateral" in sub.aux_fields and "is_unilateral" not in sub.fields
+    assert "traded" in sub.aux_fields
+    assert "traded" not in sub.fields
+    assert "is_unilateral" in sub.aux_fields
+    assert "is_unilateral" not in sub.fields
     np.testing.assert_array_equal(np.isnan(sub.fields["limit_mask"]), np.isnan(lmask))
 
 

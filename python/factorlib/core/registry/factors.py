@@ -10,6 +10,8 @@ from typing import Any
 
 import numpy as np
 
+from factorlib.core.io import write_npz_atomic
+
 from .models import (
     VALID_STATUSES,
     FactorMetricsRecord,
@@ -43,7 +45,8 @@ class FactorMixin(RegistrySchema):
             if row is not None:
                 if not upsert:
                     raise ValueError(
-                        f"因子指纹 '{factor.canon_hash}' (market={factor.market}) 已存在于库中 (id={row['id']})"
+                        f"因子指纹 '{factor.canon_hash}' (market={factor.market}) "
+                        f"已存在于库中 (id={row['id']})"
                     )
                 factor_id = int(row["id"])
                 next_rev = int(row["draft_revision"] or 1) + 1
@@ -110,7 +113,10 @@ class FactorMixin(RegistrySchema):
                         factor.materialization_path,
                     ),
                 )
-                factor_id = int(cur.lastrowid)
+                row_id = cur.lastrowid
+                if row_id is None:
+                    raise sqlite3.DatabaseError("INSERT did not return a row ID")
+                factor_id = row_id
 
             # 插入指标明细
             for m in factor.metrics:
@@ -264,7 +270,7 @@ class FactorMixin(RegistrySchema):
         self,
         factor_id: int,
         factor_matrix: np.ndarray,
-        dates: Sequence[Any],
+        dates: Sequence[Any] | np.ndarray,
         symbols: Sequence[str],
         mat_dir: str | Path | None = None,
     ) -> Path:
@@ -278,10 +284,9 @@ class FactorMixin(RegistrySchema):
             if mat_dir is not None
             else (self.db_path.parent / "materialized" / rec.market)
         )
-        base_dir.mkdir(parents=True, exist_ok=True)
         out_path = base_dir / f"factor_{factor_id}_{rec.canon_hash}.npz"
 
-        np.savez_compressed(
+        write_npz_atomic(
             out_path,
             matrix=np.asarray(factor_matrix, dtype=np.float64),
             dates=np.array([str(d) for d in dates]),
@@ -401,10 +406,7 @@ class FactorMixin(RegistrySchema):
         metrics: FactorMetricsRecord | Sequence[FactorMetricsRecord],
     ) -> None:
         """为已有因子补充或刷新评估指标。"""
-        if isinstance(metrics, FactorMetricsRecord):
-            metrics_list = [metrics]
-        else:
-            metrics_list = list(metrics)
+        metrics_list = [metrics] if isinstance(metrics, FactorMetricsRecord) else list(metrics)
 
         now_str = dt.datetime.now(dt.UTC).isoformat()
         with self._get_connection() as conn:
@@ -489,7 +491,7 @@ class FactorMixin(RegistrySchema):
         source_run: str | None = None,
         recipe_id: str | None = None,
     ) -> list[FactorRecord]:
-        """按多重过滤条件检索因子列表（支持 `market`、`factor_type`、`source_run`、`recipe_id`）。"""
+        """按市场、因子类型、来源运行和配方等条件检索因子列表。"""
         conditions = []
         params: list[Any] = []
 

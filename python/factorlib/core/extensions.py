@@ -15,6 +15,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import logging
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -22,6 +23,10 @@ from typing import Any
 
 import numpy as np
 import polars as pl
+
+from factorlib.core.io import write_parquet_atomic, write_text_atomic
+
+_logger = logging.getLogger(__name__)
 
 VALID_PACK_KINDS: frozenset[str] = frozenset({"daily_features", "intraday_tensor"})
 VALID_ASOF_RULES: frozenset[str] = frozenset({"T_close", "T+1_open"})
@@ -279,7 +284,8 @@ def resolve_extension_pack(
             pack = ExtensionPack.from_dir(cand)
             if req_version and pack.meta.version != req_version:
                 raise ValueError(
-                    f"扩展包 {pack_id!r} 版本不匹配: 请求 {req_version!r}, 实际 {pack.meta.version!r}"
+                    f"扩展包 {pack_id!r} 版本不匹配: 请求 {req_version!r}, "
+                    f"实际 {pack.meta.version!r}"
                 )
             return pack
 
@@ -299,11 +305,11 @@ def discover_extension_packs(
     for pack_json in sorted(base.rglob("pack.json")):
         try:
             meta = ExtensionPackMeta.from_json_file(pack_json)
-            if market is not None and meta.market != market.strip().lower():
-                continue
-            found.append(meta)
-        except Exception:
+        except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
+            _logger.warning("跳过无法加载的扩展包清单 %s：%s", pack_json, exc)
             continue
+        if market is None or meta.market == market.strip().lower():
+            found.append(meta)
     return found
 
 
@@ -317,11 +323,9 @@ def save_extension_pack(
         raise ValueError("保存扩展包要求 DataFrame 必须包含 `trading_date` 与 `symbol` 列")
 
     out_dir = Path(pack_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     features_path = out_dir / "features.parquet"
 
     sorted_df = df.sort(["trading_date", "symbol"])
-    sorted_df.write_parquet(features_path)
 
     inferred_fields = meta.fields or tuple(
         c for c in sorted_df.columns if c not in ("trading_date", "symbol")
@@ -346,6 +350,7 @@ def save_extension_pack(
     coverage.setdefault("n_rows", int(sorted_df.height))
     coverage.setdefault("n_symbols", n_syms)
 
+    write_parquet_atomic(features_path, sorted_df)
     fp = meta.source_fingerprint or _sha256_file(features_path)
     final_meta = ExtensionPackMeta(
         pack_id=meta.pack_id,
@@ -360,5 +365,5 @@ def save_extension_pack(
         description=meta.description,
         created_at=meta.created_at,
     )
-    (out_dir / "pack.json").write_text(final_meta.to_json(), encoding="utf-8")
+    write_text_atomic(out_dir / "pack.json", final_meta.to_json())
     return final_meta

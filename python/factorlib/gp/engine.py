@@ -19,11 +19,12 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import date
 from typing import Any, NoReturn
+from zipfile import BadZipFile
 
 import numpy as np
 
 from factorlib.core.config import GPConfig
-from factorlib.core.errors import ConfigError
+from factorlib.core.errors import ConfigError, FactorLibError
 from factorlib.core.labels import assert_label_maturity, parse_label_horizon, validate_trading_dates
 from factorlib.core.panel import Panel
 from factorlib.core.protocols import resolve_panel_market
@@ -110,7 +111,7 @@ class GPEngine:
         ) = self._resolve_splits()
         self.rust_engine = panel.to_rust_engine()
 
-        # 根据有效训练集长度自适应确定最大可用窗口（长历史面板保持全部 250，短样本面板避免窗口 > 样本长导致覆盖率归零）
+        # 短样本限制最大窗口，避免回看期超过训练集长度导致覆盖率归零。
         max_cov_win: int | None = None
         if self.train_active_days < 300:
             max_cov_win = max(
@@ -257,7 +258,7 @@ class GPEngine:
         return train, valid, test, effective, min_names, train_days
 
     def _load_library_train_matrices(self) -> list[np.ndarray]:
-        """预加载 SQLite 注册表中已入库因子的训练集矩阵，用于计算冗余惩罚（支持表达因子与 dl_alpha）。"""
+        """预加载已入库表达式和 dl_alpha 的训练集矩阵，用于计算冗余惩罚。"""
         if self.registry is None:
             return []
         lib_factors = self.registry.list_factors(
@@ -282,8 +283,20 @@ class GPEngine:
                 try:
                     full_mat = _load_dl_alpha_matrix(f.materialization_path, self.panel)
                     mats.append(np.asfortranarray(full_mat[s_row:e_row]))
-                except Exception:
-                    continue
+                except (
+                    OSError,
+                    EOFError,
+                    BadZipFile,
+                    ValueError,
+                    TypeError,
+                    LookupError,
+                    RuntimeError,
+                    ArithmeticError,
+                    FactorLibError,
+                ):
+                    logger.warning(
+                        "跳过无法加载的 GP 基线因子 %s", f.materialization_path, exc_info=True
+                    )
 
         if exprs:
             raw_mats = self.rust_engine.eval_batch_safe(exprs, use_cache=True, canonicalize=False)
@@ -386,7 +399,7 @@ class GPEngine:
 
         # 将缓存指标回填至所有个体并计算综合适应度
         train_total_days = max(1, self.train_active_days)
-        min_valid_days = max(2, int(math.floor(train_total_days * self.cfg.fitness.min_coverage)))
+        min_valid_days = max(2, math.floor(train_total_days * self.cfg.fitness.min_coverage))
 
         for ind in individuals:
             if ind.is_degenerate or not ind.canon_hash:
@@ -520,13 +533,12 @@ class GPEngine:
             migrated_count = self.migration_controller.migrate(self.islands)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        stats = self._record_generation_stats(
+        return self._record_generation_stats(
             gen_idx=gen_idx,
             new_eval_count=new_eval_count,
             migrated_count=migrated_count,
             elapsed_ms=elapsed_ms,
         )
-        return stats
 
     def run(
         self,
@@ -562,7 +574,8 @@ class GPEngine:
                 )
             if gen_idx == 0 or gen_idx % 5 == 0 or gen_idx == self.cfg.generations:
                 logger.info(
-                    "[Gen %02d/%02d] BestFit=%.4f | BestICIR=%+.3f | Unique=%d/%d | NewEval=%d | Nodes=%.1f | %.1fms | %s",
+                    "[Gen %02d/%02d] BestFit=%.4f | BestICIR=%+.3f | Unique=%d/%d "
+                    "| NewEval=%d | Nodes=%.1f | %.1fms | %s",
                     gen_idx,
                     self.cfg.generations,
                     stats.best_fitness,

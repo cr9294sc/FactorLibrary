@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -399,7 +400,7 @@ def test_single_period_config_rejects_removed_keys(
     key: str, config: type[opt.ConvexOptimizerConfig]
 ) -> None:
     with pytest.raises(TypeError, match=key):
-        config(**{key: 1})
+        config(**{key: cast(Any, 1)})
     with pytest.raises(ConfigError, match=key):
         config.from_dict({key: 1})
 
@@ -409,7 +410,7 @@ def test_single_period_solve_rejects_forecast() -> None:
     alpha = np.ones(4)
     for solve in (portfolio.optimizer.solve, portfolio.solve_one_day):
         with pytest.raises(TypeError, match="forecast"):
-            solve(alpha, forecast=alpha)
+            cast(Any, solve)(alpha, forecast=alpha)
 
 
 def test_convex_optimizer_fallback_level3_on_infeasible() -> None:
@@ -480,14 +481,17 @@ def test_drift_positions_normalizes_and_handles_missing_prices() -> None:
 def test_position_drift_tracker_state_and_tolerance() -> None:
     """追踪器逐步维护 last_hold，价格缺失不产生 NaN，reset 清空状态。"""
     tracker = opt.PositionDriftTracker(reserve_cash=0.95)
-    assert tracker.last_hold is None
+    initial_hold = tracker.last_hold
+    assert initial_hold is None
 
     first = tracker.update(np.array([0.6, 0.4]), np.array([10.0, 20.0]), np.array([10.5, 19.0]))
     assert first.sum() == pytest.approx(0.95)
+    assert tracker.last_hold is not None
     np.testing.assert_allclose(tracker.last_hold, first)
 
     second = tracker.update(np.array([0.6, 0.4]), np.array([np.nan, 20.0]), np.array([10.5, 19.0]))
     assert second.sum() == pytest.approx(0.95)
+    assert tracker.last_hold is not None
     assert np.all(np.isfinite(tracker.last_hold))
 
     # 不传价格时退化为按目标权重归一化
@@ -534,7 +538,7 @@ def test_build_weights_end_to_end_missing_scores() -> None:
         factor_names=_FACTOR_NAMES,
     )
     weights = optimizer.build_weights(
-        panel, scores, factor_returns=factor_returns, dates=panel.dates
+        panel, scores, factor_returns=factor_returns, dates=list(panel.dates)
     )
 
     assert optimizer.last_diagnostics["solver_counts"] == {"CLARABEL": 25}
@@ -562,7 +566,7 @@ def test_build_weights_end_to_end_cvxpy() -> None:
     )
     optimizer = opt.BarraPortfolioOptimizer(cfg, factor_names=_FACTOR_NAMES, force_numpy=False)
     weights = optimizer.build_weights(
-        panel, scores, factor_returns=factor_returns, dates=panel.dates
+        panel, scores, factor_returns=factor_returns, dates=list(panel.dates)
     )
 
     assert optimizer.last_diagnostics["solver_counts"] == {"CLARABEL": 4}
@@ -640,25 +644,25 @@ def test_configs_from_dict_and_validation() -> None:
     flat = opt.BarraOptimizerConfig.from_dict({"max_single_weight": 0.02})
     assert flat.max_single_weight == pytest.approx(0.02)
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="memory"):
         opt.SignalShaperConfig(memory=1.0)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="power"):
         opt.SignalShaperConfig(power=0.5)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="ind_neutral_weight"):
         opt.SignalShaperConfig(ind_neutral_weight=1.5)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="lookback_days"):
         opt.DynamicRiskGuardConfig(lookback_days=0)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="power_scale"):
         opt.DynamicRiskGuardConfig(power_scale=-0.1)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="max_single_weight"):
         opt.ConvexOptimizerConfig(max_single_weight=0.0)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="benchmark_weight_mode"):
         opt.ConvexOptimizerConfig(benchmark_weight_mode="unknown")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="solver_priority"):
         opt.ConvexOptimizerConfig(solver_priority=())
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="proxy_rank_range"):
         opt.ConvexOptimizerConfig(proxy_rank_range=(100, 10))
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="reserve_cash"):
         opt.BarraPortfolioOptimizer(opt.BarraOptimizerConfig()).build_weights(
             _make_panel(n_days=3, n_symbols=6),
             np.zeros((3, 6)),
@@ -721,7 +725,7 @@ def test_single_period_penalties_clarabel() -> None:
         assert res.status == "optimal"
         assert 0 < res.diagnostics["turnover"] < config.max_daily_turnover
         assert 0 < res.diagnostics["cash_buffer"] < config.cash_buffer_max
-        assert np.all((0 < res.weights) & (res.weights < config.max_single_weight))
+        assert np.all((res.weights > 0) & (res.weights < config.max_single_weight))
         diff = res.weights - prev
         assert np.abs(diff).max() < config.max_active_weight
         buy, sell = np.maximum(diff, 0), np.maximum(-diff, 0)
@@ -750,7 +754,7 @@ def test_single_period_penalties_clarabel() -> None:
 @pytest.mark.parametrize("threads", [0, -1, 1.5, True])
 def test_invalid_mosek_num_threads(threads: int | float) -> None:
     with pytest.raises(ValueError, match="mosek_num_threads"):
-        CvxpySolverRunner(mosek_num_threads=threads)
+        CvxpySolverRunner(mosek_num_threads=cast(Any, threads))
     with pytest.raises(ConfigError, match="mosek_num_threads"):
         opt.BarraOptimizerConfig.from_dict({"solver": {"mosek_num_threads": threads}})
 
@@ -797,10 +801,11 @@ def test_shaping_memory_and_hurdle_reference_are_independent(
     seen = []
     solve = portfolio.solve_one_day
 
-    def capture(alpha: np.ndarray, **kwargs: object) -> opt.OptimizerResult:
+    def capture(alpha: np.ndarray, **kwargs: Any) -> opt.OptimizerResult:
         seen.append((alpha.copy(), kwargs["alpha_ema"]))
         result = solve(alpha, **kwargs)
-        assert result.solver_used == "CLARABEL" and result.fallback_level == 1
+        assert result.solver_used == "CLARABEL"
+        assert result.fallback_level == 1
         return result
 
     monkeypatch.setattr(portfolio, "solve_one_day", capture)
@@ -849,7 +854,8 @@ def test_active_risk_decreases_with_risk_aversion() -> None:
             factor_cov_sqrt=sqrt_cov,
             spec_var=spec_var,
         )
-        assert result.solver_used == "CLARABEL" and result.fallback_level == 1
+        assert result.solver_used == "CLARABEL"
+        assert result.fallback_level == 1
         active = result.weights - wb
         assert np.abs(active).max() < cfg.max_active_weight
         assert np.abs(active).sum() < cfg.max_daily_turnover
@@ -866,7 +872,7 @@ def test_active_risk_decreases_with_risk_aversion() -> None:
     assert not np.allclose(low, high)
 
 
-@pytest.mark.parametrize("cap,level,solver", [(0.3, 2, "CLARABEL"), (0.1, 3, "FALLBACK")])
+@pytest.mark.parametrize(("cap", "level", "solver"), [(0.3, 2, "CLARABEL"), (0.1, 3, "FALLBACK")])
 def test_portfolio_degradation_summary(cap: float, level: int, solver: str) -> None:
     panel = _make_panel(n_days=1, n_symbols=6)
     cfg = _make_end_to_end_config(
@@ -924,7 +930,8 @@ def test_reused_portfolio_resets_between_experiments(monkeypatch: pytest.MonkeyP
     assert triggered == [False] * len(normal)
     triggered.clear()
     second = portfolio.build_weights(panel, -scores, factor_returns=stress)
-    assert len(triggered) == len(stress) and any(triggered)
+    assert len(triggered) == len(stress)
+    assert any(triggered)
     assert not np.allclose(first, second)
     triggered.clear()
     repeated = portfolio.build_weights(panel, scores, factor_returns=normal)
@@ -939,5 +946,5 @@ def test_constituent_infeasible_initial_build_forbids_equal_fallback() -> None:
     )
     panel = _make_panel(n_days=1, n_symbols=6)
     portfolio = opt.BarraPortfolioOptimizer(cfg, benchmark_weights=np.full(panel.shape, 1 / 6))
-    with pytest.raises(ConfigError, match="禁止等权回退.*CLARABEL: status=infeasible"):
+    with pytest.raises(ConfigError, match=r"禁止等权回退.*CLARABEL: status=infeasible"):
         portfolio.build_weights(panel, np.arange(6)[None, :])

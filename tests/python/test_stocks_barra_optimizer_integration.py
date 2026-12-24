@@ -85,7 +85,7 @@ def _make_barra_panel(T: int = 24, N: int = 40, seed: int = 11) -> Panel:
     )
 
 
-@pytest.fixture()
+@pytest.fixture
 def profile_no_risk_store(monkeypatch: pytest.MonkeyPatch) -> StocksProfile:
     """构造不依赖磁盘风险库的 profile（保证单测hermetic）。"""
     prof = StocksProfile(root=ROOT)
@@ -140,9 +140,9 @@ def test_barra_yaml_contract() -> None:
 
 
 def test_portfolio_mode_validation() -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="mode"):
         StockPortfolioConfig(mode="invalid")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="optimizer"):
         StockPortfolioConfig(mode="barra_qp", optimizer={})
 
 
@@ -201,7 +201,7 @@ def test_build_weights_barra_qp_clarabel(profile_no_risk_store: StocksProfile) -
 
 def test_build_weights_barra_qp_requires_panel(profile_no_risk_store: StocksProfile) -> None:
     cfg = StockPortfolioConfig(mode="barra_qp", optimizer={"objective": {"risk_aversion": 1.0}})
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="必须提供 panel"):
         profile_no_risk_store.build_weights(
             scores=np.zeros((3, 4)),
             returns=np.zeros((3, 4)),
@@ -238,6 +238,7 @@ def test_position_drift_tracker_last_hold() -> None:
     w0 = np.array([0.4, 0.35, 0.25])
     tracker.update(w0, np.array([10.0, 20.0, 5.0]), np.array([10.0, 20.0, 5.0]))
     # 首日价格无变动，仅做 reserve_cash 归一化（0.9 × w0）
+    assert tracker.last_hold is not None
     np.testing.assert_allclose(tracker.last_hold, 0.9 * w0, rtol=1e-12)
     assert tracker.last_hold.sum() == pytest.approx(0.9)
 
@@ -246,6 +247,7 @@ def test_position_drift_tracker_last_hold() -> None:
         np.array([11.0, 19.0, 5.5]),
         np.array([12.0, 18.0, 5.0]),
     )
+    assert tracker.last_hold is not None
     assert tracker.last_hold.sum() == pytest.approx(0.9)
     assert np.all(tracker.last_hold >= 0.0)
 
@@ -270,9 +272,9 @@ def test_fee_mode_config_contract() -> None:
     flat = _fees("flat", 0.003)
     assert flat.effective_flat_fee_rate == pytest.approx(0.003)
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="fee_mode"):
         StockFeesConfig(fee_mode="invalid")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="fee_rate"):
         StockFeesConfig(fee_mode="flat", fee_rate=0.0)
 
 
@@ -425,7 +427,7 @@ def test_optimizer_paths_and_parameters(tmp_path: Path, monkeypatch: pytest.Monk
 
 
 @pytest.mark.parametrize(
-    "date, symbol, weight",
+    ("date", "symbol", "weight"),
     [
         ("20240103", "S001", 1.0),
         ("20240101", "S000", 1.0),
@@ -687,7 +689,8 @@ def test_realized_barra_attribution(ledger_loop: _LedgerLoop) -> None:
         assert abs(style[2] - target_style) > 1e-8
     gap = attr.daily_trading_timing_gap
     residual = attr.daily_residual
-    assert np.any(np.abs(gap) > 1e-8) and np.any(np.abs(residual) > 1e-8)
+    assert np.any(np.abs(gap) > 1e-8)
+    assert np.any(np.abs(residual) > 1e-8)
     assert np.max(np.abs(gap[1:] - result.extras["trading_pnl"][1:] / result.equity[:-1])) < 1e-12
     assert np.max(np.abs(attr.daily_specific_alpha[1:] - active[:-1].sum(axis=1) * 0.002)) < 1e-12
     components = {

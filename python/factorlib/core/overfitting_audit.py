@@ -20,10 +20,19 @@ import itertools
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol, cast
 
 import numpy as np
 from scipy import stats
+
+
+class _RegressionResult(Protocol):
+    @property
+    def slope(self) -> float: ...
+
+    @property
+    def rvalue(self) -> float: ...
+
 
 _EPS = 1e-12
 _EULER_GAMMA = float(np.euler_gamma)
@@ -277,7 +286,7 @@ def estimate_effective_trials(returns_matrix: np.ndarray) -> float:
         keep = sub_stds > _EPS
         if int(np.sum(keep)) <= 1:
             return 1.0
-        corr = np.corrcoef(sub_clean[:, keep], rowvar=False)
+        corr = np.asarray(np.corrcoef(sub_clean[:, keep], rowvar=False))
     else:
         # 成对可用数据退化相关矩阵
         m_sub = sub.shape[1]
@@ -646,7 +655,7 @@ def compute_cscv_pbo(
     # OLS 性能退化回归: OOS = alpha + beta * IS
     is_var = float(np.var(is_arr))
     if is_arr.size >= 3 and is_var > _EPS and float(np.var(oos_arr)) > _EPS:
-        lin = stats.linregress(is_arr, oos_arr)
+        lin = cast(_RegressionResult, stats.linregress(is_arr, oos_arr))
         slope = float(lin.slope)
         r2 = float(lin.rvalue**2)
     else:

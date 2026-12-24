@@ -22,6 +22,7 @@ dev = [
     "pytest>=8",
     "hypothesis>=6",
     "maturin>=1.7",
+    "pyright>=1.1.390",
     "ruff>=0.5",
 ]
 dl = [
@@ -51,6 +52,26 @@ markers = [
     "realdata: 依赖本地 exports/ 真实数据资产的验收测试 (默认跳过, 使用 --realdata 开启)",
 ]
 
+[tool.pyright]
+typeCheckingMode = "standard"
+pythonVersion = "3.12"
+include = ["python/factorlib", "python/factorlib_core", "tests/python"]
+exclude = [
+    ".venv",
+    ".venv-*",
+    "legacy",
+    "build",
+    "dist",
+    "data",
+    "exports",
+    "runs",
+    "QuantENV",
+    "local_backtest",
+]
+extraPaths = ["python", "."]
+venvPath = "."
+venv = ".venv"
+
 [tool.ruff]
 line-length = 100
 target-version = "py312"
@@ -72,11 +93,19 @@ select = [
     "UP",   # pyupgrade
     "B",    # flake8-bugbear
     "C4",   # flake8-comprehensions
+    "BLE",  # flake8-blind-except
+    "SIM",  # flake8-simplify
+    "RET",  # flake8-return
+    "PT",   # flake8-pytest-style
+    "RUF",  # Ruff-specific rules
 ]
 ignore = [
     "E501", # line-too-long (handled by formatter / long docstrings allowed)
     "B008", # do not perform function calls in argument defaults
 ]
+
+# 仅放行以下中文标点与数学符号，RUF001–RUF003 仍检查其他易混淆字符。
+allowed-confusables = ["，", "（", "）", "：", "；", "！", "｜", "–", "×", "ρ"]
 
 [tool.ruff.format]
 quote-style = "double"

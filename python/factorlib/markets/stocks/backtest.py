@@ -495,7 +495,7 @@ def _stock_backtest_result(
         roll_cost=zeros_t.copy(),
         turnover=raw_res["turnover"],
         positions=raw_res["positions"],
-        metrics=raw_res["metrics"],
+        metrics=dict(raw_res["metrics"]),
         extras=extras,
     )
 

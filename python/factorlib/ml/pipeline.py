@@ -14,7 +14,7 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import polars as pl
@@ -22,6 +22,7 @@ from numpy.typing import DTypeLike
 from scipy.stats import spearmanr
 
 from factorlib.core.config import MLConfig
+from factorlib.core.io import write_parquet_atomic
 from factorlib.core.labels import require_label_horizon
 from factorlib.core.panel import Panel
 from factorlib.core.preprocess import metric_mask
@@ -76,12 +77,15 @@ class WalkForwardResult:
             data_dict[f"pred_{m_name}"] = mat[d_idx, s_idx]
 
         df = pl.DataFrame(data_dict)
-        df.write_parquet(p)
+        write_parquet_atomic(p, df)
 
     def summary_table(self) -> str:
         """生成 Markdown 格式的多模型全样本外绩效对比表格。"""
         lines = [
-            "| 模型名称 (Model) | 样本外 RankIC | RankIC Std | ICIR | t-stat | 胜率 (Win Rate) | 评估天数 |",
+            (
+                "| 模型名称 (Model) | 样本外 RankIC | RankIC Std "
+                "| ICIR | t-stat | 胜率 (Win Rate) | 评估天数 |"
+            ),
             "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
         ]
         for m_name, m_stats in self.metrics.items():
@@ -118,7 +122,7 @@ def _calc_rank_ic(
         valid = metric_mask(mask[t] & np.isfinite(pred[t]), target[t])
         if np.sum(valid) < min_names:
             continue
-        corr, _ = spearmanr(pred[t, valid], target[t, valid])
+        corr = cast(float | np.float64, spearmanr(pred[t, valid], target[t, valid])[0])
         if not np.isnan(corr):
             daily_ics[n_days] = corr
             n_days += 1
@@ -180,7 +184,7 @@ class WalkForwardPipeline:
         feature_set: FeatureSetRecord | dict[str, Any] | None = None,
         factor_ids: Sequence[int] | None = None,
     ) -> WalkForwardPipeline:
-        """从 SQLite 因子库提取指定市场与状态的因子并构建流水线（兼容 `expression`/`code`/`dl_alpha`）。"""
+        """按市场与状态从 SQLite 因子库构建流水线（兼容 `expression`/`code`/`dl_alpha`）。"""
         require_label_horizon(panel.labels, config.target_label)
         eff_market = (
             str(market).strip().lower()
@@ -235,12 +239,14 @@ class WalkForwardPipeline:
                     loaded = registry.load_materialized_factor(f.id)
                     if loaded is None:
                         raise FileNotFoundError(
-                            f"因子 {f.id} ({f.factor_type}) 缺少可用物化文件: {f.materialization_path}"
+                            f"因子 {f.id} ({f.factor_type}) "
+                            f"缺少可用物化文件: {f.materialization_path}"
                         )
                     mat = loaded[0]
                 else:
                     raise ValueError(
-                        f"因子 {f.id} ({f.factor_type}) 既无 definition_json 也无 materialization_path"
+                        f"因子 {f.id} ({f.factor_type}) "
+                        "既无 definition_json 也无 materialization_path"
                     )
             else:
                 mat = np.asarray(engine.eval(f.canon_expr))

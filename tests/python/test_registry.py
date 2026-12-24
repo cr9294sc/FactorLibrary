@@ -290,7 +290,8 @@ def test_registry_reopen_and_transaction_rollback(registry: FactorRegistry, tmp_
     with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
         reopened.register_factor(factor, upsert=True)
     stored = registry.get_factor(factor_id)
-    assert stored is not None and stored.status == "candidate"
+    assert stored is not None
+    assert stored.status == "candidate"
     assert stored.metrics == []
 
 
@@ -299,17 +300,22 @@ def test_tracker_heartbeat_and_completion(registry: FactorRegistry, tmp_path: Pa
     progress = {"generation": 3}
     tracker.update_heartbeat(progress=progress, log_tail="第三代")
     run = registry.get_run(tracker.run_id)
-    assert run is not None and run.status == "running"
+    assert run is not None
+    assert run.status == "running"
     assert run.run_dir == str(tmp_path / "tracked")
     heartbeat = json.loads((tracker.run_dir / "heartbeat.json").read_text(encoding="utf-8"))
-    assert run.heartbeat_at and heartbeat["heartbeat_at"]
-    assert run.progress_json and json.loads(run.progress_json) == heartbeat["progress"] == progress
+    assert run.heartbeat_at
+    assert heartbeat["heartbeat_at"]
+    assert run.progress_json
+    assert json.loads(run.progress_json) == heartbeat["progress"] == progress
     assert run.log_tail == heartbeat["log_tail"] == "第三代"
 
     tracker.finish(n_evaluated=42)
     finished = registry.get_run(tracker.run_id)
     meta = json.loads((tracker.run_dir / "run_meta.json").read_text(encoding="utf-8"))
-    assert finished is not None and finished.finished_at and meta["finished_at"]
+    assert finished is not None
+    assert finished.finished_at
+    assert meta["finished_at"]
     assert finished.status == meta["status"] == "completed"
     assert finished.n_evaluated == meta["n_evaluated"] == 42
     assert finished.progress_json == run.progress_json

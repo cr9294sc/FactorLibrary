@@ -44,10 +44,7 @@ def dataset_files(raw_dir: Path, name: str) -> list[Path]:
     """
     base = Path(raw_dir) / name
     full = base / "full"
-    if full.is_dir():
-        files = sorted(full.glob("*.parquet"))
-    else:
-        files = sorted(base.glob("*.parquet"))
+    files = sorted(full.glob("*.parquet")) if full.is_dir() else sorted(base.glob("*.parquet"))
     if not files:
         raise RawDataError(f"数据集 {name!r} 未找到任何 Parquet 文件: {base}")
     return files

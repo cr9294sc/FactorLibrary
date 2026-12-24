@@ -58,7 +58,7 @@ class ASTNode:
         out: list[tuple[tuple[int, ...], ASTNode]] = [(prefix, self)]
         if isinstance(self, OpNode):
             for idx, child in enumerate(self.args):
-                out.extend(child.iter_nodes_with_path(prefix + (idx,)))
+                out.extend(child.iter_nodes_with_path((*prefix, idx)))
         return out
 
     def replace_at_path(self, path: tuple[int, ...], new_node: ASTNode) -> ASTNode:

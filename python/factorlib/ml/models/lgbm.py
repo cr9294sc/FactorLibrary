@@ -218,7 +218,9 @@ class LightGBMModel:
         if len(X) == 0:
             return np.empty((0,), dtype=np.float64)
 
-        return self.booster_.predict(X, num_iteration=self.best_iteration_)
+        predictions = self.booster_.predict(X, num_iteration=self.best_iteration_)
+        assert isinstance(predictions, np.ndarray)
+        return predictions
 
     def get_feature_importances(self, importance_type: str = "gain") -> dict[str, float]:
         """获取特征重要性映射字典。"""

@@ -389,7 +389,7 @@ def resolve_sector_ids_causal(
     for j in range(n_cols):
         col = sub[:, j]
         fin = col[np.isfinite(col) & (col >= 0)]
-        codes.append(int(round(float(fin[-1]))) if len(fin) > 0 else 0)
+        codes.append(round(float(fin[-1])) if len(fin) > 0 else 0)
 
     uniq = sorted(set(codes))
     mapping = {val: idx for idx, val in enumerate(uniq)}
@@ -459,7 +459,7 @@ def prepare_dl_panel_data(
         )
         selected = [f for f in fallback_order if f in panel.fields]
     if not selected:
-        selected = [k for k in panel.fields.keys() if k not in ("sector", "industry_code")][:6]
+        selected = [k for k in panel.fields if k not in ("sector", "industry_code")][:6]
     if not selected:
         raise ValueError("Panel 中未找到任何可用输入特征")
 
@@ -581,7 +581,7 @@ def assert_folds_no_leakage(
 
 
 def build_dl_folds(
-    dates: Sequence[Any],
+    dates: Sequence[Any] | np.ndarray,
     *,
     horizon: int = 5,
     purge_window: int = 5,

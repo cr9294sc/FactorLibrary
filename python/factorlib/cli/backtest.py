@@ -8,6 +8,7 @@ import json
 import logging
 from dataclasses import replace
 from datetime import date, datetime
+from io import StringIO
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from factorlib.core.backtest import run_backtest
 from factorlib.core.config import CapitalConfig
 from factorlib.core.errors import ConfigError
 from factorlib.core.evaluate import evaluate_factor_v4_stats
+from factorlib.core.io import write_csv_atomic, write_json_atomic, write_text_atomic
 from factorlib.core.panel import Panel
 from factorlib.core.panel_utils import cs_zscore_matrix, iso_str, slice_panel, to_json_safe
 from factorlib.core.portfolio import build_portfolio_weights, compute_daily_returns_from_prices
@@ -459,7 +461,7 @@ def run_stocks_backtest_cli(args: argparse.Namespace, root_dir: Path | None = No
         market="stocks",
     )
     csv_file = out_dir / "daily_equity.csv"
-    result.to_dataframe().write_csv(csv_file)
+    write_csv_atomic(csv_file, result.to_dataframe())
 
     summary = summary_dict(result, v4_stats=v4_stats, probe_report=probe_rep)
     summary["profile"] = args.profile
@@ -476,7 +478,7 @@ def run_stocks_backtest_cli(args: argparse.Namespace, root_dir: Path | None = No
         summary["bridge_audit"] = bridge_report.to_dict()
 
     metrics_file = out_dir / "metrics.json"
-    metrics_file.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    write_json_atomic(metrics_file, to_json_safe(summary), indent=2)
 
     logging.info(f"[PASS] 诊断报告已落盘: {html_file}")
     logging.info(f"[PASS] 指标汇总已落盘: {metrics_file}")
@@ -787,11 +789,8 @@ def run_futures_backtest_cli(args: argparse.Namespace, root_dir: Path | None = N
     )
 
     if args.output_dir is not None:
-        args.output_dir.mkdir(parents=True, exist_ok=True)
-        (args.output_dir / "metrics.json").write_text(
-            json.dumps(summary_payload, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        with (args.output_dir / "daily_equity.csv").open("w", newline="", encoding="utf-8") as fh:
+        write_json_atomic(args.output_dir / "metrics.json", summary_payload, indent=2)
+        with StringIO(newline="") as fh:
             writer = csv.writer(fh)
             writer.writerow(
                 [
@@ -828,6 +827,7 @@ def run_futures_backtest_cli(args: argparse.Namespace, root_dir: Path | None = N
                         f"{float(bench_ret[i]):.6f}",
                     ]
                 )
+            write_text_atomic(args.output_dir / "daily_equity.csv", fh.getvalue())
 
     print(json.dumps(summary_payload, ensure_ascii=False, indent=2))
     return 0
@@ -951,7 +951,7 @@ def _run_classic(
     # 导出逐日财务流水账 CSV
     df = result.to_dataframe()
     csv_file = out_dir / "daily_equity.csv"
-    df.write_csv(csv_file)
+    write_csv_atomic(csv_file, df)
     logging.info(f"[PASS] 每日资产流水记录已导出: {csv_file}")
 
     # 保存元数据与摘要
@@ -961,6 +961,6 @@ def _run_classic(
         indent=2,
         ensure_ascii=False,
     )
-    summary_file.write_text(summary, encoding="utf-8")
+    write_text_atomic(summary_file, summary)
     print(summary)
     return 0

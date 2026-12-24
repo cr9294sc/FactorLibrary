@@ -85,7 +85,8 @@ def test_validate_synthetic_panel(
     validate = [*data, "validate", "--market", market, "--panel-dir", version, "--json"]
     assert cli_main(validate) == 0
     (panel,) = json.loads(capsys.readouterr().out)["panels"]
-    assert panel["market"] == market and panel["records"] > 0
+    assert panel["market"] == market
+    assert panel["records"] > 0
     meta = tmp_path / version / "meta.json"
     payload = json.loads(meta.read_text(encoding="utf-8"))
     payload["panel_version"] = "corrupt"
@@ -116,7 +117,8 @@ def test_seed_catalog(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Non
     capsys.readouterr()
     assert cli_main([*factor, "catalog", "--db", "data/registry/synthetic.sqlite"]) == 0
     factors = json.loads(capsys.readouterr().out)
-    assert factors and all(f["source"] == "seed" for f in factors)
+    assert factors
+    assert all(f["source"] == "seed" for f in factors)
 
 
 @pytest.mark.parametrize(
@@ -142,7 +144,8 @@ def test_synthetic_backtest(tmp_path: Path, options: tuple[str, ...]) -> None:
         == 0
     )
     metrics = json.loads((tmp_path / "bt/metrics.json").read_text(encoding="utf-8"))
-    assert metrics and (tmp_path / "bt/daily_equity.csv").stat().st_size > 0
+    assert metrics
+    assert (tmp_path / "bt/daily_equity.csv").stat().st_size > 0
     if options[0] == "stocks":
         assert metrics["profile"] == metrics["portfolio_mode"] == "quantile"
 

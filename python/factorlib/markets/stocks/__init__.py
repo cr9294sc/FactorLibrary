@@ -23,11 +23,11 @@ from factorlib.markets.stocks.panel_loader import (
 from factorlib.markets.stocks.profile import StocksProfile
 
 __all__ = [
+    "STOCK_AUX_BACKTEST_FIELDS",
     "BarraRiskModelStore",
     "BridgeAuditReport",
     "DynamicWLSResult",
     "RiskView",
-    "STOCK_AUX_BACKTEST_FIELDS",
     "SignalBridge",
     "StockPanelData",
     "StockPanelLoader",

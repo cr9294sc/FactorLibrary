@@ -259,7 +259,7 @@ def _evaluate_factor_matrix_core(
     if force_sign is not None:
         sign = 1 if force_sign >= 0 else -1
     else:
-        train_idx = split_indices.get("train", np.arange(T))
+        train_idx = split_indices["train"]
         s_train = int(train_idx[0])
         e_train = int(train_idx[-1]) + 1
         f_train = np.asfortranarray(factor_mat[s_train:e_train])
@@ -685,10 +685,7 @@ def evaluate_factor_v4_stats(
         )
         ret_1d = first_lbl
 
-    if "y_5" in panel.labels:
-        ret_5d = panel.labels["y_5"][eval_idx]
-    else:
-        ret_5d = ret_1d
+    ret_5d = panel.labels["y_5"][eval_idx] if "y_5" in panel.labels else ret_1d
 
     ic_series = np.full(T, np.nan, dtype=np.float64)
     rank_ic_series = np.full(T, np.nan, dtype=np.float64)

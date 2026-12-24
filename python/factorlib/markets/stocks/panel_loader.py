@@ -1,9 +1,11 @@
 """A 股标准面板加载器与截面数据容器 (markets/stocks/panel_loader.py)。
 
 按白皮书第 17 节与审查重构计划 (P0-11, P1-07) 设计:
-- 严格遵循因果无前视原则加载 A 股原始 Parquet 行情 (bar_1d, trade_status, instruments_info, ex_factor, industry_sw, benchmark)；
-- 构造严格无日内前视的执行价代理 (默认 T+1 复权开盘价 open_adj, 修复全天 VWAP 吞噬 37% 反转收益缺陷)；
-- 规范生成基础股票池掩码 BaseUnivMask (非停牌、非 ST/*ST、上市存续期) 与涨跌停掩码 LimitMask (封死涨跌停与一字板不可交易)；
+- 严格遵循因果无前视原则加载 A 股原始 Parquet 行情
+  (bar_1d, trade_status, instruments_info, ex_factor, industry_sw, benchmark)；
+- 构造无日内前视的执行价代理 (默认 T+1 复权开盘价 open_adj, 修复全天 VWAP 吞噬 37% 反转收益缺陷)；
+- 规范生成基础股票池掩码 BaseUnivMask (非停牌、非 ST/*ST、上市存续期)
+  与涨跌停掩码 LimitMask (封死涨跌停与一字板不可交易)；
 - 按照自然日精确计算 StockListedDays，为 dropNewStock 算子提供无漂移时间轴；
 - 封装为 StockPanelData 容器，向下兼容对账脚本字典访问，并提供 to_panel() 导出标准 core.Panel 实例。
 """
@@ -12,6 +14,7 @@ from __future__ import annotations
 
 import glob
 import json
+import logging
 import os
 import tempfile
 import time
@@ -31,6 +34,8 @@ from factorlib.core.io import write_json_atomic, write_parquet_atomic
 from factorlib.core.labels import STOCK_LABEL_HORIZONS, validate_label_clocks
 from factorlib.core.panel import Panel
 from factorlib.markets.stocks.config import StockDataConfig, stock_config_hash
+
+_logger = logging.getLogger(__name__)
 
 STOCK_AUX_BACKTEST_FIELDS: frozenset[str] = frozenset(
     {
@@ -93,7 +98,8 @@ class StockPanelData:
     Attributes:
         dates: 交易日历列表 (格式通常为 YYYYMMDD 或 YYYY-MM-DD 字符串)
         symbols: 股票标的代码列表 (格式如 '000001.XSHE', '600519.XSHG')
-        fields: 核心行情矩阵字典 (T x N, order='F')，包含 close_hfq, open_adj, high_adj, low_adj, vwap_adj, amount, log_amount, volume, c2c_ret
+        fields: 核心行情矩阵字典 (T x N, order='F')，包含
+            close_hfq, open_adj, high_adj, low_adj, vwap_adj, amount, log_amount, volume, c2c_ret
         base_univ_mask: 基础股票池布尔矩阵 (T x N)，剔除停牌、ST/*ST 与未上市/退市
         limit_mask: 涨跌停与一字板不可交易掩码矩阵 (T x N)，可交易为 1.0，封死/一字板为 NaN
         is_suspended: 停牌布尔矩阵 (T x N)
@@ -536,7 +542,7 @@ class StockPanelLoader:
                     out[seg_start:t_i, :] = snap_mat[pos, :]
                 pos = new_pos
                 seg_start = t_i
-        if pos >= 0 and T > seg_start:
+        if pos >= 0 and seg_start < T:
             out[seg_start:T, :] = snap_mat[pos, :]
         return out
 
@@ -693,18 +699,28 @@ class StockPanelLoader:
             inst_df = pl.read_parquet(inst_file).select(
                 ["order_book_id", "listed_date", "de_listed_date"]
             )
-            for row in inst_df.iter_rows():
-                s, l_str, d_str = row[0], row[1], row[2]
-                if l_str:
+            for symbol, listed, delisted in inst_df.iter_rows():
+                for field_name, raw_date, target in (
+                    ("listed_date", listed, listed_dates),
+                    ("de_listed_date", delisted, delisted_dates),
+                ):
+                    if raw_date is None or raw_date == "":
+                        continue
+                    if field_name == "de_listed_date" and raw_date in ("0000-00-00", "None"):
+                        continue
                     try:
-                        listed_dates[s] = datetime.strptime(l_str[:10], "%Y-%m-%d").date()
-                    except Exception:
-                        pass
-                if d_str and d_str not in ("0000-00-00", "None", ""):
-                    try:
-                        delisted_dates[s] = datetime.strptime(d_str[:10], "%Y-%m-%d").date()
-                    except Exception:
-                        pass
+                        parsed = datetime.strptime(raw_date[:10], "%Y-%m-%d").date()
+                    except (TypeError, ValueError) as exc:
+                        _logger.warning(
+                            "%s 中 %s 的 %s=%r 无法解析，跳过该日期: %s",
+                            inst_file,
+                            symbol,
+                            field_name,
+                            raw_date,
+                            exc,
+                        )
+                        continue
+                    target[symbol] = parsed
 
         # 7. 构建矩阵映射索引
         date_map = {d: i for i, d in enumerate(dates)}
@@ -805,8 +821,8 @@ class StockPanelLoader:
 
         # 11. 构造 LimitMask (涨跌停与一字板不可交易掩码) 与分方向买卖可执行掩码
         # 规则:
-        # - limit_mask: 信号日 T 的双边风控过滤掩码，可交易处为 1.0，收盘涨跌停/一字板处为 NaN (适配 trdMask)
-        # - can_buy_mask: 买入端掩码，拦截开盘涨停 / 一字涨停 / 停牌 / 无成交 (不再误拦截可买入的跌停股)
+        # - limit_mask: 信号日 T 双边掩码，可交易处为 1.0，收盘涨跌停/一字板处为 NaN (适配 trdMask)
+        # - can_buy_mask: 拦截开盘涨停 / 一字涨停 / 停牌 / 无成交 (不再误拦截可买入的跌停股)
         # - can_sell_mask: 卖出端掩码，拦截收盘跌停 / 一字跌停 / 停牌 / 无成交 (不再误删涨停盈利股)
         eps = 1e-4
         is_limit_up = np.isfinite(limit_up_mat) & (close_mat >= limit_up_mat - eps)
@@ -1062,7 +1078,7 @@ def build_stock_panel(
     cfg: StockDataConfig,
     show_progress: bool = True,
 ) -> tuple[pl.DataFrame, pl.DataFrame, dict[str, Any]]:
-    """构建 A 股标准研究面板并持久化至 `cfg.panel_dir`（panel_daily.parquet / labels.parquet / meta.json）。"""
+    """构建 A 股标准研究面板并持久化至 `cfg.panel_dir`。"""
     del show_progress
     with stage_stock_panel(cfg) as staged:
         return _build_stock_panel(cfg, staged)
@@ -1082,7 +1098,7 @@ def _build_stock_panel(
     )
 
     # 基础股票池掩码 (BaseUnivMask) 保持与 StockPanelLoader.load 一致（剔除停牌、ST 与存续期外）；
-    # 新股过滤阈值 (min_listed_days, 如 120 / 60) 交由后处理算子 dropNewStock 在滚动窗口求值后按需执行，
+    # 新股过滤阈值 (min_listed_days) 交由后处理算子 dropNewStock 在滚动窗口求值后按需执行，
     # 避免在 AST 时序算子 (ts_corr / ts_std) 预热阶段提前屏蔽早期有效行情。
     panel = sdata.to_panel(horizons=cfg.label_horizons)
     T, N = panel.shape

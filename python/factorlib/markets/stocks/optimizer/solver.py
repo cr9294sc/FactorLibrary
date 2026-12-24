@@ -18,7 +18,7 @@ from .config import ConvexOptimizerConfig
 try:  # pragma: no cover - 依赖探测分支
     import cvxpy as cp
 except ImportError:  # pragma: no cover - 无 cvxpy 的纯 NumPy 环境
-    cp = None  # type: ignore[assignment]
+    cp = None
 
 _EPS = 1e-12
 
@@ -265,10 +265,7 @@ class ConvexOptimizer:
         alpha_clean = np.where(investable, alpha_arr, 0.0)
 
         suspend = _bool_vector(mask_suspend, n, "mask_suspend", False)
-        if self.cfg.respect_t_close_suspend:
-            locked = (~investable) | suspend
-        else:
-            locked = ~investable
+        locked = ~investable | suspend if self.cfg.respect_t_close_suspend else ~investable
 
         if self.cfg.benchmark_weight_mode == "constituent":
             if wb is None:
@@ -279,8 +276,12 @@ class ConvexOptimizer:
             wb_arr = _vector_or_none(wb, n, "wb")
         if wb_arr is not None:
             wb_arr = np.where(np.isfinite(wb_arr), wb_arr, 0.0)
-        neutral = self.cfg.benchmark_weight_mode == "absolute_neutral" or wb_arr is None
-        w_base = np.zeros(n, dtype=np.float64) if neutral else wb_arr.copy()
+        if self.cfg.benchmark_weight_mode == "absolute_neutral" or wb_arr is None:
+            neutral = True
+            w_base = np.zeros(n, dtype=np.float64)
+        else:
+            neutral = False
+            w_base = wb_arr.copy()
 
         ema_arr = _vector_or_none(alpha_ema, n, "alpha_ema")
         if ema_arr is not None:
@@ -423,16 +424,32 @@ class ConvexOptimizer:
         solvers = self._solver_order()
         attempts: list[str] = []
         last_error = "无可用求解器"
+        solve_errors: tuple[type[Exception], ...] = (
+            cvxpy.error.SolverError,
+            cvxpy.error.DCPError,
+            cvxpy.error.DGPError,
+            cvxpy.error.DPPError,
+            ImportError,
+            OSError,
+            RuntimeError,
+            ValueError,
+            ArithmeticError,
+        )
         for level in (1, 2):
             if level == 2 and not self.cfg.allow_slack_fallback:
                 break
             problem, variables = self._build_problem(ctx, relaxed=(level == 2))
             for solver in solvers:
                 attempts.append(solver)
+                errors = solve_errors
                 try:
+                    if solver == "MOSEK":
+                        import mosek
+
+                        errors = (*solve_errors, mosek.Error)
                     with self._mosek_license_env():
                         problem.solve(solver=solver, **self._solver_kwargs(solver))
-                except Exception as exc:  # noqa: BLE001 - 逐求解器容错
+                except errors as exc:
                     last_error = f"{solver}: {type(exc).__name__}: {exc}"
                     continue
                 status = str(problem.status)
@@ -477,7 +494,7 @@ class ConvexOptimizer:
         weights: np.ndarray,
         cash: float,
     ) -> np.ndarray:
-        """若启用 `hysteresis_band > 0`，将微幅调仓 (`|w - w_prev| < band`) 吸回旧持仓并重分配剩余权重。"""
+        """启用滞回带时，保留带内旧持仓并重分配剩余权重。"""
         band = float(self.cfg.hysteresis_band)
         if band <= 0.0 or ctx.initial_build:
             return weights
@@ -524,6 +541,7 @@ class ConvexOptimizer:
 
     def _build_problem(self, ctx: _SolveContext, *, relaxed: bool) -> tuple[Any, dict[str, Any]]:
         """构造 cvxpy 问题；``relaxed=True`` 时引入风格/行业/换手的 L1 松弛。"""
+        assert cp is not None
         n = ctx.n_symbols
         w = cp.Variable(n)
         buy = cp.Variable(n, nonneg=True)
@@ -594,6 +612,7 @@ class ConvexOptimizer:
         industry_slacks: list[Any],
     ) -> None:
         """追加风格与行业暴露偏离约束（可带 L1 松弛）。"""
+        assert cp is not None
         if ctx.exposures is not None:
             for pos, col in enumerate(ctx.style_columns):
                 delta = self._style_delta(ctx.style_names[pos])
@@ -628,6 +647,7 @@ class ConvexOptimizer:
 
     def _risk_expression(self, var: Any, ctx: _SolveContext) -> Any:
         """构造低秩因子风险 + 对角特质风险二次型 ``||L^T y||^2 + sum(spec_var*resid^2)``。"""
+        assert cp is not None
         expr: Any = 0.0
         residual = var - ctx.w_base
         if ctx.exposures is not None and ctx.factor_cov_sqrt is not None:

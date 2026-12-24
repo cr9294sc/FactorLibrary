@@ -65,9 +65,9 @@ class BacktestResult:
         }
         t_len = len(self.dates)
         for k, v in self.extras.items():
-            if isinstance(v, np.ndarray) and v.ndim == 1 and len(v) == t_len:
-                cols[k] = v
-            elif isinstance(v, list) and len(v) == t_len:
+            if (isinstance(v, np.ndarray) and v.ndim == 1 and len(v) == t_len) or (
+                isinstance(v, list) and len(v) == t_len
+            ):
                 cols[k] = v
         return pl.DataFrame(cols)
 
@@ -147,7 +147,7 @@ def run_fast_backtest(
     fee_rate: float = 0.0001,
     slippage_bps: float = 1.0,
     init_cash: float = 10_000_000.0,
-) -> dict[str, Any]:
+) -> factorlib_core._Fast:
     """执行快速连续权重回测 (基于 Rust 内核)。"""
     return factorlib_core.run_fast_backtest(
         weights=np.asfortranarray(weights, dtype=np.float64),

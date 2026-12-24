@@ -157,8 +157,10 @@ def test_dl_signal_coverage_and_scaler_ignore_missing_targets() -> None:
     ]
     assert not full.signal_mask[:3, 0].any()
     assert full.signal_mask[3:, 0].all()
-    assert full.loss_mask[3, 0] and not sparse.loss_mask[3, 0]
-    assert sparse.signal_mask[10].all() and not sparse.loss_mask[10].any()
+    assert full.loss_mask[3, 0]
+    assert not sparse.loss_mask[3, 0]
+    assert sparse.signal_mask[10].all()
+    assert not sparse.loss_mask[10].any()
     np.testing.assert_array_equal(full.signal_mask, sparse.signal_mask)
     np.testing.assert_array_equal(full.x_raw_norm, sparse.x_raw_norm)
     scalers = [full.fit_scaler(train), sparse.fit_scaler(train)]
@@ -238,7 +240,7 @@ def test_dl_missing_target_does_not_fall_back() -> None:
 def test_dl_long_label_and_short_folds() -> None:
     resolved = DLTrainConfig(target_label="y_idio_20").resolved()
     assert resolved["purge_window"] == 21
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="未知或非法预测标签 'other_20'"):
         DLTrainConfig(target_label="other_20").resolved()
     panel = create_synthetic_stocks_panel(n_days=140, n_symbols=10, seed=5)
     folds, _ = build_dl_folds(panel.dates, horizon=20, prefer_yearly=False)
@@ -422,6 +424,7 @@ def test_dl_alpha_end_to_end_with_extension_and_three_gate_audit(tmp_path: Path)
         },
     )
 
+    assert rcp.recipe_id is not None
     args = train.parse_dl_args(
         [
             "--recipe",
@@ -448,14 +451,16 @@ def test_dl_alpha_end_to_end_with_extension_and_three_gate_audit(tmp_path: Path)
     assert len(cands) == 1
     dl_rec = cands[0]
     assert dl_rec.factor_type == "dl_alpha"
-    assert dl_rec.materialization_path and Path(dl_rec.materialization_path).exists()
+    assert dl_rec.materialization_path
+    assert Path(dl_rec.materialization_path).exists()
     assert (runs_dir / "dl_e2e_test_1" / "fold_diagnostics.json").exists()
     assert (runs_dir / "dl_e2e_test_1" / "audit_report.json").exists()
 
     # 额外注册 2 个同 FeatureSet 家族变体，检验 M8.3 同族变体去重 (>2 个触发 family_dedup_dropped)
     from factorlib.dl.materialize import evaluate_and_materialize_dl_alpha
 
-    fid_list = [int(dl_rec.id)]
+    assert dl_rec.id is not None
+    fid_list = [dl_rec.id]
     for v_idx in (2, 3):
         mat_v = np.asfortranarray(
             np.tanh(sig_feat) * (0.2 + 0.05 * v_idx) + rng.normal(0.0, 0.2, size=base.shape)
@@ -597,7 +602,7 @@ def test_dl_seed_chunk_and_memory_parity() -> None:
 def test_dl_budget_aborts_before_training() -> None:
     panel = create_synthetic_futures_panel(n_days=90, seed=17)
     cfg = DLTrainConfig(memory_budget_mb=1e-6, device="cpu", prefer_yearly_folds=False)
-    with pytest.raises(MemoryError, match="DL 特征立方体.*超过内存预算"):
+    with pytest.raises(MemoryError, match=r"DL 特征立方体.*超过内存预算"):
         train_dl_walk_forward(panel, feature_names=["close", "volume"], config=cfg)
 
 
@@ -625,4 +630,5 @@ def test_dl_readonly_barra_exposure(feature_norm: str) -> None:
     )
     np.testing.assert_array_equal(data.x_raw_norm[..., 0], expected)
     np.testing.assert_array_equal(panel.fields["size"], before)
-    assert not panel.fields["size"].flags.writeable and not panel.mask.flags.writeable
+    assert not panel.fields["size"].flags.writeable
+    assert not panel.mask.flags.writeable

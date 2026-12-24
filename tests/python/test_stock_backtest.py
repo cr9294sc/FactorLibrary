@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 import factorlib_core
 import numpy as np
@@ -106,8 +107,12 @@ def test_market_profile_registry_and_contracts() -> None:
 
     f_rules = f_prof.execution_rules()
     s_rules = s_prof.execution_rules()
-    assert f_rules.t_plus_one is False and f_rules.allow_short is True and f_rules.lot_size == 1
-    assert s_rules.t_plus_one is True and s_rules.allow_short is False and s_rules.lot_size == 100
+    assert f_rules.t_plus_one is False
+    assert f_rules.allow_short is True
+    assert f_rules.lot_size == 1
+    assert s_rules.t_plus_one is True
+    assert s_rules.allow_short is False
+    assert s_rules.lot_size == 100
 
     s_cost = s_prof.cost_model()
     assert s_cost.min_commission >= 0.0
@@ -286,9 +291,11 @@ def test_stocks_portfolio_and_dual_profile_workflow() -> None:
     assert isinstance(bt_res, BacktestResult)
     assert np.all(bt_res.margin_used == 0.0)
     assert np.all(bt_res.roll_cost == 0.0)
-    assert "tax" in bt_res.extras and "blocked_orders" in bt_res.extras
+    assert "tax" in bt_res.extras
+    assert "blocked_orders" in bt_res.extras
     df = bt_res.to_dataframe()
-    assert "tax" in df.columns and "blocked_orders" in df.columns
+    assert "tax" in df.columns
+    assert "blocked_orders" in df.columns
 
     # 3. evaluate_factor 与 run_factor_workflow 在 StocksProfile 上完整跑通
     eval_res = evaluate_factor(
@@ -338,7 +345,8 @@ def test_build_stock_panel_and_profile_load_derived(tmp_path: Path) -> None:
     prof = get_profile("stocks")
     panel = prof.load_panel(PanelSpec(version="v1", panel_dir=cfg.panel_dir))
     assert panel.meta["market"] == "stocks"
-    assert "y_1" in panel.labels and "y_5" in panel.labels
+    assert "y_1" in panel.labels
+    assert "y_5" in panel.labels
     assert "bench_fwd_open_1" in panel.aux_fields
     assert "bench_fwd_open_1" not in panel.fields
 
@@ -548,7 +556,7 @@ def test_official_benchmark_loader_does_not_fill_gaps(tmp_path: Path) -> None:
     np.testing.assert_allclose(daily, [np.nan, 0.05, np.nan, np.nan, 102 / 101 - 1])
 
 
-def _check_ledger_row(actual: dict[str, Any], expected: dict[str, Any]) -> None:
+def _check_ledger_row(actual: Mapping[str, object], expected: dict[str, Any]) -> None:
     assert actual.keys() == expected.keys()
     for key, value in expected.items():
         if key == "unfilled_orders":
@@ -571,8 +579,15 @@ def test_stock_ledger_batch_and_daily_oracle(flat_fee_rate: float) -> None:
     split = np.ones_like(prices)
     dividend = np.zeros_like(prices)
     split[2], dividend[2] = 2.0, 0.2
-    benchmark = np.arange(len(prices)) * 0.001
-    costs = {
+    benchmark = np.arange(len(prices), dtype=np.float64) * 0.001
+
+    class LedgerCosts(TypedDict):
+        init_cash: float
+        slip_ticks: float
+        slip_bps: float
+        flat_fee_rate: float
+
+    costs: LedgerCosts = {
         "init_cash": 10_000.0,
         "slip_ticks": 2.0,
         "slip_bps": 3.0,
@@ -608,9 +623,10 @@ def test_stock_ledger_batch_and_daily_oracle(flat_fee_rate: float) -> None:
     assert daily.keys() == batch.keys()
     for key, value in batch.items():
         if key == "metrics":
-            assert daily[key].keys() == value.keys()
+            assert isinstance(value, dict)
+            assert daily["metrics"].keys() == value.keys()
             for metric, expected in value.items():
-                np.testing.assert_equal(daily[key][metric], expected, err_msg=metric)
+                np.testing.assert_equal(daily["metrics"][metric], expected, err_msg=metric)
         else:
             np.testing.assert_equal(daily[key], value, err_msg=key)
     assert [o["reason"] for o in daily["unfilled_orders"]] == [

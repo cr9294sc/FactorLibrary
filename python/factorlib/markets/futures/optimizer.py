@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -866,7 +866,7 @@ class FuturesPortfolioOptimizer:
                 )
                 return FuturesSolveResult(
                     weights=w_full,
-                    objective=float(prob.value or 0.0),
+                    objective=float(cast(float, prob.value or 0.0)),
                     solver_used=solver_used,
                     fallback_level=level,
                     status=solve_status,
@@ -925,6 +925,7 @@ class FuturesPortfolioOptimizer:
             mult_mat, mr_mat = _resolve_margin_and_multiplier_mats(panel, self.adapter)
             if margin_row is None:
                 margin_row = mr_mat[t_idx]
+        assert margin_row is not None
         if (exec_vol_ok_row is None and self.cfg.min_exec_volume_20d_rate > 0.0) or (
             one_lot_ok_row is None and self.cfg.min_lot_capital > 0.0
         ):
@@ -1026,7 +1027,7 @@ class FuturesPortfolioOptimizer:
                 raw_w = np.zeros(N, dtype=np.float64)
                 if pos_out is not None:
                     if hasattr(pos_out, "items") and callable(pos_out.items):
-                        for k_s, val in pos_out.items():
+                        for k_s, val in cast(Mapping[object, float], pos_out).items():
                             j_idx = sym_to_idx.get(str(k_s))
                             if j_idx is not None and val is not None and np.isfinite(float(val)):
                                 raw_w[j_idx] = float(val)

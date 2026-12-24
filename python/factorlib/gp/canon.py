@@ -2,19 +2,32 @@
 
 严格遵循白皮书 3.1 节与 7.3 节设计：
 - 调用 Rust 内核的代数化简引擎（交换律排序、幂等折叠、单调压缩、退化阻断）；
-- 将化简后的紧凑 DSL 表达式同步回写为 `Individual` 的 `root`, `canon_expr`, `canon_hash`, `n_nodes`, `depth`；
+- 将化简后的 DSL 表达式同步回写为 `Individual` 的 `root`、`canon_expr`、
+  `canon_hash`、`n_nodes` 和 `depth`。
 - 支持单树实时规范化与整代种群 Rayon 批并行规范化去重。
 """
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from typing import Any
 
 import factorlib_core
 
+from factorlib.core.errors import FactorLibError
 from factorlib.gp.primitives import PrimitiveSet
 from factorlib.gp.tree import ASTNode, Individual, parse_dsl_to_tree
+
+logger = logging.getLogger(__name__)
+
+
+def _rebuild_root(node: ASTNode, canon_expr: str, pset: PrimitiveSet) -> ASTNode:
+    try:
+        return parse_dsl_to_tree(canon_expr, pset, expected_type=node.return_type)
+    except (ValueError, TypeError, LookupError, RuntimeError, ArithmeticError, FactorLibError):
+        logger.warning("无法从规范表达式 %r 重建语法树，保留原树", canon_expr, exc_info=True)
+        return node
 
 
 def canonicalize_node(
@@ -25,16 +38,13 @@ def canonicalize_node(
     """对单个 `ASTNode` 执行 Rust 代数规范化并返回 `Individual`。"""
     raw_expr = node.to_expr()
     available = list(pset.fields) if pset is not None else None
-    info: dict[str, Any] = factorlib_core.parse_and_canonicalize(raw_expr, available)
+    info = factorlib_core.parse_and_canonicalize(raw_expr, available)
 
     canon_expr = str(info["canon_expr"])
     is_degen = bool(info["is_degenerate"])
     root_node = node
     if sync_tree and pset is not None and not is_degen and canon_expr != raw_expr:
-        try:
-            root_node = parse_dsl_to_tree(canon_expr, pset, expected_type=node.return_type)
-        except Exception:
-            root_node = node
+        root_node = _rebuild_root(node, canon_expr, pset)
 
     return Individual(
         root=root_node,
@@ -80,10 +90,7 @@ def canonicalize_population(
         is_degen = bool(info["is_degenerate"])
         root_node = ind.root
         if sync_tree and pset is not None and not is_degen and canon_expr != raw_e:
-            try:
-                root_node = parse_dsl_to_tree(canon_expr, pset, expected_type=ind.root.return_type)
-            except Exception:
-                root_node = ind.root
+            root_node = _rebuild_root(ind.root, canon_expr, pset)
 
         out.append(
             Individual(

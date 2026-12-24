@@ -972,9 +972,7 @@ def test_futures_closed_loop_full_pipeline_perturbation(tmp_path: Path):
             for d_i, d in enumerate(dates):
                 is_pert = perturb_from is not None and d > perturb_from
                 # RB 在 d_i==15 正常换月；MA 仅在扰动端于 d_i==32 额外换月
-                if sym == "RB" and d_i >= 15:
-                    dom_c = c2
-                elif sym == "MA" and is_pert and d_i >= 32:
+                if (sym == "RB" and d_i >= 15) or (sym == "MA" and is_pert and d_i >= 32):
                     dom_c = c2
                 else:
                     dom_c = c1

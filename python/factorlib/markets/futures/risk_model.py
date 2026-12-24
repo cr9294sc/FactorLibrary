@@ -75,7 +75,7 @@ def resolve_panel_sector_names(panel: Panel) -> list[str]:
         fin = col[np.isfinite(col)]
         if fin.size == 0:
             continue
-        code = int(round(float(fin[-1])))
+        code = round(float(fin[-1]))
         if code in code_to_name:
             out[j] = code_to_name[code]
         elif 1 <= code <= len(FUTURES_SECTOR_NAMES):
@@ -103,8 +103,7 @@ def build_asset_sector_mask(
         return np.ones(N, dtype=bool)
 
     effective_set = allowed_by_cls & req_sectors if req_sectors else allowed_by_cls
-    mask_n = np.array([sec in effective_set for sec in sym_sectors], dtype=bool)
-    return mask_n
+    return np.array([sec in effective_set for sec in sym_sectors], dtype=bool)
 
 
 def compute_chained_daily_returns(
@@ -409,7 +408,7 @@ class FuturesRiskModel:
         for h in horizons:
             h_int = max(1, int(h))
             lbl = np.full((T, N), np.nan, dtype=np.float64, order="F")
-            if T > h_int:
+            if h_int < T:
                 for t in range(T - h_int):
                     win = u[t + 1 : t + 1 + h_int, :]
                     valid = np.all(np.isfinite(win), axis=0)

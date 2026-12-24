@@ -222,7 +222,7 @@ def test_futures_oracle_parity_30_days_mixed_scenarios():
 def test_deferred_roll_old_contract_lock_and_zero_jump_pnl():
     """T2: 换月日旧合约被锁死进入 PendingRollLot, 解禁日精确平仓且无跨合约跳空盈利。"""
     t_len, n = 5, 1
-    specs = [
+    specs: list[factorlib_core._FuturesSpec] = [
         {
             "symbol": "RB",
             "multiplier": 10.0,
@@ -279,7 +279,7 @@ def test_deferred_roll_old_contract_lock_and_zero_jump_pnl():
 def test_dynamic_multiplier_fb_500_to_10_roll():
     """T3: 动态 2D 乘数切换 (FB 500 -> 10) 与 prev_multiplier_mat 换月核算精度。"""
     t_len, n = 4, 1
-    specs = [
+    specs: list[factorlib_core._FuturesSpec] = [
         {
             "symbol": "FB",
             "multiplier": 10.0,

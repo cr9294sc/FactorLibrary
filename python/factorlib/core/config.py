@@ -365,16 +365,10 @@ def ml_config_from_dict(raw: dict[str, Any]) -> MLConfig:
     lgb_sec = _section(raw, "lightgbm")
 
     status_raw = raw.get("features_status", ["accepted", "active"])
-    if isinstance(status_raw, str):
-        status_tuple = (status_raw,)
-    else:
-        status_tuple = tuple(status_raw)
+    status_tuple = (status_raw,) if isinstance(status_raw, str) else tuple(status_raw)
 
     models_raw = raw.get("models", ["equal_weight", "rolling_icir", "ridge", "lightgbm"])
-    if isinstance(models_raw, str):
-        models_tuple = (models_raw,)
-    else:
-        models_tuple = tuple(models_raw)
+    models_tuple = (models_raw,) if isinstance(models_raw, str) else tuple(models_raw)
 
     return MLConfig(
         target_label=str(raw.get("target_label", "y_5")),

@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, cast
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -32,6 +32,11 @@ from factorlib.markets.stocks.barra import compute_constrained_wls_idiosyncratic
 from factorlib.markets.stocks.panel_loader import benchmark_metadata
 
 _LOG = logging.getLogger(__name__)
+
+
+class _RiskViewState(Protocol):
+    _risk_view_benchmark: tuple[dict[str, np.ndarray], dict[str, Any], tuple[str, ...]]
+    _risk_view_original: tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, str] | None]
 
 
 def _to_iso_date(val: Any) -> str:
@@ -54,9 +59,9 @@ def _normalize_sym6(sym: Any) -> str:
 
 def _project_matrix_to_target(
     src_mat: np.ndarray,
-    src_dates: Sequence[Any],
+    src_dates: Sequence[Any] | np.ndarray,
     src_symbols: Sequence[str],
-    target_dates: Sequence[Any],
+    target_dates: Sequence[Any] | np.ndarray,
     target_symbols: Sequence[str],
     *,
     shift_rows_back: int = 0,
@@ -145,7 +150,7 @@ class SignalBridge:
     @staticmethod
     def project(
         scores_src: np.ndarray,
-        source_dates: Sequence[Any],
+        source_dates: Sequence[Any] | np.ndarray,
         source_symbols: Sequence[str],
         target_panel: Panel,
         *,
@@ -174,7 +179,7 @@ class SignalBridge:
             end_date=end_date,
         )
 
-        T_tgt, N_tgt = target_panel.shape
+        _T_tgt, N_tgt = target_panel.shape
         sym_ratio = float(n_matched_syms) / float(max(1, N_tgt))
 
         warnings: list[str] = []
@@ -324,11 +329,15 @@ def _attach_label_benchmark(target: Panel, source: Panel) -> None:
     if len(positions) != source.T:
         raise DataAlignmentError("RiskView 基准存在重复交易日")
     forward = "bench_fwd_open_1" if clock == "open_adj" else "bench_fwd_close_1"
-    if forward in source.aux_fields and "bench_ret" in source.aux_fields and source.N:
-        if not np.array_equal(
+    if (
+        forward in source.aux_fields
+        and "bench_ret" in source.aux_fields
+        and source.N
+        and not np.array_equal(
             source.aux_fields["bench_ret"][:, 0], source.aux_fields[forward][:, 0], equal_nan=True
-        ):
-            raise DataAlignmentError(f"RiskView 的 bench_ret 与 {forward} 时钟不一致")
+        )
+    ):
+        raise DataAlignmentError(f"RiskView 的 bench_ret 与 {forward} 时钟不一致")
 
     aligned: dict[str, np.ndarray] = {}
     rows = [positions.get(_to_iso_date(day)) for day in target.dates]
@@ -347,7 +356,7 @@ def _attach_label_benchmark(target: Panel, source: Panel) -> None:
         aligned["bench_ret"] = aligned[forward]
 
     if not hasattr(target, "_risk_view_benchmark"):
-        target._risk_view_benchmark = (
+        cast(_RiskViewState, target)._risk_view_benchmark = (
             {k: target.aux_fields[k] for k in _BENCHMARK_FIELDS if k in target.aux_fields},
             {k: target.meta[k] for k in meta if k in target.meta},
             tuple(meta),
@@ -432,7 +441,7 @@ class RiskView:
         if any(not name.startswith("y_idio_") for name in projected):
             _attach_label_benchmark(target_panel, risk_panel)
         if not hasattr(target_panel, "_risk_view_original"):
-            target_panel._risk_view_original = (
+            cast(_RiskViewState, target_panel)._risk_view_original = (
                 dict(target_panel.fields),
                 dict(target_panel.labels),
                 target_panel.meta.get("label_clocks"),
@@ -553,16 +562,17 @@ class RiskView:
     @staticmethod
     def detach(target_panel: Panel) -> dict[str, list[str]]:
         """卸载通过 ``RiskView.attach`` 挂载的只读字段与标签。"""
+        state = cast(_RiskViewState, target_panel)
         info = target_panel.meta.pop("risk_view", None)
         if hasattr(target_panel, "_risk_view_benchmark"):
-            fields, meta, meta_names = target_panel._risk_view_benchmark
+            fields, meta, meta_names = state._risk_view_benchmark
             for name in _BENCHMARK_FIELDS:
                 target_panel.aux_fields.pop(name, None)
             for name in meta_names:
                 target_panel.meta.pop(name, None)
             target_panel.aux_fields.update(fields)
             target_panel.meta.update(meta)
-            del target_panel._risk_view_benchmark
+            del state._risk_view_benchmark
         removed_fields: list[str] = []
         removed_labels: list[str] = []
         if isinstance(info, dict):
@@ -575,7 +585,7 @@ class RiskView:
                     del target_panel.labels[lname]
                     removed_labels.append(lname)
         if hasattr(target_panel, "_risk_view_original"):
-            original_fields, original_labels, clocks = target_panel._risk_view_original
+            original_fields, original_labels, clocks = state._risk_view_original
             target_panel.fields.update(
                 {k: original_fields[k] for k in removed_fields if k in original_fields}
             )
@@ -586,7 +596,7 @@ class RiskView:
                 target_panel.meta.pop("label_clocks", None)
             else:
                 target_panel.meta["label_clocks"] = clocks
-            del target_panel._risk_view_original
+            del state._risk_view_original
         for attr in ("_cached_stocks_styles", "_cached_engine_pair"):
             if hasattr(target_panel, attr):
                 delattr(target_panel, attr)

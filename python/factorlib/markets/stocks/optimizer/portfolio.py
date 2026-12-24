@@ -331,9 +331,12 @@ class BarraPortfolioOptimizer:
         cash_buffer: float = 0.0,
     ) -> OptimizerResult:
         """求解单日目标权重（``scores_t`` 应为已塑形的 alpha）。"""
-        if self.require_covariance and self.cfg.risk_aversion > 0.0:
-            if factor_cov_sqrt is None or exposures is None:
-                raise DataAlignmentError("正式风险实验单日求解需要 factor_cov_sqrt 与 exposures")
+        if (
+            self.require_covariance
+            and self.cfg.risk_aversion > 0.0
+            and (factor_cov_sqrt is None or exposures is None)
+        ):
+            raise DataAlignmentError("正式风险实验单日求解需要 factor_cov_sqrt 与 exposures")
         return self.optimizer.solve(
             scores_t,
             w_prev=w_prev,

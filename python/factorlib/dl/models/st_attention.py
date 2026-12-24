@@ -125,8 +125,7 @@ class SpatioTemporalAttentionAlpha(nn.Module):
             attn_out, _ = self.route_out(x, market_ctx, market_ctx, need_weights=False)
 
         h = h_bn + self.cs_drop(attn_out)
-        h = h + self.ffn(self.ffn_norm(h))
-        return h
+        return h + self.ffn(self.ffn_norm(h))
 
     def forward(
         self,

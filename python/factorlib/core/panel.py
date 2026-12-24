@@ -559,12 +559,15 @@ class Panel:
             ext_pack = resolve_extension_pack(pack, extensions_dir=resolved_dir)
 
         panel_market = self.meta.get("market")
-        if isinstance(panel_market, str) and panel_market.strip():
-            if ext_pack.meta.market != panel_market.strip().lower():
-                raise ValueError(
-                    f"禁止跨市场挂载扩展包: 面板市场为 {panel_market!r}, "
-                    f"扩展包 {ext_pack.meta.pack_id!r} 市场为 {ext_pack.meta.market!r}"
-                )
+        if (
+            isinstance(panel_market, str)
+            and panel_market.strip()
+            and ext_pack.meta.market != panel_market.strip().lower()
+        ):
+            raise ValueError(
+                f"禁止跨市场挂载扩展包: 面板市场为 {panel_market!r}, "
+                f"扩展包 {ext_pack.meta.pack_id!r} 市场为 {ext_pack.meta.market!r}"
+            )
 
         aligned = ext_pack.load_aligned_matrices(
             dates=self.dates,

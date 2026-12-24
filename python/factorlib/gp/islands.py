@@ -148,7 +148,7 @@ class RingMigrationController:
 
     def resolve_migrant_count(self, island_pop_size: int) -> int:
         """计算单岛每次迁出的精英个体数量（优先遵循 5% 比例并受限于岛容量）。"""
-        rate_k = max(1, int(round(island_pop_size * self.migration_rate)))
+        rate_k = max(1, round(island_pop_size * self.migration_rate))
         if self.k_individuals is None or self.k_individuals <= 0:
             return rate_k
         # 若配置的 k_individuals 针对总种群（如 1000 * 2% = 20），限制不超过单岛的 20%

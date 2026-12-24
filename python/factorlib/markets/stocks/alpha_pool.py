@@ -1,7 +1,7 @@
 """A 股因子探针、样本内去重、注册与离线对账夹具。
 
 严格遵循防前视隔离契约：
-- 仅在 Train+Valid (`<= 2021-12-31`) 上计算 `y_idio_5` 方向 (`sign`)、|ICIR| 排序与两两截面相关去重；
+- 仅在 Train+Valid (`<= 2021-12-31`) 上计算 `y_idio_5` 方向 (`sign`)、|ICIR| 排序与截面相关去重；
 - 在 Lockbox OOS (`2022-01-01 ~ 2026-11-06`) 上只读统计特质 RankIC / 总 RankIC / 换手率与 DSR；
 - 将通过筛选的低相关因子池以 `status='accepted'` 注册至 `data/registry/factors.sqlite`。
 """
@@ -13,17 +13,17 @@ import gc
 import json
 import math
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any
 
 import factorlib_core
 import numpy as np
 import yaml
 
+from factorlib.core.io import write_json_atomic
 from factorlib.core.overfitting_audit import compute_dsr
 from factorlib.core.panel import Panel
 from factorlib.core.probe import (
@@ -110,7 +110,7 @@ def _eval_ic_slice(
     *,
     horizon: int = 5,
     min_names: int = 20,
-) -> dict[str, Any]:
+) -> Mapping[str, Any]:
     if rows.size == 0:
         return {"ic_mean": 0.0, "ic_std": 0.0, "ic_ir": 0.0, "ic_win_rate": 0.0, "daily_ic": []}
     f_sub = np.asfortranarray(mat[rows, :], dtype=np.float64)
@@ -269,7 +269,8 @@ def evaluate_and_select_alpha_pool(
 
         print(
             f"  [{idx_f:02d}/{len(factors_spec)}] {name:<30} "
-            f"TR_ICIR={tr_icir:+.3f} VA_ICIR={va_icir:+.3f} OOS_IdioIC={float(oos_idio_res.get('ic_mean', 0.0)):+.4f}",
+            f"TR_ICIR={tr_icir:+.3f} VA_ICIR={va_icir:+.3f} "
+            f"OOS_IdioIC={float(oos_idio_res.get('ic_mean', 0.0)):+.4f}",
             file=sys.stderr,
             flush=True,
         )
@@ -496,14 +497,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _write_json(path: Path, payload: object) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=path.parent) as directory:
-        tmp = Path(directory) / path.name
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(path)
-
-
 def run_register_alpha_pool(argv: Sequence[str] | None = None, *, root: Path | None = None) -> int:
     args = build_parser().parse_args(argv)
     root = (root or Path.cwd()).resolve()
@@ -531,19 +524,22 @@ def run_register_alpha_pool(argv: Sequence[str] | None = None, *, root: Path | N
         for r in failed:
             print("  FAIL:", r.get("name"), r.get("errors"), file=sys.stderr)
         if args.out_json is not None:
-            _write_json(args.out_json, probe_reports)
+            write_json_atomic(args.out_json, probe_reports, indent=2)
         return 0 if not failed else 1
 
     sel = [c for c in candidates if c.selected]
     print(
-        f"Evaluated {len(candidates)} manual factors -> selected {len(sel)} (max|rho|<{args.max_corr})",
+        f"Evaluated {len(candidates)} manual factors -> selected {len(sel)} "
+        f"(max|rho|<{args.max_corr})",
         file=sys.stderr,
     )
     for c in sorted(sel, key=lambda x: x.oos_idio_icir, reverse=True):
         print(
             f"  [SELECTED] {c.name:<30} ({c.family:<21}) | "
-            f"IS_ICIR={c.is_idio_icir:.3f} | OOS_IdioIC={c.oos_idio_ic:.4f} (ICIR={c.oos_idio_icir:.3f}) | "
-            f"OOS_TotIC={c.oos_total_ic:.4f} | TO={c.oos_turnover:.3f} | DSR={c.oos_dsr * 100:.1f}%",
+            f"IS_ICIR={c.is_idio_icir:.3f} | OOS_IdioIC={c.oos_idio_ic:.4f} "
+            f"(ICIR={c.oos_idio_icir:.3f}) | "
+            f"OOS_TotIC={c.oos_total_ic:.4f} | TO={c.oos_turnover:.3f} | "
+            f"DSR={c.oos_dsr * 100:.1f}%",
             file=sys.stderr,
         )
 
@@ -560,14 +556,20 @@ def run_register_alpha_pool(argv: Sequence[str] | None = None, *, root: Path | N
         payload = {
             "total_candidates": len(candidates),
             "selected_count": len(sel),
-            "factors": [c.to_summary_dict() for c in candidates],
+            "factors": [
+                {
+                    key: None if isinstance(value, float) and not math.isfinite(value) else value
+                    for key, value in c.to_summary_dict().items()
+                }
+                for c in candidates
+            ],
         }
-        _write_json(args.out_json, payload)
+        write_json_atomic(args.out_json, payload, indent=2)
 
     return 0
 
 
-# FactorLab 线上 Volume_Price_2_H5_2 (bt_bb3a04da6b20456ab444dcb7e5450949) 权威回测快照 (用于远端 503 离线回退)
+# FactorLab 线上 Volume_Price_2_H5_2 权威回测快照 (用于远端 503 离线回退)
 OFFLINE_FACTORLAB_SUMMARY: dict[str, Any] = {
     "run_id": "bt_bb3a04da6b20456ab444dcb7e5450949",
     "factor_version_id": "fv_f20a12c06ce14ddc9442b025eb1ac241",

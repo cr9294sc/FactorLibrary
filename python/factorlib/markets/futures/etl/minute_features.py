@@ -129,7 +129,7 @@ def aggregate_features(df: pl.DataFrame, mcfg: MinuteFeaturesConfig) -> pl.DataF
 
     has_r = pl.col("_n_r") > 0
     has_v = pl.col("_v") > 0
-    out = agg.select(
+    return agg.select(
         "order_book_id",
         "trading_date",
         "n_bars",
@@ -154,7 +154,6 @@ def aggregate_features(df: pl.DataFrame, mcfg: MinuteFeaturesConfig) -> pl.DataF
         .otherwise(None)
         .alias("vwap_dev"),
     )
-    return out
 
 
 def compute_minute_daily(raw_dir: Path, pairs: pl.DataFrame, cfg: DataConfig) -> pl.DataFrame:

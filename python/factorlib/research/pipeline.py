@@ -14,16 +14,18 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import json
 import logging
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import polars as pl
 
 from factorlib.core.backtest import BacktestResult, run_backtest
 from factorlib.core.config import load_gp_config, load_ml_config
+from factorlib.core.errors import FactorLibError
 from factorlib.core.evaluate import evaluate_factor, get_seed_factors
+from factorlib.core.io import write_csv_atomic, write_json_atomic
 from factorlib.core.panel import Panel
 from factorlib.core.portfolio import build_portfolio_weights, compute_daily_returns_from_prices
 from factorlib.core.registry import FactorRegistry
@@ -162,10 +164,7 @@ def run_pipeline(
 
     # 1. 确定输出目录
     now_str = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-    if output_dir is None:
-        out_dir = root / "runs" / f"pipeline_{now_str}"
-    else:
-        out_dir = root / output_dir
+    out_dir = root / "runs" / f"pipeline_{now_str}" if output_dir is None else root / output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -359,12 +358,10 @@ def run_pipeline(
 
     summary = summary_dict(bt_result)
     summary_file = out_dir / "summary.json"
-    with open(summary_file, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2, ensure_ascii=False)
+    write_json_atomic(summary_file, summary, indent=2)
 
     # 导出逐日流水 CSV
     equity_file = out_dir / "equity.csv"
-    import polars as pl
 
     daily_df = pl.DataFrame(
         {
@@ -376,7 +373,7 @@ def run_pipeline(
             "turnover": bt_result.turnover.tolist(),
         }
     )
-    daily_df.write_csv(equity_file)
+    write_csv_atomic(equity_file, daily_df)
 
     # 保存元数据并结束运行
     pipeline_meta["summary"] = summary
@@ -433,6 +430,15 @@ def run_pipeline_cli(argv: list[str] | None = None, *, root: Path | None = None)
             output_dir=args.output_dir,
         )
         return 0
-    except Exception as exc:
+    except (
+        FactorLibError,
+        ValueError,
+        TypeError,
+        LookupError,
+        ArithmeticError,
+        OSError,
+        RuntimeError,
+        pl.exceptions.PolarsError,
+    ) as exc:
         logging.exception("流水线执行失败: %s", exc)
         return 1

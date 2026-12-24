@@ -109,7 +109,8 @@ def test_stock_panel_data_container_and_panel_conversion() -> None:
     assert panel_data["close_hfq"].shape == (3, 2)
     assert panel_data["listed_days"].shape == (3, 2)
     assert panel_data.get("base_univ_mask") is not None
-    assert "open_adj" in panel_data.keys()
+    panel_keys = panel_data.keys()
+    assert "open_adj" in panel_keys
 
     # 转换为 core.Panel
     panel = panel_data.to_panel()
@@ -153,7 +154,8 @@ def test_rq_benchmark_roundtrip_and_slice(tmp_path: Path) -> None:
         }
     ).write_parquet(tmp_path / "benchmark/index_bar_1d.parquet")
     data = StockPanelLoader(tmp_path).load()
-    assert "bench_c2c" in data.keys()
+    panel_keys = data.keys()
+    assert "bench_c2c" in panel_keys
     daily = [np.nan, 0.1, -0.2, 0.5]
     np.testing.assert_allclose(data["bench_c2c"], daily)
     np.testing.assert_allclose(data.bench_ret, [0.25, 0.2, np.nan, np.nan])
@@ -371,7 +373,8 @@ def test_to_panel_aliases_and_postprocess_zero_leak_after_decay() -> None:
     )
 
     panel = panel_data.to_panel()
-    assert "listed_days" in panel.fields and "sector" in panel.fields
+    assert "listed_days" in panel.fields
+    assert "sector" in panel.fields
 
     raw = np.asfortranarray(np.tile([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], (T, 1)), dtype=np.float64)
     res = apply_postprocess_pipeline(

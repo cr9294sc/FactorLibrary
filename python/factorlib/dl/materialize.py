@@ -10,12 +10,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
 from factorlib.core.evaluate import _evaluate_factor_matrix_core
 from factorlib.core.panel import Panel
+from factorlib.core.probe import PostprocessSpec
 from factorlib.core.protocols import resolve_panel_market
 from factorlib.core.registry import FactorMetricsRecord, FactorRegistry
 from factorlib.markets.registry import get_profile
@@ -35,7 +36,7 @@ def evaluate_and_materialize_dl_alpha(
     min_names: int = 5,
     fold_diagnostics: list[dict[str, Any]] | None = None,
     model_meta: dict[str, Any] | None = None,
-    postprocess: list[dict[str, Any]] | None = None,
+    postprocess: PostprocessSpec | None = None,
     status: str = "candidate",
     mat_dir: str | Path | None = None,
 ) -> tuple[int, Sequence[FactorMetricsRecord]]:
@@ -76,7 +77,7 @@ def evaluate_and_materialize_dl_alpha(
         name=name,
         market=norm_m,
         matrix=oos_f,
-        dates=panel.dates,
+        dates=list(panel.dates),
         symbols=panel.symbols,
         recipe_id=recipe_id,
         run_id=run_id,
@@ -84,7 +85,8 @@ def evaluate_and_materialize_dl_alpha(
         sign=1,
         mode="cs",
         status=status,
-        postprocess=chosen_pp,
+        # The registry serializes presets verbatim, including string steps.
+        postprocess=cast(list[dict[str, Any]], chosen_pp),
         fold_diagnostics=fold_diagnostics or [],
         metrics=eval_res.all_metrics,
         model_meta=model_meta or {},

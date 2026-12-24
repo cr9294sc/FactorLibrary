@@ -34,13 +34,6 @@ from .runs import RunMixin as _RunMixin
 from .schema import SCHEMA_SQL, SCHEMA_VERSION
 
 __all__ = [
-    "ExperimentRunRecord",
-    "FactorMetricsRecord",
-    "FactorRecord",
-    "FactorRegistry",
-    "FactorVersionRecord",
-    "FeatureSetRecord",
-    "ResearchRecipeRecord",
     "SCHEMA_SQL",
     "SCHEMA_VERSION",
     "VALID_FACTOR_TYPES",
@@ -52,6 +45,13 @@ __all__ = [
     "VALID_SOURCES",
     "VALID_SPLITS",
     "VALID_STATUSES",
+    "ExperimentRunRecord",
+    "FactorMetricsRecord",
+    "FactorRecord",
+    "FactorRegistry",
+    "FactorVersionRecord",
+    "FeatureSetRecord",
+    "ResearchRecipeRecord",
 ]
 
 

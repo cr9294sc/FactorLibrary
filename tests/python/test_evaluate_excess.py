@@ -22,6 +22,11 @@ from factorlib.core.panel import Panel
 from factorlib.core.synthetic import create_synthetic_futures_panel
 
 
+def _correlation_coefficient(value: object) -> float:
+    assert isinstance(value, (float, np.floating))
+    return float(value)
+
+
 def test_geometric_annual_return_constant_series() -> None:
     """对于常数超额收益率序列，几何年化结果必须完全等于 (1 + r)^250 - 1。"""
     daily_r = 0.001  # 0.1% / day
@@ -192,11 +197,11 @@ def test_evaluate_factor_v4_stats_splits_5d_pearson_ic_and_spearman_rank_ic() ->
     ic_sum = stats["ic_analysis"]["summary"]
     ic_series = stats["ic_analysis"]["series"]
 
-    expected_pearson = float(
-        pearsonr(factor_mat[0, panel.mask[0]], y5_mat[0, panel.mask[0]]).statistic
+    expected_pearson = _correlation_coefficient(
+        pearsonr(factor_mat[0, panel.mask[0]], y5_mat[0, panel.mask[0]])[0]
     )
-    expected_spearman = float(
-        spearmanr(factor_mat[0, panel.mask[0]], y5_mat[0, panel.mask[0]]).statistic
+    expected_spearman = _correlation_coefficient(
+        spearmanr(factor_mat[0, panel.mask[0]], y5_mat[0, panel.mask[0]])[0]
     )
 
     assert "rank_ic_5d_mean" in ic_sum
@@ -281,7 +286,7 @@ def test_compute_style_exposures_tie_aware_spearman() -> None:
     mask = np.ones((T, N), dtype=bool)
 
     res = compute_style_exposures(factor, {"SIZE": style}, mask=mask, n_quantiles=4, sign=1)
-    expected = float(spearmanr(factor[0], style[0]).statistic)
+    expected = _correlation_coefficient(spearmanr(factor[0], style[0])[0])
     assert math.isclose(res["rank_corr"]["SIZE"], expected, rel_tol=1e-12, abs_tol=1e-12)
 
 

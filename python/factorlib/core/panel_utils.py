@@ -49,7 +49,7 @@ def to_json_safe(obj: Any) -> Any:
         return {str(k): to_json_safe(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple, set)):
         return [to_json_safe(x) for x in obj]
-    if dataclasses.isdataclass(obj) and not isinstance(obj, type):
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
         return to_json_safe(dataclasses.asdict(obj))
     return str(obj)
 

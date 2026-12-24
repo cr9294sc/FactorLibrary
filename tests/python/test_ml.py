@@ -209,7 +209,7 @@ def test_label_horizon_requires_exact_name() -> None:
     assert parse_label_horizon("y_idio_20") == 20
     assert parse_label_horizon("r_exec_next") == 1
     for invalid in ("ret_20", "y_05", "y_0", "y_idio_5d", "prefix_y_5"):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=f"未知或非法预测标签 '{invalid}'"):
             parse_label_horizon(invalid)
 
 
@@ -226,7 +226,8 @@ def test_short_folds_skip_with_reason_and_fail_if_none(caplog: pytest.LogCapture
     ]
     splitter = PurgedWalkForwardSplitter(2023, 2024, min_train_years=1, purge_window=1)
     (fold,) = splitter.split(dates)
-    assert "2023" in caplog.text and "训练" in caplog.text
+    assert "2023" in caplog.text
+    assert "训练" in caplog.text
     assert splitter.skipped_folds == [{"predict_year": 2023, "reason": "训练期不足以执行 Purge"}]
     assert fold.train_dates[-1] == "2022-12-28"
     assert fold.val_dates[-1] == "2023-01-03"
@@ -597,7 +598,7 @@ def test_ridge_validation_set_and_date_blocked_alpha_selection():
     X_val = rng.normal(0.0, 1.0, size=(n_val, K))
     y_val = 0.2 * X_val[:, 0] + rng.normal(0.0, 1.5, size=n_val)
 
-    alphas = np.array([1e-4, 1.0, 1e3])
+    alphas = [1e-4, 1.0, 1e3]
     model = RidgeModel(alphas=alphas).fit(X_train, y_train, X_val=X_val, y_val=y_val)
     # 验证集 MSE 最优的 alpha 必须恰好与手动遍历 alphas 结果一致
     mses = []

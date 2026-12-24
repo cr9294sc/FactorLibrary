@@ -88,7 +88,10 @@ class RecipeMixin(RegistrySchema):
                     now_str,
                 ),
             )
-            return int(cur.lastrowid)
+            row_id = cur.lastrowid
+            if row_id is None:
+                raise sqlite3.DatabaseError("INSERT did not return a row ID")
+            return row_id
 
     def get_feature_set(self, fs_id: int) -> FeatureSetRecord | None:
         with self._get_connection() as conn:

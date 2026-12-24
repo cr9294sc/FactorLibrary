@@ -8,6 +8,11 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import yaml
+from polars.exceptions import PolarsError
+
+from factorlib.core.errors import FactorLibError
+
 if TYPE_CHECKING:
     from factorlib.core.panel import Panel
     from factorlib.core.probe import FactorDefinition
@@ -168,6 +173,7 @@ def _probe(args: argparse.Namespace, root: Path) -> int:
             return 0
         if args.compare_offline and not args.fixture:
             raise ValueError("--compare-offline 需要 --fixture")
+        fixture = None
         if args.fixture:
             if args.market == "futures":
                 raise ValueError("股票对账夹具不适用于期货")
@@ -190,9 +196,23 @@ def _probe(args: argparse.Namespace, root: Path) -> int:
         panel = _load_panel(args, root, definition.market)
         report = probe_factor(definition, panel=panel)
         if args.compare_offline and report["status"] == "ok":
+            assert fixture is not None
             report["offline_comparison"] = _compare(panel, definition, fixture)
         output = json.dumps(report, ensure_ascii=False, allow_nan=False)
-    except Exception as exc:
+    except (
+        FactorLibError,
+        ValueError,
+        TypeError,
+        LookupError,
+        ArithmeticError,
+        OSError,
+        RuntimeError,
+        ImportError,
+        MemoryError,
+        PolarsError,
+        yaml.YAMLError,
+        SyntaxError,
+    ) as exc:
         report = {"status": "error", "errors": [str(exc)]}
         output = json.dumps(report, ensure_ascii=False)
     print(output)
@@ -259,6 +279,7 @@ def _init_seeds(args: argparse.Namespace, root: Path) -> int:
         ]
     count = 0
     print("名称\t方向\t表达式\tIC均值\tICIR\t多空年化\t换手率")
+    status = "failed"
     try:
         for seed in seeds:
             res = evaluate_factor(panel, seed["expr"], force_sign=seed["sign"])
@@ -281,8 +302,7 @@ def _init_seeds(args: argparse.Namespace, root: Path) -> int:
                 else "N/A"
             )
             print(seed["name"], seed["sign"], seed["expr"], stats, sep="\t")
-    except Exception:
-        registry.finish_run(args.run_id, status="failed", n_evaluated=count)
-        raise
-    registry.finish_run(args.run_id, status="completed", n_evaluated=count)
+        status = "completed"
+    finally:
+        registry.finish_run(args.run_id, status=status, n_evaluated=count)
     return 0

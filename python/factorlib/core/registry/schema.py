@@ -126,7 +126,8 @@ CREATE TABLE IF NOT EXISTS experiment_run (
     n_evaluated     INTEGER DEFAULT 0,
     started_at      TEXT NOT NULL,
     finished_at     TEXT,
-    status          TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
+    status          TEXT NOT NULL
+                    CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
     pid             INTEGER,
     progress_json   TEXT,
     heartbeat_at    TEXT,
@@ -196,12 +197,14 @@ class RegistrySchema:
                         ("name", "ALTER TABLE factor ADD COLUMN name TEXT"),
                         (
                             "factor_type",
-                            "ALTER TABLE factor ADD COLUMN factor_type TEXT NOT NULL DEFAULT 'expression'",
+                            "ALTER TABLE factor ADD COLUMN factor_type "
+                            "TEXT NOT NULL DEFAULT 'expression'",
                         ),
                         ("definition_json", "ALTER TABLE factor ADD COLUMN definition_json TEXT"),
                         (
                             "draft_revision",
-                            "ALTER TABLE factor ADD COLUMN draft_revision INTEGER NOT NULL DEFAULT 1",
+                            "ALTER TABLE factor ADD COLUMN draft_revision "
+                            "INTEGER NOT NULL DEFAULT 1",
                         ),
                         (
                             "materialization_path",
@@ -213,7 +216,7 @@ class RegistrySchema:
                         if col_name not in factor_cols:
                             conn.execute(ddl)
                 else:
-                    # 从旧版单市场 schema 原子重建 factor 表：补充 market + dl_alpha + UNIQUE(market, canon_hash)
+                    # 旧库须重建表才能将唯一约束改为 (market, canon_hash)。
                     conn.execute("PRAGMA foreign_keys = OFF;")
                     try:
                         conn.execute("BEGIN IMMEDIATE;")
@@ -228,17 +231,20 @@ class RegistrySchema:
                                 sign                    INTEGER NOT NULL CHECK (sign IN (-1, 1)),
                                 n_nodes                 INTEGER NOT NULL,
                                 depth                   INTEGER NOT NULL,
-                                source                  TEXT NOT NULL CHECK (source IN ('gp', 'manual', 'seed', 'dl_alpha')),
+                                source TEXT NOT NULL
+                                    CHECK (source IN ('gp', 'manual', 'seed', 'dl_alpha')),
                                 source_run              TEXT,
                                 recipe_id               TEXT,
                                 data_version            TEXT NOT NULL,
                                 status                  TEXT NOT NULL DEFAULT 'candidate'
-                                                        CHECK (status IN ('candidate', 'accepted', 'active', 'deprecated')),
+                                    CHECK (status IN (
+                                        'candidate', 'accepted', 'active', 'deprecated'
+                                    )),
                                 created_at              TEXT NOT NULL,
                                 updated_at              TEXT NOT NULL,
                                 name                    TEXT,
                                 factor_type             TEXT NOT NULL DEFAULT 'expression'
-                                                        CHECK (factor_type IN ('expression', 'code', 'dl_alpha')),
+                                    CHECK (factor_type IN ('expression', 'code', 'dl_alpha')),
                                 definition_json         TEXT,
                                 draft_revision          INTEGER NOT NULL DEFAULT 1,
                                 materialization_path    TEXT,
@@ -267,12 +273,14 @@ class RegistrySchema:
                             f"""
                             INSERT INTO factor_new (
                                 id, market, canon_expr, canon_hash, mode, sign, n_nodes, depth,
-                                source, source_run, recipe_id, data_version, status, created_at, updated_at,
-                                name, factor_type, definition_json, draft_revision, materialization_path
+                                source, source_run, recipe_id, data_version, status,
+                                created_at, updated_at, name, factor_type, definition_json,
+                                draft_revision, materialization_path
                             )
                             SELECT
                                 id, 'futures', canon_expr, canon_hash, mode, sign, n_nodes, depth,
-                                source, source_run, NULL, data_version, status, created_at, updated_at,
+                                source, source_run, NULL, data_version, status,
+                                created_at, updated_at,
                                 {name_expr}, {ftype_expr}, {def_expr}, {rev_expr}, {mat_expr}
                             FROM factor;
                             """
@@ -280,15 +288,16 @@ class RegistrySchema:
                         conn.execute("DROP TABLE factor;")
                         conn.execute("ALTER TABLE factor_new RENAME TO factor;")
                         conn.commit()
-                    except Exception:
+                    except sqlite3.Error as exc:
+                        exc.add_note(f"重建 {self.db_path} 的 factor 表失败")
                         conn.rollback()
                         raise
                     finally:
                         conn.execute("PRAGMA foreign_keys = ON;")
 
                 if needs_run_rebuild:
-                    conn.execute("BEGIN IMMEDIATE;")
                     try:
+                        conn.execute("BEGIN IMMEDIATE;")
                         conn.execute(
                             """
                             CREATE TABLE experiment_run_new (
@@ -302,7 +311,9 @@ class RegistrySchema:
                                 n_evaluated     INTEGER DEFAULT 0,
                                 started_at      TEXT NOT NULL,
                                 finished_at     TEXT,
-                                status          TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
+                                status          TEXT NOT NULL CHECK (status IN (
+                                    'queued', 'running', 'completed', 'failed', 'cancelled'
+                                )),
                                 pid             INTEGER,
                                 progress_json   TEXT,
                                 heartbeat_at    TEXT,
@@ -326,7 +337,8 @@ class RegistrySchema:
                         conn.execute("DROP TABLE experiment_run;")
                         conn.execute("ALTER TABLE experiment_run_new RENAME TO experiment_run;")
                         conn.commit()
-                    except Exception:
+                    except sqlite3.Error as exc:
+                        exc.add_note(f"重建 {self.db_path} 的 experiment_run 表失败")
                         conn.rollback()
                         raise
 

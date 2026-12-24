@@ -23,6 +23,7 @@ import numpy as np
 
 from factorlib.core.backtest import BacktestResult
 from factorlib.core.config import CapitalConfig
+from factorlib.core.io import write_json_atomic, write_text_atomic
 from factorlib.core.overfitting_audit import (
     analyze_parameter_sensitivity,
     compute_cscv_pbo,
@@ -111,7 +112,7 @@ def _summarize_bt(name: str, res: BacktestResult) -> dict[str, Any]:
     tot_c, fee_c, slip_c, roll_c = _compute_cost_drag_ann(res)
     return {
         "name": name,
-        "n_days": int(len(res.dates)),
+        "n_days": len(res.dates),
         "total_return": float(m["total_return"]),
         "annual_return": float(m["annual_return"]),
         "annual_volatility": float(m["annual_volatility"]),
@@ -804,7 +805,8 @@ def run_f_exp2(
             flush=True,
         )
 
-    assert c5_oos_res is not None and c5_nobuf_w is not None
+    assert c5_oos_res is not None
+    assert c5_nobuf_w is not None
     # 基准等权商品指数 (FutEqWeightIndex) 在 OOS 上的相关性
     p_oos, _, _ = slice_panel(panel, None, splits["oos"][0], splits["oos"][1])
     bench_ret, _ = compute_equal_weight_benchmark(p_oos, exec_clock="day_open_30m")
@@ -857,7 +859,8 @@ def run_f_exp3(
     s_d, e_d = splits["oos"]
     p_oos, w_nb, _ = slice_panel(panel, w_c5_nobuf, s_d, e_d)
     _, w_b, _ = slice_panel(panel, w_c5_buf, s_d, e_d)
-    assert w_nb is not None and w_b is not None
+    assert w_nb is not None
+    assert w_b is not None
 
     p_naive = _make_naive_panel(p_oos)
     adp_1x = adapter
@@ -1104,7 +1107,8 @@ def run_f_exp4(
             )
             _, w_full_s, _ = slice_panel(panel, w_rb, "2011-01-04", "2026-08-31")
             _, w_oos_s, _ = slice_panel(panel, w_rb, s_d, e_d)
-            assert w_full_s is not None and w_oos_s is not None
+            assert w_full_s is not None
+            assert w_oos_s is not None
             res_full = run_futures_backtest_pipeline(
                 p_full, w_full_s, config=bt_cfg, adapter=adapter
             )
@@ -1127,12 +1131,11 @@ def run_f_exp4(
         title="商品期货中低频 CTA 融合策略全样本过拟合与参数高原审计 (2011–2026.08)",
     )
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "overfitting_audit.json").write_text(
-        json.dumps(audit_rep.to_dict(include_series=True), indent=2, ensure_ascii=False),
-        encoding="utf-8",
+    write_json_atomic(
+        out_dir / "overfitting_audit.json", audit_rep.to_dict(include_series=True), indent=2
     )
-    (out_dir / "overfitting_audit.md").write_text(audit_rep.to_markdown(), encoding="utf-8")
-    (out_dir / "overfitting_audit.html").write_text(audit_rep.to_html(), encoding="utf-8")
+    write_text_atomic(out_dir / "overfitting_audit.md", audit_rep.to_markdown())
+    write_text_atomic(out_dir / "overfitting_audit.html", audit_rep.to_html())
 
     return {
         "elapsed_seconds": round(time.perf_counter() - t0, 1),
@@ -1307,7 +1310,7 @@ def _write_research_report(summary: dict[str, Any], report_path: Path) -> None:
         ]
     )
 
-    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_text_atomic(report_path, "\n".join(lines) + "\n")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1412,9 +1415,7 @@ def run_futures_research_suite(
             max_gross_leverage=2.0,
         )
         summary_payload["f_exp3"] = run_f_exp3(panel, adapter, splits, w_nb, w_buf, root=root)
-        summary_path.write_text(
-            json.dumps(summary_payload, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+        write_json_atomic(summary_path, summary_payload, indent=2)
         _write_research_report(summary_payload, report_md)
         print(f"\n[Done] F-Exp3 刷新完成! 报告: {report_md}", file=sys.stderr, flush=True)
         return summary_payload
@@ -1452,9 +1453,7 @@ def run_futures_research_suite(
         "f_exp4": res_e4,
     }
     out_dir.mkdir(parents=True, exist_ok=True)
-    summary_path.write_text(
-        json.dumps(summary_payload, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    write_json_atomic(summary_path, summary_payload, indent=2)
     _write_research_report(summary_payload, report_md)
     print(
         f"\n[Done] 全部 F-Exp1~4 完成 ({summary_payload['total_elapsed_seconds']}s)! "

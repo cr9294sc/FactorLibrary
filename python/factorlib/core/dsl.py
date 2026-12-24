@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
 
 import factorlib_core
 
@@ -142,7 +141,7 @@ def canonicalize_expr(
 ) -> CanonInfo:
     """调用 Rust 内核解析并代数规范化表达式。"""
     fields_list = list(available_fields) if available_fields is not None else None
-    raw: dict[str, Any] = factorlib_core.parse_and_canonicalize(str(expr), fields_list)
+    raw = factorlib_core.parse_and_canonicalize(str(expr), fields_list)
     return CanonInfo(
         canon_expr=raw["canon_expr"],
         canon_hash=raw["canon_hash"],
@@ -159,12 +158,12 @@ def validate_expr(
     expr: str | Expr,
     available_fields: Sequence[str] | None = None,
     require_series_root: bool = True,
-) -> dict[str, Any]:
+) -> factorlib_core._ValidExpr | factorlib_core._InvalidExpr:
     """静态校验表达式语法、强类型签名及防未来函数约束。"""
     fields_list = list(available_fields) if available_fields is not None else None
     return factorlib_core.check_expr(str(expr), fields_list, require_series_root)
 
 
-def get_operator_specs() -> list[dict[str, Any]]:
+def get_operator_specs() -> list[factorlib_core._Operator]:
     """获取 Rust 内核注册的全部算子规格列表。"""
     return factorlib_core.list_operators()

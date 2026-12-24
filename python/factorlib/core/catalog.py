@@ -1,13 +1,14 @@
 """统一因子研究目录与上下文发现引擎 (core/catalog.py)。
 
-对标 FactorLab MCP 工作流的 Stage 0 & Stage 1 (`get_context` + `catalog_stats` / `catalog_search` / `catalog_info`)，
-将期货量化平台的数据字段 (`variables`)、Rust 算子原语 (`functions`)、12 个声明式后处理算子 (`postprocess`)
-以及 6 大期货标准风格因子 (`styles`) 统一纳管并提供检索接口。
+对标 FactorLab MCP 工作流的 Stage 0 & Stage 1，提供 `get_context`、`catalog_stats`、
+`catalog_search` 与 `catalog_info` 接口，统一检索数据字段 (`variables`)、Rust 算子原语
+(`functions`)、12 个声明式后处理算子 (`postprocess`) 和 6 大期货标准风格因子 (`styles`)。
 """
 
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,8 @@ import factorlib_core
 
 from factorlib.core.styles import STYLE_DEFINITIONS
 from factorlib.core.variable_aliases import alias_catalog_entries
+
+logger = logging.getLogger(__name__)
 
 # 12 个声明式后处理算子规格字典 (与 rust/factorlib_core/src/ops/postprocess.rs 严格对齐)
 POSTPROCESS_SPECS: list[dict[str, Any]] = [
@@ -93,7 +96,9 @@ POSTPROCESS_SPECS: list[dict[str, Any]] = [
         "default_args": {"field": "SIZE"},
         "implicit_dependencies": ["SIZE"],
         "lookback": 20,
-        "description": "单风格/单风险变量截面一元线性回归残差中性化（中心化斜率投影，保留截面均值）",
+        "description": (
+            "单风格/单风险变量截面一元线性回归残差中性化（中心化斜率投影，保留截面均值）"
+        ),
     },
     {
         "name": "riskNeutMulti",
@@ -476,8 +481,15 @@ class FactorCatalog:
         if fields_file.exists():
             try:
                 data = json.loads(fields_file.read_text(encoding="utf-8"))
-                raw_fields = data.get("fields", [])
-            except Exception:
+                if not isinstance(data, dict) or not isinstance(data.get("fields"), list):
+                    raise ValueError("字段目录缺少 fields 列表")
+                raw_fields = data["fields"]
+                if not all(isinstance(field, dict) for field in raw_fields):
+                    raise ValueError("fields 条目必须是 JSON 对象")
+            except (OSError, ValueError):
+                logger.warning(
+                    "读取 %s 失败，使用 %s 默认字段", fields_file, self.market, exc_info=True
+                )
                 raw_fields = list(_FALLBACK_FIELDS) if self.market == "futures" else []
         elif self.market == "futures":
             raw_fields = list(_FALLBACK_FIELDS)
@@ -558,13 +570,18 @@ class FactorCatalog:
                 if alias_entry["name"] not in seen:
                     seen.add(alias_entry["name"])
                     out.append(alias_entry)
-        except Exception:  # pragma: no cover - 别名目录为增强能力，缺失不得阻断主流程
-            pass
+        except (ValueError, KeyError, TypeError):
+            logger.warning("加载 %s 变量别名失败，保留已加载字段", self.market, exc_info=True)
 
         return out
 
     def _load_functions(self) -> list[dict[str, Any]]:
-        ops_raw = factorlib_core.list_operators()
+        return self._describe_operators(factorlib_core.list_operators())
+
+    @staticmethod
+    def _describe_operators(
+        ops_raw: list[factorlib_core._Operator] | dict[str, list[str]],
+    ) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
 
         if isinstance(ops_raw, list):
@@ -639,10 +656,12 @@ class FactorCatalog:
             "workflow_stages": [
                 "Stage 0: get_context (环境与算子目录发现)",
                 "Stage 1: catalog_search / catalog_info (字段、算子与后处理字典检索)",
-                "Stage 2: FactorDefinition (DSL 表达式或 Python compute(context) + 12 算子后处理链)",
+                "Stage 2: FactorDefinition (DSL 表达式或 Python compute(context) "
+                "+ 12 算子后处理链)",
                 "Stage 3: probe_factor (静态语法校验、隐式依赖提取与 4 级预热窗口推导)",
                 "Stage 4: evaluate_factor_definition & Materialization (Rust 极速求值与物化缓存)",
-                "Stage 5: run_factor_workflow (Layer 1 统计分布归因 + Layer 2 期货实盘逐日盯市回测)",
+                "Stage 5: run_factor_workflow (Layer 1 统计分布归因 "
+                "+ Layer 2 期货实盘逐日盯市回测)",
             ],
         }
 
@@ -716,5 +735,6 @@ class FactorCatalog:
         if c in ("style", "styles", "risk"):
             return self.styles
         raise ValueError(
-            f"未知的 catalog 类型: {catalog!r}，可选: all | variables | functions | postprocess | styles"
+            f"未知的 catalog 类型: {catalog!r}，"
+            "可选: all | variables | functions | postprocess | styles"
         )

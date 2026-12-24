@@ -10,13 +10,17 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 import os
 import subprocess
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any
 
+from factorlib.core.io import write_json_atomic, write_text_atomic
 from factorlib.core.registry import ExperimentRunRecord, FactorRegistry
+
+_logger = logging.getLogger(__name__)
 
 
 def get_git_sha() -> str:
@@ -29,9 +33,14 @@ def get_git_sha() -> str:
             check=True,
             timeout=2.0,
         )
-        return res.stdout.strip() or "unknown"
-    except Exception:
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        _logger.warning("无法获取 Git HEAD，记录为 unknown：%s", exc)
         return "unknown"
+    sha = res.stdout.strip()
+    if not sha:
+        _logger.warning("Git HEAD 输出为空，记录为 unknown")
+        return "unknown"
+    return sha
 
 
 class RunTracker:
@@ -74,7 +83,7 @@ class RunTracker:
 
         # 落盘配置副本
         if self.config_yaml:
-            (self.run_dir / "config.yaml").write_text(self.config_yaml, encoding="utf-8")
+            write_text_atomic(self.run_dir / "config.yaml", self.config_yaml)
 
         # 写入初始元数据
         self._write_meta()
@@ -113,9 +122,7 @@ class RunTracker:
             "status": self.status,
             "n_evaluated": self.n_evaluated,
         }
-        (self.run_dir / "run_meta.json").write_text(
-            json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+        write_json_atomic(self.run_dir / "run_meta.json", meta, indent=2)
 
     def update_heartbeat(
         self,
@@ -134,10 +141,7 @@ class RunTracker:
             "progress": progress or {},
             "log_tail": log_tail,
         }
-        (self.run_dir / "heartbeat.json").write_text(
-            json.dumps(hb_payload, indent=2, ensure_ascii=False, default=str),
-            encoding="utf-8",
-        )
+        self.save_json("heartbeat.json", hb_payload)
         if self.registry is not None:
             self.registry.update_run_heartbeat(
                 self.run_id,
@@ -148,24 +152,27 @@ class RunTracker:
 
     def log_generation(self, stats: Any) -> None:
         """向 `generations.jsonl` 追加单代演化统计记录。"""
-        payload = asdict(stats) if is_dataclass(stats) else dict(stats)
+        if is_dataclass(stats):
+            if isinstance(stats, type):
+                raise TypeError("asdict() should be called on dataclass instances")
+            payload = asdict(stats)
+        else:
+            payload = dict(stats)
         line = json.dumps(payload, ensure_ascii=False)
         with (self.run_dir / "generations.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
+            fh.flush()
 
     def save_json(self, filename: str, data: Any) -> Path:
         """保存任意结构化 JSON 资产至当前运行目录。"""
         out_path = self.run_dir / filename
-        out_path.write_text(
-            json.dumps(data, indent=2, ensure_ascii=False, default=str),
-            encoding="utf-8",
-        )
+        write_text_atomic(out_path, json.dumps(data, indent=2, ensure_ascii=False, default=str))
         return out_path
 
     def save_text(self, filename: str, content: str) -> Path:
         """保存文本或 Markdown 报告至当前运行目录。"""
         out_path = self.run_dir / filename
-        out_path.write_text(content, encoding="utf-8")
+        write_text_atomic(out_path, content)
         return out_path
 
     def finish(self, status: str = "completed", n_evaluated: int | None = None) -> None:

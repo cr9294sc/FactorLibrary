@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 
@@ -39,8 +39,7 @@ def _soft_deadzone(u: np.ndarray, deadzone: float) -> np.ndarray:
         return arr.copy()
     scale = 1.0 - d
     mag = np.maximum(np.abs(arr) - d, 0.0) / scale
-    out = np.where(np.isfinite(arr), np.sign(arr) * mag, np.nan)
-    return out
+    return np.where(np.isfinite(arr), np.sign(arr) * mag, np.nan)
 
 
 def _causal_rolling_pct_rank_tail(
@@ -278,10 +277,7 @@ def _allocate_cta_weights(
                     dtype=np.float64,
                 )
         cap_sum = float(np.sum(unit_cap))
-        if cap_sum > 1e-12:
-            w_act = raw_w * (float(base_gross_leverage) / cap_sum)
-        else:
-            w_act = raw_w
+        w_act = raw_w * (float(base_gross_leverage) / cap_sum) if cap_sum > 1e-12 else raw_w
 
     w_full[active_idx] = w_act
     return _clip_futures_weights(
@@ -378,10 +374,7 @@ class _FuturesCtaBase(StrategyBase):
     def _resolve_active_context(
         self, signals: Any
     ) -> tuple[list[Any], np.ndarray, list[str], tuple[str, ...]] | None:
-        if hasattr(signals, "items"):
-            keys = list(signals.keys())
-        else:
-            keys = list(range(len(signals)))
+        keys = list(signals.keys()) if hasattr(signals, "items") else list(range(len(signals)))
         if not keys or self.dataloader is None:
             return None
 
@@ -466,7 +459,7 @@ class GeneralizedMemberHoldingsStrategy(_FuturesCtaBase):
        将评估延迟压缩约 25× 同时消除离散二值阈值跳变与换手噪音。
     """
 
-    DEFAULTS: dict[str, Any] = {
+    DEFAULTS: ClassVar[dict[str, Any]] = {
         "quantile_window": 200,
         "min_obs": 40,
         "deadzone": 0.15,
@@ -494,8 +487,8 @@ class GeneralizedMemberHoldingsStrategy(_FuturesCtaBase):
     def compute_active_signals(
         self,
         active_cols: np.ndarray,
-        active_syms: list[str],  # noqa: ARG002
-        sectors: tuple[str, ...],  # noqa: ARG002
+        active_syms: list[str],
+        sectors: tuple[str, ...],
     ) -> np.ndarray:
         q_win = max(20, int(self.config["quantile_window"]))
         min_obs = max(10, min(int(self.config["min_obs"]), q_win))
@@ -542,7 +535,7 @@ class GeneralizedMemberHoldingsStrategy(_FuturesCtaBase):
         sig = np.where(den > 1e-12, num / np.maximum(den, 1e-12), 0.0)
         return np.clip(sig, -1.0, 1.0)
 
-    def generate_positions(self, signals: Any, last_hold: Any) -> dict[Any, float]:  # noqa: ARG002
+    def generate_positions(self, signals: Any, last_hold: Any) -> dict[Any, float]:
         ctx = self._resolve_active_context(signals)
         if ctx is None:
             keys = list(signals.keys()) if hasattr(signals, "items") else list(range(len(signals)))
@@ -555,7 +548,7 @@ class GeneralizedMemberHoldingsStrategy(_FuturesCtaBase):
 class MultiHorizonTrendCtaStrategy(_FuturesCtaBase):
     """多周期时序趋势核心 + 展期/仓单/席位拥挤度与微结构门控过滤 CTA 策略。"""
 
-    DEFAULTS: dict[str, Any] = {
+    DEFAULTS: ClassVar[dict[str, Any]] = {
         "tsmom_horizons": (20, 60, 120),
         "ema_pairs": ((10, 40), (20, 80)),
         "donchian_windows": (20, 60),
@@ -586,6 +579,7 @@ class MultiHorizonTrendCtaStrategy(_FuturesCtaBase):
 
     def _compute_trend_core(self, active_cols: np.ndarray) -> np.ndarray:
         dl = self.dataloader
+        assert dl is not None
         ret_full = np.asarray(dl.settle_returns, dtype=np.float64)
         max_h = max(
             [int(h) for h in self.config["tsmom_horizons"]]
@@ -769,7 +763,7 @@ class MultiHorizonTrendCtaStrategy(_FuturesCtaBase):
         s_trend = self._compute_trend_core(active_cols)
         return self._apply_filters(s_trend, active_cols, active_syms, sectors)
 
-    def generate_positions(self, signals: Any, last_hold: Any) -> dict[Any, float]:  # noqa: ARG002
+    def generate_positions(self, signals: Any, last_hold: Any) -> dict[Any, float]:
         ctx = self._resolve_active_context(signals)
         if ctx is None:
             keys = list(signals.keys()) if hasattr(signals, "items") else list(range(len(signals)))
@@ -782,7 +776,7 @@ class MultiHorizonTrendCtaStrategy(_FuturesCtaBase):
 class BlendedFuturesCtaStrategy(_FuturesCtaBase):
     """多周期条件过滤趋势 CTA 与泛化会员持仓 CTA 的低相关融合策略。"""
 
-    DEFAULTS: dict[str, Any] = {
+    DEFAULTS: ClassVar[dict[str, Any]] = {
         "trend_weight": 0.70,
         "member_weight": 0.30,
         "trend_config": {
@@ -808,7 +802,7 @@ class BlendedFuturesCtaStrategy(_FuturesCtaBase):
         merged = {**self.DEFAULTS, **dict(config or {})}
         super().__init__(config=merged, dataloader=dataloader)
 
-    def generate_positions(self, signals: Any, last_hold: Any) -> dict[Any, float]:  # noqa: ARG002
+    def generate_positions(self, signals: Any, last_hold: Any) -> dict[Any, float]:
         ctx = self._resolve_active_context(signals)
         if ctx is None:
             keys = list(signals.keys()) if hasattr(signals, "items") else list(range(len(signals)))
@@ -947,9 +941,9 @@ def compute_chained_pnl_proxy(
 
 __all__ = [
     "BOND_SYMBOLS",
+    "INDEX_SYMBOLS",
     "BlendedFuturesCtaStrategy",
     "GeneralizedMemberHoldingsStrategy",
-    "INDEX_SYMBOLS",
     "MultiHorizonTrendCtaStrategy",
     "apply_causal_roll_buffer",
     "compute_chained_pnl_proxy",

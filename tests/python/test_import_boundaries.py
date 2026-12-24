@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -36,9 +37,9 @@ def _collect_imports(py_file: Path) -> list[str]:
                 if node.args
                 else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
             )
-            assert isinstance(target, ast.Constant) and isinstance(target.value, str), (
-                f"{py_file}:{node.lineno} 无法核验动态导入目标"
-            )
+            message = f"{py_file}:{node.lineno} 无法核验动态导入目标"
+            assert isinstance(target, ast.Constant), message
+            assert isinstance(target.value, str), message
             found.append(target.value)
     return found
 
@@ -82,7 +83,8 @@ def test_markets_do_not_import_each_other(market: str, other: str) -> None:
         for mod in _collect_imports(path):
             absolute = mod.split(".")[:3] == ["factorlib", "markets", other]
             relative = mod.startswith(".") and other in mod.lstrip(".").split(".")
-            assert not (absolute or relative), f"{path}: imports {mod!r}"
+            assert not absolute, f"{path}: imports {mod!r}"
+            assert not relative, f"{path}: imports {mod!r}"
 
 
 @pytest.mark.parametrize("market", ["futures", "stocks", "crypto"])
@@ -91,7 +93,7 @@ def test_profile_registry_is_frozen(market: str) -> None:
 
     factory = PROFILES["stocks"]
     with pytest.raises(TypeError):
-        PROFILES[market] = factory
+        cast(Any, PROFILES)[market] = factory
     with pytest.raises(ValueError, match="市场 Profile 注册表已冻结，禁止运行期注册或覆盖"):
         register_profile(market, factory)
     assert list_profiles() == ["futures", "stocks"]

@@ -24,11 +24,12 @@ import time
 from collections.abc import Sequence
 from datetime import date, datetime
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, cast
 
 import polars as pl
 import pyarrow.parquet as pq
+
+from factorlib.core.io import write_text_atomic
 
 
 def format_bytes(size: float) -> str:
@@ -87,11 +88,7 @@ class FuturesDataAuditor:
         self.log(f"全量数据审计完成，耗时: {elapsed:.2f} 秒，报告已写入: {self.output_file}")
 
     def _write_report(self, lines: list[str]) -> None:
-        self.output_file.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=self.output_file.parent) as directory:
-            tmp = Path(directory) / self.output_file.name
-            tmp.write_text("\n".join(lines), encoding="utf-8")
-            tmp.replace(self.output_file)
+        write_text_atomic(self.output_file, "\n".join(lines))
 
     def _audit_metadata(self) -> None:
         """快审只读 Parquet 文件尾，避免对分钟数据做全列扫描。"""
@@ -577,7 +574,10 @@ class FuturesDataAuditor:
             "title": "dominant_mapping 缺失 rule=3 (跳过最后交易日) 风险",
             "status": "PASS" if has_rule3 and dm_stat["r3_r1_count"] else "FAIL",
             "severity": "高 (若缺失需 ETL 自建)",
-            "details": f"规则 {dm_stat['rules']}，rule=3 共 {r3_count:,} 行，其中 rank=1 共 {dm_stat['r3_r1_count']:,} 行。",
+            "details": (
+                f"规则 {dm_stat['rules']}，rule=3 共 {r3_count:,} 行，"
+                f"其中 rank=1 共 {dm_stat['r3_r1_count']:,} 行。"
+            ),
             "action": "ETL 管道直接按 rule=3, rank=1 进行滤取，完全契合防交割月流动性枯竭需求。",
         }
 
@@ -617,8 +617,14 @@ class FuturesDataAuditor:
             "title": "郑商所历史成交额 total_turnover 置零异常",
             "status": "发现异常" if dom1m_zero or b1d_zero else "未发现异常",
             "severity": "高 (若直接用 turnover / volume 计算 VWAP 将导致致命除零或极端错误)",
-            "details": f"正成交量下，主力分钟成交额为零或缺失 {dom1m_zero:,} 行，日线成交额为零 {b1d_zero:,} 行。",
-            "action": "平台已确立强制数学标准：所有 VWAP 计算必须采用 sum(close * volume) / sum(volume)，严禁以任何形式除以 total_turnover。",
+            "details": (
+                f"正成交量下，主力分钟成交额为零或缺失 {dom1m_zero:,} 行，"
+                f"日线成交额为零 {b1d_zero:,} 行。"
+            ),
+            "action": (
+                "平台已确立强制数学标准：所有 VWAP 计算必须采用 "
+                "sum(close * volume) / sum(volume)，严禁以任何形式除以 total_turnover。"
+            ),
         }
 
         # R4: instruments_info 缺少动态历史保证金率与手续费
@@ -631,8 +637,15 @@ class FuturesDataAuditor:
             "title": "合约元数据缺少真实动态历史保证金率与手续费",
             "status": "存在费率字段，需核验" if has_fees else "缺失费率字段",
             "severity": "中 (影响回测资金占用与交易摩擦精确度)",
-            "details": f"合约记录 {inst_stat['rows']:,} 行，平均保证金率 {inst_stat['margin_mean']}。静态快照无法证明历史费率。",
-            "action": "平台通过 configs/futures/fees.yaml 维护各品种工业标准基准费率表，并在回测中引入 margin_safety_multiplier = 1.1 (10% 安全垫) 和平今加倍惩罚机制。",
+            "details": (
+                f"合约记录 {inst_stat['rows']:,} 行，"
+                f"平均保证金率 {inst_stat['margin_mean']}。静态快照无法证明历史费率。"
+            ),
+            "action": (
+                "平台通过 configs/futures/fees.yaml 维护各品种工业标准基准费率表，"
+                "并在回测中引入 margin_safety_multiplier = 1.1"
+                " (10% 安全垫) 和平今加倍惩罚机制。"
+            ),
         }
 
         # R5: 2010-2012 年上市品种数量与截面流动性
@@ -671,8 +684,13 @@ class FuturesDataAuditor:
             "title": "2010-2012 年商品期货上市品种过少风险",
             "status": "FAIL" if days_below_10 else "PASS",
             "severity": "中 (品种过少会导致截面 RankIC 失真)",
-            "details": f"每日品种数 {min_syms_history} 至 {max_syms_history}，少于 10 个的交易日共 {days_below_10} 天。",
-            "action": "保留 universe.yaml 中 min_names_per_day = 10 的截面安全门槛作为双重保险防护。",
+            "details": (
+                f"每日品种数 {min_syms_history} 至 {max_syms_history}，"
+                f"少于 10 个的交易日共 {days_below_10} 天。"
+            ),
+            "action": (
+                "保留 universe.yaml 中 min_names_per_day = 10 的截面安全门槛作为双重保险防护。"
+            ),
             "yearly_stats": by_year,
         }
 
@@ -704,8 +722,15 @@ class FuturesDataAuditor:
             "title": "遗传规划与机器学习过拟合 (Data Snooping) 风险",
             "status": "已统计样本分布",
             "severity": "致命 (若触碰测试集将造成研究结论完全不可信)",
-            "details": f"共 {len(d_list)} 个交易日，预热 {pre_days} 天，训练 {train_days} 天，验证 {valid_days} 天，测试 {test_days} 天。",
-            "action": "在 Python STGP 演化与准入管线中，严格封存 2022-2026.08 数据；Purged Walk-Forward 必须强制设置 purge_window = 5 (等于预测标签周期 h=5)。",
+            "details": (
+                f"共 {len(d_list)} 个交易日，预热 {pre_days} 天，"
+                f"训练 {train_days} 天，验证 {valid_days} 天，测试 {test_days} 天。"
+            ),
+            "action": (
+                "在 Python STGP 演化与准入管线中，严格封存 2022-2026.08 数据；"
+                "Purged Walk-Forward 必须强制设置 purge_window = 5"
+                " (等于预测标签周期 h=5)。"
+            ),
         }
 
         # R7: 机器内存溢出 (OOM) 风险
@@ -717,8 +742,14 @@ class FuturesDataAuditor:
             "title": "高频分钟线全量加载导致内存溢出 (OOM) 风险",
             "status": "建议按月流式处理",
             "severity": "高 (全量载入可能耗尽内存)",
-            "details": f"共 {f_count} 个文件，大小 {format_bytes(b1m_stat['size'])}，平均 {avg_fsize:.1f} MB。",
-            "action": "ETL 管道严格按照按月迭代器 (monthly streaming iterator) 处理分钟线，杜绝任何一次性 read_parquet('bar_1m/**/*.parquet') 操作。",
+            "details": (
+                f"共 {f_count} 个文件，大小 {format_bytes(b1m_stat['size'])}，"
+                f"平均 {avg_fsize:.1f} MB。"
+            ),
+            "action": (
+                "ETL 管道严格按照按月迭代器 (monthly streaming iterator) "
+                "处理分钟线，杜绝任何一次性 read_parquet('bar_1m/**/*.parquet') 操作。"
+            ),
         }
 
     def generate_report(self) -> None:
@@ -747,10 +778,12 @@ class FuturesDataAuditor:
         lines.append(f"> **数据资产根目录**：`{self.exports_dir.resolve()}`  ")
         lines.append("> **审计模式**：全量 Parquet 元数据高速扫描 + 核心业务字段逐项对账  ")
         lines.append(
-            f"> **资产规模总览**：**{format_bytes(total_assets_size)}** | **{total_files} 个文件** | **{total_assets_rows:,} 行数据**  "
+            f"> **资产规模总览**：**{format_bytes(total_assets_size)}** | "
+            f"**{total_files} 个文件** | **{total_assets_rows:,} 行数据**  "
         )
         lines.append(
-            f"> **历史跨度**：**{b1d['min_date']} ~ {b1d['max_date']} (共 {b1d['unique_dates']:,} 个交易日)**  "
+            f"> **历史跨度**：**{b1d['min_date']} ~ {b1d['max_date']} "
+            f"(共 {b1d['unique_dates']:,} 个交易日)**  "
         )
         lines.append("")
         lines.append("---")
@@ -758,11 +791,13 @@ class FuturesDataAuditor:
         lines.append("## 1. 资产总览与全数据集定量清单")
         lines.append("")
         lines.append(
-            "本地存储的米筐（Ricequant）期货历史数据资产已完成逐一清点，统计来源为 Parquet 元数据及字段扫描。详细统计如下："
+            "本地存储的米筐（Ricequant）期货历史数据资产已完成逐一清点，"
+            "统计来源为 Parquet 元数据及字段扫描。详细统计如下："
         )
         lines.append("")
         lines.append(
-            "| 序号 | 数据集名称 (Dataset) | 类别 | 文件数 | 物理大小 (MB) | 总记录数 (Rows) | 覆盖时间区间 | 核心作用说明 |"
+            "| 序号 | 数据集名称 (Dataset) | 类别 | 文件数 "
+            "| 物理大小 (MB) | 总记录数 (Rows) | 覆盖时间区间 | 核心作用说明 |"
         )
         lines.append("|:---:|:---|:---:|:---:|:---:|:---:|:---:|:---|")
 
@@ -815,7 +850,8 @@ class FuturesDataAuditor:
             r_cnt = stat.get("rows", 0)
             d_range = f"{stat.get('min_date', '-')} ~ {stat.get('max_date', '-')}"
             lines.append(
-                f"| {idx} | `{name}` | {cat_map[name]} | {stat['files']} | {f_size:10.2f} | {r_cnt:13,d} | {d_range} | {desc_map[name]} |"
+                f"| {idx} | `{name}` | {cat_map[name]} | {stat['files']} "
+                f"| {f_size:10.2f} | {r_cnt:13,d} | {d_range} | {desc_map[name]} |"
             )
             idx += 1
 
@@ -856,10 +892,12 @@ class FuturesDataAuditor:
         lines.append(f"- **覆盖交易所**：`{', '.join(inst['exchanges'])}`")
         lines.append(f"- **合约乘数范围**：最小 {inst['mult_min']}，最大 {inst['mult_max']}")
         lines.append(
-            f"- **基础保证金率分布**：均值 {inst['margin_mean']:.2%}，最低 {inst['margin_min']:.2%}，最高 {inst['margin_max']:.2%}"
+            f"- **基础保证金率分布**：均值 {inst['margin_mean']:.2%}，"
+            f"最低 {inst['margin_min']:.2%}，最高 {inst['margin_max']:.2%}"
         )
         lines.append(
-            f"- **行业覆盖对齐**：行业表包含 {ind['underlyings_count']} 个品种，缺失品种 {ind['missing_in_ind']}。"
+            f"- **行业覆盖对齐**：行业表包含 {ind['underlyings_count']} 个品种，"
+            f"缺失品种 {ind['missing_in_ind']}。"
         )
         lines.append("")
 
@@ -884,7 +922,8 @@ class FuturesDataAuditor:
 
         lines.append("### 3.4 日线全量行情 (`bar_1d`) 字段质量与异常值")
         lines.append(
-            f"- **记录总数**：{b1d['rows']:,} 行（真实合约 {b1d['real_rows']:,} 行，Ricequant 合成衍生指数 {b1d['synthetic_rows']:,} 行）"
+            f"- **记录总数**：{b1d['rows']:,} 行（真实合约 {b1d['real_rows']:,} 行，"
+            f"Ricequant 合成衍生指数 {b1d['synthetic_rows']:,} 行）"
         )
         lines.append("- **关键字段空值数**：")
         for col_name in [
@@ -903,7 +942,8 @@ class FuturesDataAuditor:
             n_cnt = b1d["nulls"].get(col_name, "未知")
             lines.append(f"  - `{col_name}`：**{n_cnt} 个空值**")
         lines.append(
-            f"- **负价格合约诊断**：收盘价非正 {b1d['neg_price_count']:,} 行，涉及 {b1d['neg_contracts']}。"
+            f"- **负价格合约诊断**：收盘价非正 {b1d['neg_price_count']:,} 行，"
+            f"涉及 {b1d['neg_contracts']}。"
         )
         lines.append(f"- **价格形态检验**：真实合约高低价异常 {b1d['real_violations']} 行。")
         lines.append("")
@@ -921,7 +961,8 @@ class FuturesDataAuditor:
         lines.append(f"- **member_rank 龙虎榜**：{mr['rows']:,} 行，排名类型 {mr['rank_types']}。")
         lines.append(f"- **roll_yield 展期收益率**：{ry['rows']:,} 行，统计 {ry['stats']}。")
         lines.append(
-            f"- **warehouse_stocks 仓单**：{ws['rows']:,} 行，覆盖 {ws['underlyings_count']} 个品种。"
+            f"- **warehouse_stocks 仓单**：{ws['rows']:,} 行，"
+            f"覆盖 {ws['underlyings_count']} 个品种。"
         )
         lines.append("")
 
@@ -934,12 +975,14 @@ class FuturesDataAuditor:
         )
         lines.append("")
         lines.append(
-            "| 年份 (Year) | 最少在市品种数 | 平均在市品种数 | 最多在市品种数 | 截面评价流动性状态 (门槛 >= 10) |"
+            "| 年份 (Year) | 最少在市品种数 | 平均在市品种数 "
+            "| 最多在市品种数 | 截面评价流动性状态 (门槛 >= 10) |"
         )
         lines.append("|:---:|:---:|:---:|:---:|:---:|")
         for y_stat in self.risk_findings["R5"]["yearly_stats"]:
             lines.append(
-                f"| {y_stat['year']} | {y_stat['min_n']} | {y_stat['avg_n']:.1f} | {y_stat['max_n']} | {'达标' if y_stat['min_n'] >= 10 else '不足'} |"
+                f"| {y_stat['year']} | {y_stat['min_n']} | {y_stat['avg_n']:.1f} "
+                f"| {y_stat['max_n']} | {'达标' if y_stat['min_n'] >= 10 else '不足'} |"
             )
 
         lines.append("")
@@ -950,25 +993,36 @@ class FuturesDataAuditor:
         lines.append("根据本次深度审计的确凿数据，后序 P1 阶段 ETL 开发需坚决贯彻以下工程规范：")
         lines.append("")
         lines.append(
-            "1. **主力映射读取规则**：从 `dominant_mapping` 严格按 `rule == 3` 且 `rank == 1` 进行筛选。在日期 $T$ 的记录代表交易日 $T$ 当天有效的主力合约，直接按 $T$ 日对齐，**严禁平移**。"
+            "1. **主力映射读取规则**：从 `dominant_mapping` 严格按 `rule == 3` "
+            "且 `rank == 1` 进行筛选。在日期 $T$ 的记录"
+            "代表交易日 $T$ 当天有效的主力合约，直接按 $T$ 日对齐，**严禁平移**。"
         )
         lines.append(
-            "2. **执行价格 (VWAP) 防御算法**：提取 $T+1$ 开盘前 30 根分钟 Bar 时，撮合价格统一计算为："
+            "2. **执行价格 (VWAP) 防御算法**："
+            "提取 $T+1$ 开盘前 30 根分钟 Bar 时，撮合价格统一计算为："
         )
         lines.append(
-            "   $$P_{\\text{exec}} = \\frac{\\sum_{m=1}^{30} \\text{close}_m \\times \\text{volume}_m}{\\sum_{m=1}^{30} \\text{volume}_m}$$"
+            "   $$P_{\\text{exec}} = \\frac{\\sum_{m=1}^{30} \\text{close}_m "
+            "\\times \\text{volume}_m}{\\sum_{m=1}^{30} \\text{volume}_m}$$"
         )
         lines.append(
-            "   **严禁**使用 `total_turnover / volume`，彻底根除郑商所等成交额置零导致的零价格隐患。"
+            "   **严禁**使用 `total_turnover / volume`，"
+            "彻底根除郑商所等成交额置零导致的零价格隐患。"
         )
         lines.append(
-            "3. **微观特征提取内存控制**：使用 Polars Lazy 按月迭代器逐月处理 `bar_1m`。单月提取 10 项微观结构特征并即刻聚合为日频指标，随后立即释放原始分钟内存，确保单机常驻内存稳定低于 1.5GB。"
+            "3. **微观特征提取内存控制**：使用 Polars Lazy 按月迭代器"
+            "逐月处理 `bar_1m`。单月提取 10 项微观结构特征并即刻聚合为日频指标，"
+            "随后立即释放原始分钟内存，确保单机常驻内存稳定低于 1.5GB。"
         )
         lines.append(
-            "4. **比例后复权基准校验**：在 `etl/adjust.py` 中基于切换日前一日收盘价计算 $k_s = \\text{close}_{s-1}(A) / \\text{close}_{s-1}(B)$，并与 `dominant_ex_factor` 中官方 `ex_cum_factor` 对账核验，相对误差必须 $< 0.05\\%$。"
+            "4. **比例后复权基准校验**：在 `etl/adjust.py` 中基于切换日前一日收盘价"
+            "计算 $k_s = \\text{close}_{s-1}(A) / \\text{close}_{s-1}(B)$，"
+            "并与 `dominant_ex_factor` 中官方 `ex_cum_factor` "
+            "对账核验，相对误差必须 $< 0.05\\%$。"
         )
         lines.append(
-            "5. **严格样本边界隔离**：严密锁定 2011–2018 (Train), 2019–2021 (Valid), 2022–2026.08 (Test)，禁止在遗传规划及因子准入中发生任何跨期数据泄漏。"
+            "5. **严格样本边界隔离**：严密锁定 2011–2018 (Train), 2019–2021 (Valid), "
+            "2022–2026.08 (Test)，禁止在遗传规划及因子准入中发生任何跨期数据泄漏。"
         )
         lines.append("")
         lines.append("---")
@@ -1006,8 +1060,8 @@ def run_futures_data_audit(
     )
 
     args = parser.parse_args(argv)
-    exports_dir = root / args.exports_dir
-    output_file = root / args.output
+    exports_dir = root / cast(Path, args.exports_dir)
+    output_file = root / cast(Path, args.output)
     if not exports_dir.is_dir():
         print(f"错误: 数据目录不存在: {exports_dir}", file=sys.stderr)
         return 1

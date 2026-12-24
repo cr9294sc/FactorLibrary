@@ -168,10 +168,7 @@ def resolve_expression_aliases(
         ``(归一化后的表达式, 体检报告)``。表达式仅在存在可替换标识符时才会变化。
     """
     fields: set[str] | None
-    if available_fields is None:
-        fields = None
-    else:
-        fields = {str(f) for f in available_fields}
+    fields = None if available_fields is None else {str(f) for f in available_fields}
 
     table = aliases if aliases is not None else default_alias_table(fields)
 

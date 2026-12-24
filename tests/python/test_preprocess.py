@@ -1,7 +1,7 @@
 """事前信息边界与特征覆盖。"""
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, TypedDict
 
 import numpy as np
 import pytest
@@ -51,7 +51,8 @@ def test_masks_separate_selection_supervision_and_observation() -> None:
         loss_mask(selected, target), [[False, True, False, False, False, False]]
     )
     np.testing.assert_array_equal(metric_mask(selected, -target), loss_mask(selected, target))
-    assert selected.sum() == 3 and base.all()
+    assert selected.sum() == 3
+    assert base.all()
 
 
 @pytest.mark.parametrize("threshold", [-0.1, 1.1, np.nan])
@@ -64,11 +65,11 @@ def test_invalid_coverage(threshold: float) -> None:
 def test_reject_broadcast_and_empty_features() -> None:
     mask = np.ones((2, 3), dtype=bool)
     for features in (np.ones((2, 1)), np.empty((2, 3, 0)), []):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="特征与基础池形状"):
             build_ex_ante_mask(mask, features)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="布尔数组"):
         metric_mask(mask, np.ones((1, 3)))
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="布尔数组"):
         universe_mask(mask, listed_mask=np.ones((2, 3)))
 
 
@@ -135,7 +136,8 @@ def test_t13_float32_reference_and_chunk_bits(
             assert streamed.tobytes() == whole.tobytes()
     np.testing.assert_array_equal(mat, original[0])
     np.testing.assert_array_equal(mask, original[1])
-    assert not mat.flags.writeable and not mask.flags.writeable
+    assert not mat.flags.writeable
+    assert not mask.flags.writeable
 
 
 def test_cross_section_degenerate_ties_and_clipping() -> None:
@@ -154,10 +156,13 @@ def test_cross_section_degenerate_ties_and_clipping() -> None:
     for result in (mad, z, ranks):
         assert np.isnan(result[0]).all()
         assert np.isnan(result[1, 1:]).all()
-    assert mad[1, 0] == 4 and np.isnan(z[1]).all() and ranks[1, 0] == 0
+    assert mad[1, 0] == 4
+    assert np.isnan(z[1]).all()
+    assert ranks[1, 0] == 0
     assert cs_zscore_transform(mat, min_names=1, ddof=1)[1, 0] == 0
     assert np.isnan(cs_rank_gauss(mat, min_names=2)[1]).all()
-    assert (z[2] == 0).all() and (ranks[2] == 0).all()
+    assert (z[2] == 0).all()
+    assert (ranks[2] == 0).all()
     np.testing.assert_array_equal(mad[2:4], mat[2:4])
     assert mad[4, -1] == pytest.approx(1.4826)
     assert ranks[3, 0] == ranks[3, 1] == ranks[3, 2] == pytest.approx(-0.52440051)
@@ -173,7 +178,7 @@ def test_rolling_missing_days_expire_and_stream_reset() -> None:
     stream = CausalRollingZScore(window=3, min_periods=2)
     first = stream.update(mat[:3], mask[:3])
     assert stream.update(mat[3:3]).shape == (0, 2)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="列数必须一致"):
         stream.update(mat[3:, :1])
     result = np.vstack([first, stream.update(mat[3:], mask[3:])])
     np.testing.assert_array_equal(result[:, 0], [np.nan, 1, np.nan, np.nan, np.nan, np.nan, 1])
@@ -198,7 +203,8 @@ def test_large_offset_survives_float64_statistics_and_pipeline() -> None:
         rolling.tobytes()
         == causal_rolling_zscore(mat, window=40, min_periods=4, chunk_days=1).tobytes()
     )
-    assert np.isnan(rolling[:3]).all() and np.nanstd(rolling) > 0.5
+    assert np.isnan(rolling[:3]).all()
+    assert np.nanstd(rolling) > 0.5
     actual, _ = preprocess_feature_matrix(mat, steps=("mad_winsorize", "cs_zscore"), chunk_days=3)
     expected = ref_cs_zscore_f64(ref_cs_mad_winsorize_f64(mat))
     np.testing.assert_allclose(actual, expected, atol=PREPROCESS_F32_ATOL, rtol=PREPROCESS_F32_RTOL)
@@ -213,7 +219,8 @@ def test_reject_unverified_source(source: str) -> None:
     mat = np.array([[-1.0, 0.0, 1.0]])
     with pytest.raises(ValueError, match="feature_source"):
         preprocess_feature_matrix(mat, pre_standardized=True, feature_source=source)
-    with pytest.raises(ValueError):
+    reason = "pre_standardized" if source == "raw" else "completed_transforms"
+    with pytest.raises(ValueError, match=reason):
         preprocess_feature_matrix(
             mat,
             pre_standardized=True,
@@ -269,11 +276,14 @@ def test_only_verified_steps_are_skipped(source: str) -> None:
         feature_source=source,
         dtype=np.float64,
     )
-    assert meta["applied_steps"] == () and meta["skipped_steps"] == ("mad_winsorize", "cs_zscore")
-    assert copied.dtype == np.float64 and not np.shares_memory(copied, mat)
+    assert meta["applied_steps"] == ()
+    assert meta["skipped_steps"] == ("mad_winsorize", "cs_zscore")
+    assert copied.dtype == np.float64
+    assert not np.shares_memory(copied, mat)
     np.testing.assert_array_equal(copied, np.where(mask & np.isfinite(mat), mat, np.nan))
     np.testing.assert_array_equal(mat, before)
-    assert not mat.flags.writeable and not mask.flags.writeable
+    assert not mat.flags.writeable
+    assert not mask.flags.writeable
 
 
 def test_explicit_completion_and_causal_step(readonly_panel: tuple[np.ndarray, np.ndarray]) -> None:
@@ -325,7 +335,9 @@ def test_explicit_completion_and_causal_step(readonly_panel: tuple[np.ndarray, n
     ],
 )
 def test_transform_boundaries(transform: Callable[..., Any], options: dict[str, Any]) -> None:
-    with pytest.raises(ValueError):
+    key = next(iter(options))
+    reason = {"steps": "requested_steps", "mask": "布尔数组"}.get(key, key)
+    with pytest.raises(ValueError, match=reason):
         transform(np.ones((2, 2)), **options)
 
 
@@ -336,12 +348,19 @@ def test_irregular_stream_with_strided_float32_input(dtype: type[np.floating]) -
     mat[10, 2] = np.inf
     mat[12, 2] = -np.inf
     mat.setflags(write=False)
-    options = {"window": 17, "min_periods": 5, "ddof": 1}
+
+    class RollingOptions(TypedDict):
+        window: int
+        min_periods: int
+        ddof: int
+
+    options: RollingOptions = {"window": 17, "min_periods": 5, "ddof": 1}
     stream = CausalRollingZScore(**options, dtype=dtype)
     parts = [stream.update(block) for block in np.split(mat, [1, 4, 5, 19, 21, 47])]
     actual = np.concatenate(parts)
     whole = causal_rolling_zscore(mat, **options, dtype=dtype)
-    assert actual.dtype == dtype and actual.tobytes() == whole.tobytes()
+    assert actual.dtype == dtype
+    assert actual.tobytes() == whole.tobytes()
     expected = ref_causal_rolling_zscore_f64(mat, **options)
     np.testing.assert_allclose(actual, expected, atol=PREPROCESS_F32_ATOL, rtol=PREPROCESS_F32_RTOL)
 

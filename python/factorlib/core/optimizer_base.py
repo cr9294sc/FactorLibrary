@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import logging
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
@@ -21,9 +22,12 @@ import numpy as np
 
 try:  # pragma: no cover - 依赖探测分支
     import cvxpy as cp
+    import cvxpy.error as _cp_error
 except ImportError:  # pragma: no cover - 无 cvxpy 的纯 NumPy 环境
-    cp = None  # type: ignore[assignment]
+    cp = None
+    _cp_error = None
 
+logger = logging.getLogger(__name__)
 _EPS = 1e-12
 _SOLVER_CACHE: tuple[str, ...] | None = None
 
@@ -186,7 +190,7 @@ class BaseSignalShaperConfig:
 
 
 class BaseSignalShaper:
-    """市场无关的逐日信号塑形器（居中秩映射 -> 软分组中性化 -> 低波倾斜 -> 幂次放大 -> EMA 慢速记忆）。"""
+    """逐日执行居中秩映射、软分组中性化、低波倾斜、幂次放大和 EMA 慢速记忆。"""
 
     def __init__(self, cfg: BaseSignalShaperConfig | None = None) -> None:
         self.cfg = cfg if cfg is not None else BaseSignalShaperConfig()
@@ -271,12 +275,13 @@ def available_cvxpy_solvers() -> tuple[str, ...]:
     """返回当前环境 cvxpy 已安装的求解器名称元组；cvxpy 缺失时返回空元组。"""
     global _SOLVER_CACHE
     if _SOLVER_CACHE is None:
-        if cp is None:  # pragma: no cover - 由测试覆盖
+        if cp is None or _cp_error is None:  # pragma: no cover - 由测试覆盖
             _SOLVER_CACHE = ()
         else:
             try:
                 _SOLVER_CACHE = tuple(str(s) for s in cp.installed_solvers())
-            except Exception:  # pragma: no cover - 求解器插件异常
+            except (_cp_error.SolverError, ImportError, OSError, RuntimeError, ValueError):
+                logger.warning("CVXPY 求解器探测失败，可用列表置空", exc_info=True)
                 _SOLVER_CACHE = ()
     return _SOLVER_CACHE
 
@@ -348,14 +353,32 @@ class CvxpySolverRunner:
 
     def solve_problem(self, problem: Any) -> tuple[str, str, bool]:
         """按求解器优先级顺序求解 CVXPY 问题，返回 ``(solver_used, status, ok)``。"""
-        if cp is None:
+        if cp is None or _cp_error is None:
             return "numpy", "unavailable", False
         ok_statuses = {cp.OPTIMAL, cp.OPTIMAL_INACCURATE}
+        solve_errors: tuple[type[Exception], ...] = (
+            _cp_error.SolverError,
+            _cp_error.DCPError,
+            _cp_error.DGPError,
+            _cp_error.DPPError,
+            ImportError,
+            OSError,
+            RuntimeError,
+            ValueError,
+            ArithmeticError,
+        )
         with mosek_license_env(self.mosek_license_file):
             for solver in self.solver_order():
+                errors = solve_errors
                 try:
+                    if solver == "MOSEK":
+                        # MOSEK 许可错误可能直接从原生接口传出。
+                        import mosek
+
+                        errors = (*solve_errors, mosek.Error)
                     problem.solve(solver=solver, **self.solver_kwargs(solver))
-                except Exception:
+                except errors:
+                    logger.warning("求解器 %s 调用失败，跳过本次尝试", solver, exc_info=True)
                     continue
                 if problem.status in ok_statuses:
                     return solver, str(problem.status), True
@@ -377,8 +400,10 @@ def drift_positions(
 ) -> np.ndarray:
     """按真实价格变动递推昨日漂移持仓。
 
-    - ``long_only=True``（A 股模式）：按 ``w_i * (close / exec)`` 漂移后线性归一化至 ``reserve_cash``；
-    - ``long_only=False``（期货多空模式）：按权益变化 ``w_i * (1 + r_i) / (1 + sum(w * r))`` 保留有符号净值杠杆。
+    - ``long_only=True``（A 股模式）按 ``w_i * (close / exec)`` 漂移后，
+      线性归一化至 ``reserve_cash``。
+    - ``long_only=False``（期货多空模式）按权益变化
+      ``w_i * (1 + r_i) / (1 + sum(w * r))`` 保留有符号净值杠杆。
     """
     weights = np.asarray(prev_weights, dtype=np.float64).ravel()
     exec_price = np.asarray(prev_exec_price, dtype=np.float64).ravel()
@@ -499,7 +524,7 @@ def load_strategy_class_from_code(
     base_class: type[Any] = StrategyBase,
     extra_globals: Mapping[str, Any] | None = None,
 ) -> tuple[type[Any], str]:
-    """解析并执行自定义策略源码，定位目标 ``StrategyBase`` 子类或实现 ``generate_positions`` 的类。"""
+    """执行策略源码，定位 ``StrategyBase`` 子类或实现 ``generate_positions`` 的类。"""
     src = (code or "").strip()
     if not src:
         raise ValueError("自定义策略 Python 源码不能为空")
@@ -515,7 +540,7 @@ def load_strategy_class_from_code(
     }
     if extra_globals:
         namespace.update(extra_globals)
-    exec(compile(src, "<custom_strategy.py>", "exec"), namespace, namespace)  # noqa: S102
+    exec(compile(src, "<custom_strategy.py>", "exec"), namespace, namespace)
 
     req_name = (strategy_class_name or "").strip()
     if req_name:
@@ -540,7 +565,8 @@ def load_strategy_class_from_code(
 
     if not candidates:
         raise ValueError(
-            "源码中未找到任何继承 StrategyBase 或实现 generate_positions(signals, last_hold) 的策略类"
+            "源码中未找到任何继承 StrategyBase 或实现 "
+            "generate_positions(signals, last_hold) 的策略类"
         )
     cls_name, cls_obj = candidates[-1]
     return cls_obj, cls_name
@@ -552,6 +578,7 @@ __all__ = [
     "CvxpySolverRunner",
     "PositionDriftBase",
     "StrategyBase",
+    "available_cvxpy_solvers",
     "average_rank_1d",
     "centered_rank_scores",
     "demean_standardize",
@@ -559,5 +586,4 @@ __all__ = [
     "load_strategy_class_from_code",
     "mosek_license_env",
     "soft_industry_neutralize",
-    "available_cvxpy_solvers",
 ]

@@ -96,7 +96,7 @@ def build_stocks_portfolio_weights(
                     )
                     ratio = float(k_target) / float(k_active)
                     sel_parts = [
-                        sorted_idx[st_i : st_i + max(1, int(math.ceil(cnt * ratio)))]
+                        sorted_idx[st_i : st_i + max(1, math.ceil(cnt * ratio))]
                         for st_i, cnt in zip(
                             group_starts.tolist(), group_counts.tolist(), strict=False
                         )
@@ -123,7 +123,7 @@ def build_stocks_portfolio_weights(
                         sorted_codes, return_index=True, return_counts=True
                     )
                     sel_parts = [
-                        sorted_idx[st_i : st_i + max(1, int(math.ceil(cnt * eff_quantile)))]
+                        sorted_idx[st_i : st_i + max(1, math.ceil(cnt * eff_quantile))]
                         for st_i, cnt in zip(
                             group_starts.tolist(), group_counts.tolist(), strict=False
                         )
@@ -132,11 +132,11 @@ def build_stocks_portfolio_weights(
                         np.concatenate(sel_parts) if sel_parts else np.empty(0, dtype=np.int64)
                     )
                 else:
-                    k_top = max(1, int(math.ceil(k_active * eff_quantile)))
+                    k_top = max(1, math.ceil(k_active * eff_quantile))
                     order = np.argsort(-s_act, kind="mergesort")
                     selected_arr = active_idx[order[:k_top]]
             else:
-                k_top = max(1, int(math.ceil(k_active * eff_quantile)))
+                k_top = max(1, math.ceil(k_active * eff_quantile))
                 order = np.argsort(-s_act, kind="mergesort")
                 selected_arr = active_idx[order[:k_top]]
 

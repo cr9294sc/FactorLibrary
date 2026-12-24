@@ -9,7 +9,7 @@
 3. 防幸存者偏差与省流架构:
    - 拉取全历史上市与已退市全部 A 股 (`all_instruments(type='CS')`), 按各年度实际存续期过滤查询列表;
    - 日线仅拉取 `adjust_type='none'` 原始行情 + 独立 `ex_factor` 除权因子事件表, 节省 2/3 行情流量;
-   - 按自然年正向 (2010 -> 2026) 原子打包 `[bar_1d, trade_status, daily_basic, industry_sw, index_weights]`。
+   - 按年依次原子写入 `[bar_1d, trade_status, daily_basic, industry_sw, index_weights]`。
 4. 动态配额哨兵与整年边界停机:
    - 实时监测 `rqdatac.user.get_quota()`, 根据实测单股单日压缩流量动态预估下一完整年份所需配额;
    - 若剩余配额不足以完成下一整年, 主动在上一完整自然年年末 (如 2024-12-31) 安全停机;
@@ -27,7 +27,10 @@ import sys
 import time
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
+from functools import cache
+from importlib import import_module
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 BENCHMARK_INDICES: tuple[tuple[str, str], ...] = (
@@ -109,7 +112,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--include-bjse",
         action="store_true",
         default=False,
-        help="是否包含北交所 (BJSE) 标的 (默认: False, 仅包含沪深主板/创业板/科创板 XSHG/XSHE, 避免无 BJSE 行情权限报错)",
+        help="是否包含北交所 (BJSE) 标的 (默认: False, 仅包含沪深主板/创业板/科创板 "
+        "XSHG/XSHE, 避免无 BJSE 行情权限报错)",
     )
     parser.add_argument(
         "--status",
@@ -142,7 +146,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def _ensure_rqsdk_runtime(root: Path, argv: Sequence[str]) -> int | None:
     """隔离环境仅运行本次下载，不替换调用方进程。"""
     try:
-        import rqdatac  # noqa: F401
+        import_module("rqdatac")
     except ModuleNotFoundError as exc:
         if exc.name != "rqdatac":
             raise
@@ -173,7 +177,7 @@ def _load_dotenv(dotenv_path: Path) -> None:
 
 def _init_rqdatac(enable_bjse: bool = False, *, root: Path | None = None) -> Any:
     """安全初始化 rqdatac 并开启 Zstd 压缩。"""
-    import rqdatac
+    rqdatac = import_module("rqdatac")
 
     _load_dotenv((root or Path.cwd()) / ".env")
     license_key = os.environ.get("RQSDK_LICENSE", "").strip()
@@ -190,6 +194,25 @@ def _init_rqdatac(enable_bjse: bool = False, *, root: Path | None = None) -> Any
 
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+@cache
+def _snapshot_io() -> ModuleType:
+    if __package__:
+        from factorlib.core import io
+
+        return io
+
+    # 独立 SDK 环境只加载写盘模块，避免触发 core 包的科研依赖。
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    path = Path(__file__).resolve().parents[2] / "core" / "io.py"
+    spec = spec_from_file_location("factorlib.core.io", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"无法加载原子写盘模块 {path}")
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class StateStore:
@@ -224,13 +247,6 @@ class StateStore:
             with path.open("r", encoding="utf-8") as fh:
                 return json.load(fh)
         return default
-
-    @staticmethod
-    def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-        tmp = path.with_suffix(".json.tmp")
-        with tmp.open("w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
-        tmp.replace(path)
 
     def is_done(self, task_id: str, rel_path: str, force: bool = False) -> bool:
         if force:
@@ -269,10 +285,10 @@ class StateStore:
             entry.update(extra)
         self.tasks_doc["tasks"][task_id] = entry
         self.tasks_doc["updated_at"] = _now_iso()
-        self._atomic_write_json(self.tasks_file, self.tasks_doc)
+        _snapshot_io().write_json_atomic(self.tasks_file, self.tasks_doc, indent=2)
 
     def mark_year_complete(self, year: int, max_trading_date: str) -> None:
-        completed = sorted({*self.watermarks.get("completed_years", []), int(year)})
+        completed: list[int] = sorted({*self.watermarks.get("completed_years", []), int(year)})
         self.watermarks["completed_years"] = completed
         # 计算自起始年起连续完整的最高年份
         contiguous_last: int | None = None
@@ -288,7 +304,7 @@ class StateStore:
         if prev_max is None or max_trading_date > prev_max:
             self.watermarks["max_trading_date"] = max_trading_date
         self.watermarks["last_export"] = _now_iso()
-        self._atomic_write_json(self.watermarks_file, self.watermarks)
+        _snapshot_io().write_json_atomic(self.watermarks_file, self.watermarks, indent=2)
 
     def empirical_bytes_per_stock_day(self) -> float | None:
         """从已完整落盘年度任务中统计每(活跃股票×交易日)的平均流量字节数。"""
@@ -325,17 +341,8 @@ def _atomic_write_parquet(df: Any, target_path: Path) -> int:
     """使用 Polars Zstd 压缩原子写入 Parquet 并返回行数。"""
     import polars as pl
 
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target_path.with_suffix(".parquet.tmp")
-    if isinstance(df, pl.DataFrame):
-        pl_df = df
-    else:
-        pl_df = pl.from_pandas(df)
-    try:
-        pl_df.write_parquet(tmp_path, compression="zstd", compression_level=3)
-        tmp_path.replace(target_path)
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    pl_df = df if isinstance(df, pl.DataFrame) else pl.from_pandas(df)
+    _snapshot_io().write_parquet_atomic(target_path, pl_df)
     return len(pl_df)
 
 
@@ -942,7 +949,7 @@ def run_download_rq(argv: Sequence[str] | None = None, *, root: Path | None = No
         _format_mb(q_init["bytes_limit"]) if q_init["bytes_limit"] > 0 else "不限",
     )
 
-    from rqdatac.share.errors import QuotaExceeded
+    QuotaExceeded = import_module("rqdatac.share.errors").QuotaExceeded
 
     t0 = time.time()
     safety_bytes = int(args.safety_margin_mb * 1024 * 1024)

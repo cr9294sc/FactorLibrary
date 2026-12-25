@@ -18,10 +18,12 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import logging
 import math
+import re
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -35,7 +37,7 @@ import numpy as np
 import polars as pl
 
 from factorlib.core.config import CapitalConfig
-from factorlib.core.errors import ConfigError, DataAlignmentError
+from factorlib.core.errors import ConfigError, DataAlignmentError, FactorLibError
 from factorlib.core.evaluate import calc_active_performance_metrics
 from factorlib.core.io import write_json_atomic
 from factorlib.core.labels import (
@@ -51,6 +53,7 @@ from factorlib.core.overfitting_audit import (
 )
 from factorlib.core.panel import Panel
 from factorlib.core.preprocess import quantile_members
+from factorlib.core.probe import PostprocessStep, apply_postprocess_pipeline
 from factorlib.core.registry import FactorMetricsRecord, FactorRecord, FactorRegistry
 from factorlib.markets.profile import PanelSpec
 from factorlib.markets.stocks.anon400.cube import Anon400Cube, open_anon400_cube
@@ -107,7 +110,27 @@ SubtaskStatus = Literal["completed", "paused_insufficient_data", "unestimable", 
 ExpSelector = Literal["1", "2", "3", "4", "all"]
 
 DEFAULT_OUT_DIR = Path("runs/anon400_research")
+DEFAULT_INDEX_BAR_PATH = Path("data/raw/stocks/rq/benchmark/index_bar_1d.parquet")
+DEFAULT_RAW_ANON_DIR = Path("data/raw/stocks/anon400")
+DEFAULT_WHITEBOX_SNAPSHOT_REL = Path("runs/phase5b/whitebox_pool_snapshot.json")
+DEFAULT_RQ_PANEL_PREFERRED = Path("data/derived/stocks/rq_v2")
+DEFAULT_RQ_PANEL_FALLBACK = Path("data/derived/stocks/rq")
+DEFAULT_BARRA_PANEL_PREFERRED = Path("data/derived/stocks/barra_v2")
+DEFAULT_BARRA_PANEL_FALLBACK = Path("data/derived/stocks/barra")
+FROZEN_DEV_END_DATE = "2021-12-31"
+FROZEN_HOLDOUT_START_DATE = "2025-01-02"
+ANON400_SUBWINDOW: tuple[str, str] = ("2017-01-03", "2024-12-31")
 OFFICIAL_INDEX_IDS: tuple[str, str] = ("000905.XSHG", "000852.XSHG")
+FALLBACK_WHITEBOX_EXPRS: tuple[tuple[str, str], ...] = (
+    ("c2c_ret", "c2c_ret"),
+    ("daily_derived_returns_intra", "daily_derived_returns_intra"),
+    ("log_amount", "log_amount"),
+    ("turnover_rate", "turnover_rate"),
+    ("neg_ret_vol_20", "neg(ts_std(c2c_ret, 20))"),
+    ("neg_pv_corr_20", "neg(ts_corr(close_hfq, log_amount, 20))"),
+)
+_IDENT_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_PIPE_CALL_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\((.*)\)$")
 CAPACITY_PARTICIPATION_RATES: tuple[float, ...] = (0.01, 0.03, 0.05, 0.10)
 CAPACITY_AUM_LEVELS: tuple[float, ...] = (1e7, 5e7, 1e8, 3e8)
 MORNING_30M_AMOUNT_FIELDS: tuple[str, ...] = (
@@ -301,6 +324,384 @@ def _norm_sym6(sym: Any) -> str:
     return s.zfill(6) if s.isdigit() and len(s) < 6 else s
 
 
+def _resolve_default_panel_dir(
+    base: Path,
+    preferred_rel: Path,
+    fallback_rel: Path,
+    explicit: str | Path | None,
+) -> Path:
+    """解析默认面板路径：显式参数优先，否则若 v2 存在自动优先 v2，回退 legacy 目录。"""
+    if explicit is not None:
+        p = Path(explicit)
+        return p if p.is_absolute() else (base / p)
+    preferred = base / preferred_rel
+    if preferred.is_dir():
+        return preferred
+    return base / fallback_rel
+
+
+def _resolve_default_snapshot_path(
+    base: Path,
+    explicit: str | Path | None,
+) -> Path | None:
+    if explicit is not None:
+        p = Path(explicit)
+        return p if p.is_absolute() else (base / p)
+    candidate = base / DEFAULT_WHITEBOX_SNAPSHOT_REL
+    return candidate if candidate.is_file() else None
+
+
+def _resolve_frozen_dev_end_date(
+    dates: Sequence[str],
+    explicit_dev_end: str | None,
+    *,
+    allow_proportional_fallback: bool,
+) -> str | None:
+    """2017–2024+ 长日历默认冻结开发截止日为 2021-12-31；严禁对长日历静默回退 75% (~2024-01)。"""
+    if explicit_dev_end is not None:
+        return str(explicit_dev_end).strip()[:10]
+    if not dates:
+        return None
+    d_strs = [str(d)[:10] for d in dates]
+    if d_strs[0] <= FROZEN_DEV_END_DATE and d_strs[-1] >= "2022-01-01":
+        n_before = sum(1 for d in d_strs if d <= FROZEN_DEV_END_DATE)
+        if n_before >= 10:
+            return FROZEN_DEV_END_DATE
+    if allow_proportional_fallback:
+        idx = max(10, int(len(d_strs) * 0.75))
+        return d_strs[min(idx, len(d_strs) - 1)]
+    return None
+
+
+def _resolve_frozen_holdout_start_date(
+    dates: Sequence[str],
+    dev_end_date: str,
+    explicit_holdout_start: str | None,
+) -> str | None:
+    """2017–2026 长日历默认历史留出起点为 2025-01-02（首可用交易日 >= 2025-01-02）。"""
+    if explicit_holdout_start is not None:
+        return str(explicit_holdout_start).strip()[:10]
+    d_strs = [str(d)[:10] for d in dates]
+    if dev_end_date <= "2024-12-31":
+        ho_2025 = [d for d in d_strs if d >= FROZEN_HOLDOUT_START_DATE]
+        if ho_2025:
+            return ho_2025[0]
+    after_dev = [d for d in d_strs if d > dev_end_date]
+    return after_dev[0] if after_dev else None
+
+
+def _parse_piped_whitebox_expr(raw_expr: str) -> tuple[str, list[PostprocessStep]]:
+    """无前视解析白盒快照中的 `core_expr |> step1(...) |> step2(...)` 管线语法。"""
+    parts = [p.strip() for p in str(raw_expr).split("|>") if p.strip()]
+    if not parts:
+        raise ConfigError(f"白盒因子表达式为空: {raw_expr!r}")
+    core_expr = parts[0]
+    steps: list[PostprocessStep] = []
+    for raw_step in parts[1:]:
+        match = _PIPE_CALL_RE.match(raw_step)
+        if not match:
+            steps.append(PostprocessStep.from_any(raw_step))
+            continue
+        op = match.group(1)
+        arg = match.group(2).strip()
+        if not arg:
+            steps.append(PostprocessStep(op=op))
+        elif op in ("MAD", "winsor"):
+            steps.append(PostprocessStep(op=op, param=float(arg)))
+        elif op in ("dropNewStock", "decay", "emadecay"):
+            steps.append(PostprocessStep(op=op, window=int(float(arg))))
+        elif op == "indNeut":
+            steps.append(PostprocessStep(op=op, group_by=arg))
+        elif op == "riskNeut":
+            steps.append(PostprocessStep(op=op, field=arg))
+        elif op == "riskNeutMulti":
+            fields = [x.strip(" []'\"") for x in arg.split(",") if x.strip(" []'\"")]
+            steps.append(PostprocessStep(op=op, fields=fields))
+        else:
+            steps.append(PostprocessStep(op=op))
+    return core_expr, steps
+
+
+def _load_whitebox_specs(
+    snapshot_path: Path | None,
+) -> tuple[list[tuple[str, str, list[PostprocessStep]]], dict[str, Any]]:
+    """读取冻结白盒因子池快照（仅取 accepted 条目，绝不使用快照 sign 防止后视泄漏）。"""
+    if snapshot_path is not None and snapshot_path.is_file():
+        raw_bytes = snapshot_path.read_bytes()
+        doc = json.loads(raw_bytes.decode("utf-8"))
+        factors_raw = doc.get("factors", []) if isinstance(doc, dict) else []
+        specs: list[tuple[str, str, list[PostprocessStep]]] = []
+        seen_hashes: set[str] = set()
+        for entry in factors_raw:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("status", "")).strip().lower() != "accepted":
+                continue
+            expr = str(entry.get("canon_expr") or entry.get("expression") or "").strip()
+            if not expr:
+                continue
+            chash = str(
+                entry.get("canon_hash") or hashlib.sha256(expr.encode("utf-8")).hexdigest()[:16]
+            )
+            if chash in seen_hashes:
+                continue
+            seen_hashes.add(chash)
+            name = str(entry.get("name") or f"wb_{len(specs):02d}")
+            core_expr, steps = _parse_piped_whitebox_expr(expr)
+            specs.append((name, core_expr, steps))
+        if specs:
+            return specs, {
+                "source": "whitebox_pool_snapshot",
+                "snapshot_path": str(snapshot_path),
+                "snapshot_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                "n_factors": len(specs),
+                "factor_names": [s[0] for s in specs],
+                "uses_snapshot_sign": False,
+            }
+
+    fallback_specs = [(name, expr, []) for name, expr in FALLBACK_WHITEBOX_EXPRS]
+    return fallback_specs, {
+        "source": "pure_rq_causal_fallback",
+        "snapshot_path": str(snapshot_path) if snapshot_path is not None else None,
+        "snapshot_sha256": None,
+        "n_factors": len(fallback_specs),
+        "factor_names": [s[0] for s in fallback_specs],
+        "uses_snapshot_sign": False,
+    }
+
+
+def _collect_required_pure_rq_fields(
+    specs: Sequence[tuple[str, str, list[PostprocessStep]]],
+) -> list[str]:
+    """仅提取白盒表达式与因果后处理实际引用的纯 rq 字段子集，显著降低面板内存峰值。"""
+    pure_set = set(PURE_RQ_CAUSAL_FIELDS)
+    needed: set[str] = set()
+    for _, core_expr, steps in specs:
+        for tok in _IDENT_TOKEN_RE.findall(core_expr):
+            if tok in pure_set:
+                needed.add(tok)
+        for step in steps:
+            if step.op == "dropNewStock":
+                needed.add("stock_listed_days")
+            elif step.op == "indNeut":
+                needed.add("industry_code")
+            elif step.op == "trdMask":
+                needed.add("volume")
+    if not needed:
+        needed.update(("c2c_ret", "daily_derived_returns_intra", "log_amount", "turnover_rate"))
+    ordered = [f for f in PURE_RQ_CAUSAL_FIELDS if f in needed]
+    assert_pure_rq_fields(ordered)
+    return ordered
+
+
+def _evaluate_whitebox_pool_compact(
+    *,
+    rq_panel_dir: Path,
+    target_dates: Sequence[str],
+    target_symbols: Sequence[str],
+    snapshot_path: Path | None,
+    root: Path | None,
+    cache_mb: int = 256,
+) -> tuple[np.ndarray, tuple[str, ...], tuple[str, ...], tuple[str, ...], dict[str, Any]]:
+    """在纯 rq 面板上求值白盒因子池，仅保留对齐后的紧凑 float32 张量并立即释放 rq_panel。"""
+    specs, wb_meta = _load_whitebox_specs(snapshot_path)
+    req_fields = _collect_required_pure_rq_fields(specs)
+    rq_panel = load_pure_rq_panel(
+        root=root,
+        panel_dir=rq_panel_dir,
+        fields_subset=req_fields,
+    )
+    engine: Any | None = None
+    try:
+        # 补齐纯 rq 后处理常用别名视图（共享底层数组，零额外拷贝）。
+        if "stock_listed_days" in rq_panel.fields and "listed_days" not in rq_panel.fields:
+            rq_panel.fields["listed_days"] = rq_panel.fields["stock_listed_days"]
+        if "industry_code" in rq_panel.fields and "sector" not in rq_panel.fields:
+            rq_panel.fields["sector"] = rq_panel.fields["industry_code"]
+
+        r_dmap = {str(d)[:10]: i for i, d in enumerate(rq_panel.dates)}
+        r_smap: dict[str, int] = {}
+        for j, sym in enumerate(rq_panel.symbols):
+            r_smap.setdefault(_norm_sym6(sym), j)
+
+        common_dates = [d for d in (str(x)[:10] for x in target_dates) if d in r_dmap]
+        common_syms = [s for s in (_norm_sym6(x) for x in target_symbols) if s in r_smap]
+        if not common_dates or not common_syms:
+            raise DataAlignmentError("纯 rq 面板与目标网格没有共同交易日或共同 6 位股票代码")
+
+        r_di = np.array([r_dmap[d] for d in common_dates], dtype=np.int64)
+        r_si = np.array([r_smap[s] for s in common_syms], dtype=np.int64)
+        r_ix = np.ix_(r_di, r_si)
+
+        engine = rq_panel.to_rust_engine(cache_mb=cache_mb)
+        assert engine is not None
+        wb_cube = np.empty((len(common_dates), len(common_syms), len(specs)), dtype=np.float32)
+        eval_names: list[str] = []
+        skipped: list[dict[str, str]] = []
+        col_out = 0
+
+        for name, core_expr, steps in specs:
+            try:
+                raw_mat = np.asarray(
+                    engine.eval(core_expr, use_cache=True, canonicalize=False),
+                    dtype=np.float64,
+                )
+                if steps:
+                    # 仅保留纯 rq 因果后处理步骤（跳过依赖 Barra 风格的 riskNeut）。
+                    causal_steps = [
+                        st for st in steps if st.op not in ("riskNeut", "riskNeutMulti")
+                    ]
+                    if causal_steps:
+                        raw_mat = apply_postprocess_pipeline(raw_mat, causal_steps, rq_panel)
+                wb_cube[:, :, col_out] = raw_mat[r_ix].astype(np.float32, copy=False)
+                eval_names.append(name)
+                col_out += 1
+            except (FactorLibError, KeyError, ValueError, RuntimeError) as exc:
+                _LOGGER.warning("白盒因子 %s 求值跳过: %s", name, exc)
+                skipped.append({"name": name, "error": str(exc)})
+
+        if col_out == 0:
+            raise DataAlignmentError(f"白盒因子池全部求值失败: {skipped}")
+        if col_out < len(specs):
+            wb_cube = np.ascontiguousarray(wb_cube[:, :, :col_out])
+
+        meta_out = {
+            **wb_meta,
+            "n_factors": col_out,
+            "factor_names": eval_names,
+            "skipped_factors": skipped,
+            "rq_fields_loaded": req_fields,
+            "compact_shape": list(wb_cube.shape),
+            "compact_mb": round(float(wb_cube.nbytes) / (1024.0 * 1024.0), 2),
+        }
+        return wb_cube, tuple(common_dates), tuple(common_syms), tuple(eval_names), meta_out
+    finally:
+        if engine is not None:
+            engine.clear_cache()
+            del engine
+        del rq_panel
+        gc.collect()
+
+
+def _load_course_label_aligned(
+    raw_anon_dir: Path,
+    target_dates: Sequence[str],
+    target_symbols: Sequence[str],
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]] | None:
+    """按显式 (date, stock) 键对齐加载课程包 label/label.parquet 与其有限掩码。"""
+    label_path = raw_anon_dir / "label" / "label.parquet"
+    if not label_path.is_file():
+        return None
+
+    df = pl.read_parquet(label_path, columns=["date", "stock", "label"])
+    date_dtype = df.schema["date"]
+    if date_dtype.is_integer():
+        date_expr = (
+            pl.col("date")
+            .cast(pl.Utf8)
+            .str.strptime(pl.Date, "%Y%m%d", strict=False)
+            .dt.strftime("%Y-%m-%d")
+        )
+    elif date_dtype in (pl.Date, pl.Datetime):
+        date_expr = pl.col("date").dt.strftime("%Y-%m-%d")
+    else:
+        date_expr = pl.col("date").cast(pl.Utf8).str.slice(0, 10)
+
+    df_norm = df.select(
+        date_iso=date_expr,
+        stock6=pl.col("stock")
+        .cast(pl.Utf8)
+        .str.strip_chars()
+        .str.split(".")
+        .list.first()
+        .str.zfill(6),
+        label=pl.col("label").cast(pl.Float64),
+    )
+
+    t_dates = [str(d)[:10] for d in target_dates]
+    t_syms = [_norm_sym6(s) for s in target_symbols]
+    d_map_df = pl.DataFrame({"date_iso": t_dates, "_r": np.arange(len(t_dates), dtype=np.int32)})
+    s_map_df = pl.DataFrame({"stock6": t_syms, "_c": np.arange(len(t_syms), dtype=np.int32)})
+
+    joined = df_norm.join(d_map_df, on="date_iso", how="inner").join(
+        s_map_df, on="stock6", how="inner"
+    )
+    if joined.height == 0:
+        raise DataAlignmentError(f"课程包标签 {label_path} 与目标网格没有任何重叠 (date, stock) 键")
+    n_unique = joined.select(["_r", "_c"]).unique().height
+    if n_unique != joined.height:
+        raise DataAlignmentError(
+            f"课程包标签 {label_path} 存在重复 (date, stock) 键: rows={joined.height}, unique={n_unique}"
+        )
+
+    course_label = np.full((len(t_dates), len(t_syms)), np.nan, dtype=np.float64)
+    r_idx = joined["_r"].to_numpy()
+    c_idx = joined["_c"].to_numpy()
+    vals = joined["label"].to_numpy()
+    course_label[r_idx, c_idx] = vals
+    valid_mask = np.isfinite(course_label)
+    meta = {
+        "source": "course_label_parquet",
+        "path": str(label_path),
+        "raw_rows": int(df.height),
+        "matched_cells": int(joined.height),
+        "valid_finite_cells": int(np.count_nonzero(valid_mask)),
+        "valid_finite_ratio": float(np.mean(valid_mask)),
+    }
+    return course_label, valid_mask, meta
+
+
+def _build_ex_ante_composite_signal(
+    cube: Anon400CubeLike,
+    ex_ante_mask: np.ndarray,
+    *,
+    clip: float = 4.0,
+    chunk_size: int = 16,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """流式构造严格因果（仅用 T 日截面）的 anon400 等权截面 Z-score 复合信号。"""
+    n_f, n_t, n_n = cube.shape
+    mask = np.asarray(ex_ante_mask, dtype=bool)
+    sum_z = np.zeros((n_t, n_n), dtype=np.float64)
+    cnt_z = np.zeros((n_t, n_n), dtype=np.int32)
+    n_used = 0
+
+    for raw_chunk in cube.iter_factor_chunks(chunk_size):
+        if hasattr(raw_chunk, "values"):
+            vals = np.asarray(raw_chunk.values, dtype=np.float64)
+        else:
+            vals = np.asarray(raw_chunk[2], dtype=np.float64)
+        for li in range(vals.shape[0]):
+            mat = vals[li]
+            valid = mask & np.isfinite(mat)
+            cnt_row = np.sum(valid, axis=1, keepdims=True)
+            safe_mat = np.where(valid, mat, 0.0)
+            mean_row = np.sum(safe_mat, axis=1, keepdims=True) / np.maximum(cnt_row, 1)
+            diff = np.where(valid, mat - mean_row, 0.0)
+            var_row = np.sum(diff * diff, axis=1, keepdims=True) / np.maximum(cnt_row, 1)
+            std_row = np.sqrt(var_row)
+            ok_row = (cnt_row >= 2) & (std_row > 1e-12)
+            z = np.where(
+                valid & ok_row,
+                np.clip(diff / np.where(ok_row, std_row, 1.0), -clip, clip),
+                0.0,
+            )
+            z_valid = valid & ok_row
+            sum_z += z
+            cnt_z += z_valid.astype(np.int32)
+            n_used += 1
+
+    signal = np.where(mask & (cnt_z > 0), sum_z / np.maximum(cnt_z, 1), np.nan)
+    meta = {
+        "signal_source": "ex_ante_cs_zscore_equal_composite",
+        "n_factors_composited": int(n_used),
+        "n_factors_total": int(n_f),
+        "zscore_clip": float(clip),
+        "causal_ex_ante_only": True,
+        "uses_label_or_sign_fitting": False,
+    }
+    return signal, meta
+
+
 def _slice_panel_grid(panel: Panel, row_idx: np.ndarray, col_idx: np.ndarray) -> Panel:
     """按显式 ``(row_idx, col_idx)`` 索引将面板对齐切出，不修改原面板。"""
     ix = np.ix_(row_idx, col_idx)
@@ -350,6 +751,30 @@ class _KeyAlignedCubeAdapter:
     @property
     def shape(self) -> tuple[int, int, int]:
         return (len(self._factor_names), len(self._dates), len(self._stocks))
+
+    def read_date_slice(self, start: int, stop: int) -> np.ndarray:
+        sub_d = self._d_idx[start:stop]
+        if sub_d.size == 0:
+            return np.empty((len(self._factor_names), 0, len(self._stocks)), dtype=np.float32)
+        if isinstance(self._source, np.ndarray):
+            return self._source[:, sub_d, :][:, :, self._s_idx]
+        read_fn = getattr(self._source, "read_date_slice", None)
+        if callable(read_fn):
+            if int(sub_d[-1] - sub_d[0]) == sub_d.size - 1:
+                sl = np.asarray(read_fn(int(sub_d[0]), int(sub_d[-1]) + 1))
+                return sl[:, :, self._s_idx]
+            parts = [
+                np.asarray(read_fn(int(d), int(d) + 1))[:, 0, self._s_idx] for d in sub_d.tolist()
+            ]
+            return np.stack(parts, axis=1)
+        out = np.empty((len(self._factor_names), sub_d.size, len(self._stocks)), dtype=np.float32)
+        for raw_chunk in self._source.iter_factor_chunks(16):
+            if hasattr(raw_chunk, "values"):
+                c_start, c_stop, vals = int(raw_chunk.start), int(raw_chunk.stop), raw_chunk.values
+            else:
+                c_start, c_stop, vals = raw_chunk
+            out[int(c_start) : int(c_stop)] = np.asarray(vals)[:, sub_d, :][:, :, self._s_idx]
+        return out
 
     def iter_factor_chunks(self, chunk_size: int | None = None) -> Any:
         step = max(1, int(chunk_size or 16))
@@ -1027,6 +1452,9 @@ def run_anon400_exp1(
     barra_panel_dir: str | Path | None = None,
     root: Path | None = None,
     synthetic: bool = False,
+    signal_meta: dict[str, Any] | None = None,
+    whitebox_meta: dict[str, Any] | None = None,
+    course_label_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """运行 R-Exp1：2×2 测量偏差对照诊断 + Barra XRay 因子剖析。"""
     out_path = Path(out_dir)
@@ -1134,6 +1562,9 @@ def run_anon400_exp1(
         dates = aligned_cube.dates
         symbols = aligned_cube.stocks
         factor_names = aligned_cube.factor_names
+        resolved_dev_end = _resolve_frozen_dev_end_date(
+            dates, dev_end_date, allow_proportional_fallback=False
+        )
 
         if style_exposures is None:
             style_exposures = {
@@ -1191,11 +1622,22 @@ def run_anon400_exp1(
             benchmark_factors = [_align_mat(b) for b in benchmark_factors]
 
         if signal_matrix is None:
-            first_chunk = next(iter(aligned_cube.iter_factor_chunks(1)))
-            vals = first_chunk.values if hasattr(first_chunk, "values") else first_chunk[2]
-            signal_matrix = np.asarray(vals[0], dtype=np.float64)
+            signal_matrix, built_sig_meta = _build_ex_ante_composite_signal(
+                aligned_cube, ex_ante_mask
+            )
+            eff_signal_meta = dict(built_sig_meta)
         else:
             signal_matrix = np.asarray(_align_mat(signal_matrix), dtype=np.float64)
+            eff_signal_meta = (
+                dict(signal_meta)
+                if signal_meta is not None
+                else {
+                    "signal_source": "synthetic_factor003"
+                    if synthetic
+                    else "explicit_signal_matrix",
+                    "causal_ex_ante_only": True,
+                }
+            )
 
         subtasks: dict[str, SubtaskOutcome] = {}
 
@@ -1349,7 +1791,34 @@ def run_anon400_exp1(
                 )
 
         # ---- 2) Barra XRay 剖析 ----
-        eff_xray_cfg = xray_config or BarraXRayConfig(dev_end_date=dev_end_date)
+        if xray_config is not None:
+            eff_xray_cfg = (
+                xray_config
+                if xray_config.dev_end_date is not None or resolved_dev_end is None
+                else BarraXRayConfig(
+                    weight_scheme=xray_config.weight_scheme,
+                    min_obs=xray_config.min_obs,
+                    min_ic_names=xray_config.min_ic_names,
+                    min_valid_days=xray_config.min_valid_days,
+                    ridge_eps=xray_config.ridge_eps,
+                    cond_threshold=xray_config.cond_threshold,
+                    standardize_factor_cs=xray_config.standardize_factor_cs,
+                    factor_chunk_size=xray_config.factor_chunk_size,
+                    date_chunk_size=xray_config.date_chunk_size,
+                    horizons=xray_config.horizons,
+                    max_lag=xray_config.max_lag,
+                    dev_end_date=resolved_dev_end,
+                    primary_horizon=xray_config.primary_horizon,
+                    spanning_label=xray_config.spanning_label,
+                    half_life_min_initial_ic=xray_config.half_life_min_initial_ic,
+                    half_life_min_points=xray_config.half_life_min_points,
+                    half_life_min_r2=xray_config.half_life_min_r2,
+                    half_life_max_ratio=xray_config.half_life_max_ratio,
+                    newey_west_max_lags=xray_config.newey_west_max_lags,
+                )
+            )
+        else:
+            eff_xray_cfg = BarraXRayConfig(dev_end_date=resolved_dev_end)
         xray_parquet = out_path / "anon400_xray.parquet"
         xray_report = run_barra_xray(
             cube=cube,
@@ -1379,6 +1848,7 @@ def run_anon400_exp1(
             **xray_report.summary,
             "dev_direction_frozen_separately": eff_xray_cfg.dev_end_date is not None,
             "full_history_descriptive_only": True,
+            "spanning_benchmark_count": len(benchmark_factors) if benchmark_factors else 0,
             "lag_total_half_life_status_counts": hl_total_statuses,
             "lag_idio_half_life_status_counts": hl_idio_statuses,
             "xray_parquet": str(xray_parquet),
@@ -1398,6 +1868,9 @@ def run_anon400_exp1(
                 "experiment": "exp1",
                 "exit_status": exit_status,
                 "research_notices": dict(RESEARCH_BOUNDARY_NOTICES),
+                "signal_config": eff_signal_meta,
+                "course_label_source": course_label_meta,
+                "whitebox_benchmark_pool": whitebox_meta,
                 "measurement_bias_2x2": {
                     "status": subtasks["measurement_bias_2x2"].status,
                     "cells": bias_cells,
@@ -1427,6 +1900,9 @@ def run_anon400_exp1(
                 "primary_horizon": eff_xray_cfg.primary_horizon,
                 "max_lag": eff_xray_cfg.max_lag,
                 "horizons": list(eff_xray_cfg.horizons),
+                "signal_config": eff_signal_meta,
+                "course_label_source": course_label_meta,
+                "whitebox_benchmark_pool": whitebox_meta,
             },
             actual_device="cpu",
             peak_ram_mb=peak_rss_mb(),
@@ -1485,12 +1961,24 @@ def _make_streaming_group_provider(
 
         def _cube_provider(day_indices: np.ndarray) -> Any:
             days = np.asarray(day_indices, dtype=np.int64)
+            is_full_stocks = bool(
+                n_syms == anon_cube.n_stocks and np.array_equal(c_si, np.arange(n_syms))
+            )
             for start in range(0, days.size, chunk_days):
                 sub = days[start : start + chunk_days]
                 raw_dates = c_di[sub]
-                anon_blk = np.empty((sub.size, n_syms, n_anon), dtype=np.float32)
-                for loc_i, raw_t in enumerate(raw_dates.tolist()):
-                    anon_blk[loc_i] = anon_cube.read_date(raw_t)[:, c_si].T
+                if raw_dates.size > 0 and int(raw_dates[-1] - raw_dates[0]) == raw_dates.size - 1:
+                    raw_slice = anon_cube.read_date_slice(int(raw_dates[0]), int(raw_dates[-1]) + 1)
+                    if not is_full_stocks:
+                        raw_slice = raw_slice[:, :, c_si]
+                    anon_blk = np.ascontiguousarray(
+                        np.transpose(raw_slice, (1, 2, 0)), dtype=np.float32
+                    )
+                else:
+                    anon_blk = np.empty((sub.size, n_syms, n_anon), dtype=np.float32)
+                    for loc_i, raw_t in enumerate(raw_dates.tolist()):
+                        day_view = anon_cube.read_date(raw_t)
+                        anon_blk[loc_i] = (day_view if is_full_stocks else day_view[:, c_si]).T
                 if group_name == "anon":
                     x_blk = anon_blk
                 else:
@@ -1608,6 +2096,7 @@ def run_anon400_exp2(
     device: str = "cpu",
     data_fingerprint: str = "unspecified",
     synthetic: bool = False,
+    whitebox_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """运行 R-Exp2：3 特征组 × 2 标签 × 2 模型（统一成本与风险预算 + 严格 T_close 桥接）。"""
     from factorlib.markets.stocks.anon400.models import (
@@ -1809,7 +2298,7 @@ def run_anon400_exp2(
 
     for g_name in feature_groups:
         g_feat_names = group_feat_names[g_name]
-        provider = _make_streaming_group_provider(
+        ridge_provider = _make_streaming_group_provider(
             group_name=g_name,
             whitebox=wb_arr,
             anon_array=anon_arr_opt,
@@ -1818,6 +2307,20 @@ def run_anon400_exp2(
             cube_stock_indices=c_si,
             signal_mask=unified_signal_mask,
             chunk_days=base_ridge_cfg.chunk_days,
+        )
+        mlp_provider = (
+            ridge_provider
+            if base_mlp_cfg.chunk_days == base_ridge_cfg.chunk_days
+            else _make_streaming_group_provider(
+                group_name=g_name,
+                whitebox=wb_arr,
+                anon_array=anon_arr_opt,
+                anon_cube=anon_cube,
+                cube_date_indices=c_di,
+                cube_stock_indices=c_si,
+                signal_mask=unified_signal_mask,
+                chunk_days=base_mlp_cfg.chunk_days,
+            )
         )
         for tgt in targets:
             tgt_mat = np.asarray(labels[tgt], dtype=np.float64)
@@ -1845,7 +2348,7 @@ def run_anon400_exp2(
                     )
                     seeds_used.add(r_cfg.random_seed)
                     res = fit_predict_streaming_ridge(
-                        provider,
+                        ridge_provider,
                         tgt_mat,
                         date_strs,
                         split,
@@ -1902,7 +2405,7 @@ def run_anon400_exp2(
                     )
                     seeds_used.update(m_cfg.seeds)
                     m_res = fit_predict_residual_mlp_ensemble(
-                        provider,
+                        mlp_provider,
                         tgt_mat,
                         date_strs,
                         split,
@@ -2069,6 +2572,13 @@ def run_anon400_exp2(
                     name="portfolio_evaluation",
                     status="completed",
                     metrics={
+                        "portfolio_mode": "quantile_top20_ex_ante",
+                        "top_quantile": float(top_quantile),
+                        "barra_qp_constituent_status": "paused_with_exp3b_monthly_weights_only",
+                        "barra_qp_constituent_note": (
+                            "Barra QP 指数增强组合因仅存在月度指数成分权重快照而随 R-Exp3b 一并暂停；"
+                            "本处组合评价为事前 Top-20% 分位组合（Rust StockLedger + 真实 bench_c2c）"
+                        ),
                         "common_window_start": str(bt_panel.dates[common_stat_start])[:10],
                         "common_window_end": str(bt_panel.dates[-1])[:10],
                         "common_n_days": int(bt_panel.T - common_stat_start),
@@ -2083,6 +2593,7 @@ def run_anon400_exp2(
             "experiment": "exp2",
             "exit_status": exit_status,
             "research_notices": dict(RESEARCH_BOUNDARY_NOTICES),
+            "whitebox_pool": whitebox_meta,
             "natural_coverage": natural_coverage_report,
             "unified_coverage": unified_coverage_report,
             "cells": cells,
@@ -2116,6 +2627,7 @@ def run_anon400_exp2(
             "models": list(models),
             "min_feature_coverage": float(min_feature_coverage),
             "bridge_alignment": "T_close",
+            "whitebox_pool": whitebox_meta,
         },
         actual_device=eff_device,
         peak_ram_mb=peak_rss_mb(),
@@ -2141,16 +2653,17 @@ def _load_real_index_closes_from_parquet(
     index_bar_path: Path,
     target_dates: Sequence[str],
     index_ids: Sequence[str] = OFFICIAL_INDEX_IDS,
-) -> tuple[dict[str, np.ndarray], list[str]]:
+) -> tuple[dict[str, np.ndarray], list[str], dict[str, str]]:
     if not index_bar_path.is_file():
-        return {}, [f"index_bar_parquet_missing:{index_bar_path}"]
+        return {}, [f"index_bar_parquet_missing:{index_bar_path}"], {}
     df = pl.read_parquet(index_bar_path)
     required_cols = {"order_book_id", "trading_date", "close"}
     if not required_cols.issubset(set(df.columns)):
-        return {}, [f"index_bar_missing_columns:{sorted(required_cols - set(df.columns))}"]
+        return {}, [f"index_bar_missing_columns:{sorted(required_cols - set(df.columns))}"], {}
 
     out: dict[str, np.ndarray] = {}
     missing: list[str] = []
+    max_dates: dict[str, str] = {}
     for idx_id in index_ids:
         sub = df.filter(pl.col("order_book_id") == idx_id).sort("trading_date")
         if sub.is_empty():
@@ -2162,9 +2675,39 @@ def _load_real_index_closes_from_parquet(
             if len(iso) == 8 and iso.isdigit():
                 iso = f"{iso[:4]}-{iso[4:6]}-{iso[6:8]}"
             close_map[iso] = float(close_v) if close_v is not None else float("nan")
+        if close_map:
+            max_dates[idx_id] = max(close_map.keys())
         vec = np.array([close_map.get(d, float("nan")) for d in target_dates], dtype=np.float64)
         out[idx_id] = vec
-    return out, missing
+    return out, missing, max_dates
+
+
+def _summarize_index_return_slice(
+    rets: np.ndarray,
+    dates: Sequence[str],
+) -> dict[str, Any]:
+    fin = np.flatnonzero(np.isfinite(rets))
+    if fin.size == 0:
+        return {
+            "valid_return_days": 0,
+            "start_date": None,
+            "end_date": None,
+            "total_return": None,
+            "annualized_return": None,
+            "annualized_vol": None,
+        }
+    vals = rets[fin]
+    total_ret = float(np.prod(1.0 + vals) - 1.0)
+    ann_ret = float(252.0 * np.mean(vals))
+    ann_vol = float(math.sqrt(252.0) * np.std(vals, ddof=1)) if vals.size > 1 else 0.0
+    return {
+        "valid_return_days": int(fin.size),
+        "start_date": str(dates[int(fin[0])])[:10],
+        "end_date": str(dates[int(fin[-1])])[:10],
+        "total_return": total_ret,
+        "annualized_return": ann_ret,
+        "annualized_vol": ann_vol,
+    }
 
 
 def _simulate_capacity_cell(
@@ -2364,9 +2907,10 @@ def run_anon400_exp3(
     t_len, n_stocks = barra_panel.shape
     subtasks: dict[str, SubtaskOutcome] = {}
 
-    # ---- 3a: 真实指数收益（000905.XSHG 与 000852.XSHG，绝不零填充缺口）----
+    # ---- 3a: 真实指数收益（000905.XSHG 与 000852.XSHG，绝不零填充缺口；尾部对齐截断至共同日历）----
     resolved_closes: dict[str, np.ndarray] = {}
     missing_3a: list[str] = []
+    index_bar_max_dates: dict[str, str] = {}
     if index_closes is not None:
         for idx_id in OFFICIAL_INDEX_IDS:
             if idx_id not in index_closes:
@@ -2378,8 +2922,11 @@ def run_anon400_exp3(
                         f"{idx_id} 指数收盘序列形状 {vec.shape} 与面板交易日数 ({t_len},) 不一致"
                     )
                 resolved_closes[idx_id] = vec
+                good_pos = np.flatnonzero(np.isfinite(vec) & (vec > 0.0))
+                if good_pos.size > 0:
+                    index_bar_max_dates[idx_id] = date_strs[int(good_pos[-1])]
     elif index_bar_path is not None:
-        resolved_closes, missing_3a = _load_real_index_closes_from_parquet(
+        resolved_closes, missing_3a, index_bar_max_dates = _load_real_index_closes_from_parquet(
             Path(index_bar_path), date_strs, OFFICIAL_INDEX_IDS
         )
     else:
@@ -2388,38 +2935,122 @@ def run_anon400_exp3(
     index_daily_returns: dict[str, np.ndarray] = {}
     index_summary: dict[str, Any] = {}
     gap_details: dict[str, list[str]] = {}
+    trailing_unaligned_by_index: dict[str, list[str]] = {}
+    common_end_idx = t_len - 1
+
     if not missing_3a:
+        last_valid_per_idx: dict[str, int] = {}
         for idx_id in OFFICIAL_INDEX_IDS:
             prices = resolved_closes[idx_id]
-            bad_pos = np.flatnonzero(~np.isfinite(prices) | (prices <= 0.0))
-            if bad_pos.size > 0:
-                gap_details[idx_id] = [date_strs[int(i)] for i in bad_pos[:10]]
-            _, rets = benchmark_returns(prices)
+            good_mask = np.isfinite(prices) & (prices > 0.0)
+            good_pos = np.flatnonzero(good_mask)
+            if good_pos.size == 0:
+                gap_details[idx_id] = date_strs[:10]
+                last_valid_per_idx[idx_id] = -1
+                continue
+            last_valid = int(good_pos[-1])
+            last_valid_per_idx[idx_id] = last_valid
+            max_pub = index_bar_max_dates.get(idx_id)
+            if max_pub is not None:
+                # 仅 date > index_bar_max_dates[idx_id] 的面板尾部记为未对齐尾部；
+                # 落在指数源已发布日历内 (date <= max_pub) 的任何非有限/非正收盘均视为真实缺口！
+                in_pub_bad = [
+                    date_strs[i]
+                    for i in range(t_len)
+                    if date_strs[i] <= max_pub and not good_mask[i]
+                ]
+                if in_pub_bad:
+                    gap_details[idx_id] = in_pub_bad[:10]
+                trailing = [date_strs[i] for i in range(t_len) if date_strs[i] > max_pub]
+            else:
+                internal_bad = np.flatnonzero(~good_mask[: last_valid + 1])
+                if internal_bad.size > 0:
+                    gap_details[idx_id] = [date_strs[int(i)] for i in internal_bad[:10]]
+                trailing = [date_strs[i] for i in range(last_valid + 1, t_len)]
+            if trailing:
+                trailing_unaligned_by_index[idx_id] = trailing
+
+        if not gap_details:
+            common_end_idx = min(last_valid_per_idx.values())
+            for idx_id in OFFICIAL_INDEX_IDS:
+                prices = resolved_closes[idx_id]
+                common_bad = np.flatnonzero(
+                    ~(
+                        np.isfinite(prices[: common_end_idx + 1])
+                        & (prices[: common_end_idx + 1] > 0.0)
+                    )
+                )
+                if common_bad.size > 0:
+                    gap_details[idx_id] = [date_strs[int(i)] for i in common_bad[:10]]
+
+        for idx_id in OFFICIAL_INDEX_IDS:
+            prices = resolved_closes[idx_id]
+            eff_len = max(0, min(common_end_idx + 1, t_len))
+            rets = np.full(t_len, np.nan, dtype=np.float64)
+            if eff_len > 0:
+                _, rets_sub = benchmark_returns(prices[:eff_len])
+                rets[:eff_len] = rets_sub
             index_daily_returns[idx_id] = rets
-            fin = np.flatnonzero(np.isfinite(rets))
+            stats_full = _summarize_index_return_slice(rets[:eff_len], date_strs[:eff_len])
+            bad_all = np.flatnonzero(~np.isfinite(prices) | (prices <= 0.0))
+            internal_cnt = len(gap_details.get(idx_id, []))
+            trailing_cnt = len(trailing_unaligned_by_index.get(idx_id, []))
             index_summary[idx_id] = {
-                "valid_return_days": int(fin.size),
-                "missing_close_days": int(bad_pos.size),
-                "start_date": date_strs[int(fin[0])] if fin.size > 0 else None,
-                "end_date": date_strs[int(fin[-1])] if fin.size > 0 else None,
+                **stats_full,
+                "missing_close_days": int(bad_all.size),
+                "internal_gap_days": int(internal_cnt),
+                "trailing_unaligned_days": int(trailing_cnt),
+                "index_bar_max_date": index_bar_max_dates.get(idx_id),
             }
+
+    trailing_unaligned_dates = (
+        date_strs[common_end_idx + 1 :]
+        if (not missing_3a and not gap_details and common_end_idx < t_len - 1)
+        else []
+    )
 
     if missing_3a or gap_details:
         subtasks["3a_real_index_returns"] = SubtaskOutcome(
             name="3a_real_index_returns",
             status="paused_insufficient_data",
-            reason="真实指数收盘数据缺失或存在断档（严禁零填充缺口）",
+            reason="真实指数收盘数据缺失或存在内部断档（严禁零填充缺口）",
             restart_conditions=(
-                "提供 000905.XSHG 与 000852.XSHG 在完整评估交易日历上无缺口的真实日收盘价",
+                "提供 000905.XSHG 与 000852.XSHG 在共同可用交易日历上无内部缺口的真实日收盘价",
             ),
-            missing_data={"missing": missing_3a, "gap_dates_sample": gap_details},
+            missing_data={
+                "missing": missing_3a,
+                "gap_dates_sample": gap_details,
+                "trailing_unaligned_dates": trailing_unaligned_by_index,
+            },
             metrics=index_summary,
         )
     else:
-        common_valid = np.ones(t_len, dtype=bool)
+        common_slice = slice(0, common_end_idx + 1)
+        common_valid = np.ones(common_end_idx + 1, dtype=bool)
         for idx_id in OFFICIAL_INDEX_IDS:
-            common_valid &= np.isfinite(index_daily_returns[idx_id])
+            common_valid &= np.isfinite(index_daily_returns[idx_id][common_slice])
         valid_pos = np.flatnonzero(common_valid)
+
+        # 同时报告 anon400 子窗口 (2017-01-03..2024-12-31) 的真实指数收益统计
+        sub_start, sub_end = ANON400_SUBWINDOW
+        anon_rows = [i for i in range(common_end_idx + 1) if sub_start <= date_strs[i] <= sub_end]
+        anon_subwindow_report: dict[str, Any] | None = None
+        if anon_rows:
+            a_arr = np.asarray(anon_rows, dtype=np.int64)
+            a_dates = [date_strs[int(i)] for i in a_arr]
+            anon_subwindow_report = {
+                "requested_window": [sub_start, sub_end],
+                "start_date": a_dates[0],
+                "end_date": a_dates[-1],
+                "n_calendar_days": len(a_dates),
+                "indices": {
+                    idx_id: _summarize_index_return_slice(
+                        index_daily_returns[idx_id][a_arr], a_dates
+                    )
+                    for idx_id in OFFICIAL_INDEX_IDS
+                },
+            }
+
         subtasks["3a_real_index_returns"] = SubtaskOutcome(
             name="3a_real_index_returns",
             status="completed" if valid_pos.size >= 2 else "unestimable",
@@ -2427,10 +3058,16 @@ def run_anon400_exp3(
             metrics={
                 "indices": index_summary,
                 "common_window": {
+                    "close_start_date": date_strs[0] if common_end_idx >= 0 else None,
+                    "close_end_date": date_strs[common_end_idx] if common_end_idx >= 0 else None,
                     "start_date": date_strs[int(valid_pos[0])] if valid_pos.size > 0 else None,
                     "end_date": date_strs[int(valid_pos[-1])] if valid_pos.size > 0 else None,
                     "n_days": int(valid_pos.size),
                 },
+                "trailing_unaligned_dates": list(trailing_unaligned_dates),
+                "trailing_unaligned_by_index": trailing_unaligned_by_index,
+                "index_bar_max_dates": index_bar_max_dates,
+                "anon400_subwindow": anon_subwindow_report,
             },
         )
 
@@ -2499,17 +3136,21 @@ def run_anon400_exp3(
                 entry_window="vwap_open_30m", t_plus_one=True, reserve_cash=1.0
             ),
         )
-        aligned_fr = risk_store.align_factor_returns(barra_panel.dates.tolist())
+        eff_t_3b = common_end_idx + 1
+        panel_3b = barra_panel if eff_t_3b == t_len else _slice_panel_rows(barra_panel, 0, eff_t_3b)
+        signal_3b = signal_matrix[:eff_t_3b]
+        dates_3b = date_strs[:eff_t_3b]
+        aligned_fr = risk_store.align_factor_returns(panel_3b.dates.tolist())
 
         for idx_id in OFFICIAL_INDEX_IDS:
-            b_rets = index_daily_returns[idx_id]
-            cw = np.asfortranarray(constituent_weights[idx_id], dtype=np.float64)
+            b_rets = index_daily_returns[idx_id][:eff_t_3b]
+            cw = np.asfortranarray(constituent_weights[idx_id][:eff_t_3b], dtype=np.float64)
 
             # Step 1: 连续权重无费用参考（仅信号分位，无风控/换手/整手/费用）
             w_step1 = build_stocks_portfolio_weights(
-                scores=np.asfortranarray(signal_matrix, dtype=np.float64),
-                returns=np.zeros((t_len, n_stocks), dtype=np.float64),
-                mask=np.asfortranarray(barra_panel.mask, dtype=bool),
+                scores=np.asfortranarray(signal_3b, dtype=np.float64),
+                returns=np.zeros((eff_t_3b, n_stocks), dtype=np.float64),
+                mask=np.asfortranarray(panel_3b.mask, dtype=bool),
                 cfg=StockPortfolioConfig(
                     mode="quantile",
                     top_quantile=0.20,
@@ -2519,7 +3160,7 @@ def run_anon400_exp3(
                 ),
             )
             bt1 = run_stock_backtest_pipeline(
-                panel=barra_panel,
+                panel=panel_3b,
                 weights=w_step1,
                 config=bt_cont_cfg,
                 fees=zero_fees,
@@ -2549,14 +3190,14 @@ def run_anon400_exp3(
                 cfg=opt_cfg2, risk_store=risk_store, benchmark_weights=cw
             )
             bt2 = run_stock_closed_loop_backtest(
-                panel=barra_panel,
-                scores=signal_matrix,
+                panel=panel_3b,
+                scores=signal_3b,
                 optimizer=opt2,
                 config=bt_cont_cfg,
                 fees=zero_fees,
                 benchmark_returns=None,
                 factor_returns=aligned_fr,
-                dates=date_strs,
+                dates=dates_3b,
                 benchmark_mode="absolute",
                 respect_lot_size=False,
                 block_suspended=False,
@@ -2579,14 +3220,14 @@ def run_anon400_exp3(
                 cfg=opt_cfg3, risk_store=risk_store, benchmark_weights=cw
             )
             bt3 = run_stock_closed_loop_backtest(
-                panel=barra_panel,
-                scores=signal_matrix,
+                panel=panel_3b,
+                scores=signal_3b,
                 optimizer=opt3,
                 config=bt_cont_cfg,
                 fees=zero_fees,
                 benchmark_returns=None,
                 factor_returns=aligned_fr,
-                dates=date_strs,
+                dates=dates_3b,
                 benchmark_mode="absolute",
                 respect_lot_size=False,
                 block_suspended=False,
@@ -2598,14 +3239,14 @@ def run_anon400_exp3(
                 cfg=opt_cfg3, risk_store=risk_store, benchmark_weights=cw
             )
             bt4 = run_stock_closed_loop_backtest(
-                panel=barra_panel,
-                scores=signal_matrix,
+                panel=panel_3b,
+                scores=signal_3b,
                 optimizer=opt4,
                 config=bt_real_cfg,
                 fees=zero_fees,
                 benchmark_returns=None,
                 factor_returns=aligned_fr,
-                dates=date_strs,
+                dates=dates_3b,
                 benchmark_mode="absolute",
                 respect_lot_size=True,
                 block_suspended=True,
@@ -2617,14 +3258,14 @@ def run_anon400_exp3(
                 cfg=opt_cfg3, risk_store=risk_store, benchmark_weights=cw
             )
             bt5 = run_stock_closed_loop_backtest(
-                panel=barra_panel,
-                scores=signal_matrix,
+                panel=panel_3b,
+                scores=signal_3b,
                 optimizer=opt5,
                 config=bt_real_cfg,
                 fees=real_fees,
                 benchmark_returns=None,
                 factor_returns=aligned_fr,
-                dates=date_strs,
+                dates=dates_3b,
                 benchmark_mode="absolute",
                 respect_lot_size=True,
                 block_suspended=True,
@@ -2644,7 +3285,7 @@ def run_anon400_exp3(
                 ("step5_asymmetric_fees_slippage", bt5, True),
             )
             eff_start = max(int(bt.metrics.get("stat_start", 0)) for _, bt, _ in bts)
-            while eff_start < t_len and not math.isfinite(float(b_rets[eff_start])):
+            while eff_start < eff_t_3b and not math.isfinite(float(b_rets[eff_start])):
                 eff_start += 1
 
             step_rows: list[dict[str, Any]] = []
@@ -2691,12 +3332,12 @@ def run_anon400_exp3(
 
             # 2024-01..02 危机窗口 Barra 归因
             c_start, c_end = crisis_window
-            c_idx = [i for i, d in enumerate(date_strs) if c_start <= d <= c_end]
+            c_idx = [i for i, d in enumerate(dates_3b) if c_start <= d <= c_end]
             if len(c_idx) >= 2:
                 attr = attribute_stock_backtest_result(
                     result=bt5,
                     benchmark_weights=cw,
-                    barra_panel=barra_panel,
+                    barra_panel=panel_3b,
                     risk_store=risk_store,
                     benchmark_returns=b_rets,
                 )
@@ -3079,12 +3720,14 @@ def run_anon400_exp4(
 
         rq_dates = [str(d)[:10] for d in rq_panel.dates]
         validate_trading_dates(rq_dates)
-        if dev_end_date is None:
-            dev_end_idx = max(10, int(len(rq_dates) * 0.75))
-            dev_end_date = rq_dates[dev_end_idx]
-        if holdout_start_date is None:
-            after_dev = [d for d in rq_dates if d > dev_end_date]
-            holdout_start_date = after_dev[0] if after_dev else None
+        resolved_dev_end = _resolve_frozen_dev_end_date(
+            rq_dates, dev_end_date, allow_proportional_fallback=True
+        )
+        assert resolved_dev_end is not None
+        dev_end_date = resolved_dev_end
+        holdout_start_date = _resolve_frozen_holdout_start_date(
+            rq_dates, dev_end_date, holdout_start_date
+        )
 
         # ---- 1) T14 严格隔离：切片开发期纯 rq 面板并屏蔽未成熟尾部标签 ----
         dev_panel, dev_matured_end = _slice_pure_rq_dev_panel(
@@ -3528,6 +4171,10 @@ def run_anon400_suite(
     rq_panel_dir: str | Path | None = None,
     barra_panel_dir: str | Path | None = None,
     index_bar_path: str | Path | None = None,
+    raw_anon_dir: str | Path | None = None,
+    whitebox_snapshot_path: str | Path | None = None,
+    dev_end_date: str | None = None,
+    holdout_start_date: str | None = None,
     device: str = "auto",
     register_candidates: bool = False,
     registry_db_path: str | Path | None = None,
@@ -3538,23 +4185,72 @@ def run_anon400_suite(
     if exp_str not in ("1", "2", "3", "4", "all"):
         raise ConfigError(f"无效的 --exp 参数: {exp!r}，必须为 1 | 2 | 3 | 4 | all")
 
+    base = (root or Path.cwd()).resolve()
     base_out = Path(out_dir)
+
+    eff_rq_dir: Path | None = (
+        None
+        if synthetic
+        else _resolve_default_panel_dir(
+            base, DEFAULT_RQ_PANEL_PREFERRED, DEFAULT_RQ_PANEL_FALLBACK, rq_panel_dir
+        )
+    )
+    eff_barra_dir: Path | None = (
+        None
+        if synthetic
+        else _resolve_default_panel_dir(
+            base, DEFAULT_BARRA_PANEL_PREFERRED, DEFAULT_BARRA_PANEL_FALLBACK, barra_panel_dir
+        )
+    )
+    eff_raw_anon_dir: Path | None = (
+        None
+        if synthetic
+        else (
+            Path(raw_anon_dir)
+            if raw_anon_dir is not None and Path(raw_anon_dir).is_absolute()
+            else (base / (raw_anon_dir or DEFAULT_RAW_ANON_DIR))
+        )
+    )
+    eff_wb_snapshot: Path | None = (
+        None if synthetic else _resolve_default_snapshot_path(base, whitebox_snapshot_path)
+    )
+    eff_index_bar: Path | None = (
+        None
+        if synthetic
+        else (
+            Path(index_bar_path)
+            if index_bar_path is not None and Path(index_bar_path).is_absolute()
+            else (base / (index_bar_path or DEFAULT_INDEX_BAR_PATH))
+        )
+    )
+
     if exp_str == "1":
+        if not synthetic:
+            return _run_exp1_from_workspace(
+                out_dir=base_out / "exp1",
+                cube_dir=cube_dir,
+                rq_panel_dir=eff_rq_dir,
+                barra_panel_dir=eff_barra_dir,
+                raw_anon_dir=eff_raw_anon_dir,
+                whitebox_snapshot_path=eff_wb_snapshot,
+                dev_end_date=dev_end_date,
+                root=base,
+            )
         return run_anon400_exp1(
             out_dir=base_out / "exp1",
-            cube_dir=cube_dir,
-            barra_panel_dir=barra_panel_dir,
-            root=root,
-            synthetic=synthetic,
+            dev_end_date=dev_end_date,
+            root=base,
+            synthetic=True,
         )
     if exp_str == "2":
         if not synthetic:
             return _run_exp2_from_workspace(
                 out_dir=base_out / "exp2",
                 cube_dir=cube_dir,
-                rq_panel_dir=rq_panel_dir,
-                barra_panel_dir=barra_panel_dir,
-                root=root,
+                rq_panel_dir=eff_rq_dir,
+                barra_panel_dir=eff_barra_dir,
+                whitebox_snapshot_path=eff_wb_snapshot,
+                root=base,
                 device=device,
             )
         return run_anon400_exp2(out_dir=base_out / "exp2", device=device, synthetic=True)
@@ -3562,17 +4258,19 @@ def run_anon400_suite(
         if not synthetic:
             return _run_exp3_from_workspace(
                 out_dir=base_out / "exp3",
-                barra_panel_dir=barra_panel_dir,
-                index_bar_path=index_bar_path,
-                root=root,
+                barra_panel_dir=eff_barra_dir,
+                index_bar_path=eff_index_bar,
+                root=base,
             )
         return run_anon400_exp3(out_dir=base_out / "exp3", synthetic=True)
     if exp_str == "4":
         return run_anon400_exp4(
             out_dir=base_out / "exp4",
             cube_dir=cube_dir,
-            rq_panel_dir=rq_panel_dir,
-            root=root,
+            rq_panel_dir=eff_rq_dir,
+            dev_end_date=dev_end_date,
+            holdout_start_date=holdout_start_date,
+            root=base,
             register_candidates=register_candidates,
             registry_db_path=registry_db_path,
             synthetic=synthetic,
@@ -3583,44 +4281,60 @@ def run_anon400_suite(
         "exp1": run_anon400_suite(
             "1",
             out_dir=base_out,
-            root=root,
+            root=base,
             cube_dir=cube_dir,
             rq_panel_dir=rq_panel_dir,
             barra_panel_dir=barra_panel_dir,
             index_bar_path=index_bar_path,
+            raw_anon_dir=raw_anon_dir,
+            whitebox_snapshot_path=whitebox_snapshot_path,
+            dev_end_date=dev_end_date,
+            holdout_start_date=holdout_start_date,
             device=device,
             synthetic=synthetic,
         ),
         "exp2": run_anon400_suite(
             "2",
             out_dir=base_out,
-            root=root,
+            root=base,
             cube_dir=cube_dir,
             rq_panel_dir=rq_panel_dir,
             barra_panel_dir=barra_panel_dir,
             index_bar_path=index_bar_path,
+            raw_anon_dir=raw_anon_dir,
+            whitebox_snapshot_path=whitebox_snapshot_path,
+            dev_end_date=dev_end_date,
+            holdout_start_date=holdout_start_date,
             device=device,
             synthetic=synthetic,
         ),
         "exp3": run_anon400_suite(
             "3",
             out_dir=base_out,
-            root=root,
+            root=base,
             cube_dir=cube_dir,
             rq_panel_dir=rq_panel_dir,
             barra_panel_dir=barra_panel_dir,
             index_bar_path=index_bar_path,
+            raw_anon_dir=raw_anon_dir,
+            whitebox_snapshot_path=whitebox_snapshot_path,
+            dev_end_date=dev_end_date,
+            holdout_start_date=holdout_start_date,
             device=device,
             synthetic=synthetic,
         ),
         "exp4": run_anon400_suite(
             "4",
             out_dir=base_out,
-            root=root,
+            root=base,
             cube_dir=cube_dir,
             rq_panel_dir=rq_panel_dir,
             barra_panel_dir=barra_panel_dir,
             index_bar_path=index_bar_path,
+            raw_anon_dir=raw_anon_dir,
+            whitebox_snapshot_path=whitebox_snapshot_path,
+            dev_end_date=dev_end_date,
+            holdout_start_date=holdout_start_date,
             device=device,
             register_candidates=register_candidates,
             registry_db_path=registry_db_path,
@@ -3655,68 +4369,202 @@ def run_anon400_suite(
     return {**suite_doc, "results": results, "manifest_path": str(summary_manifest)}
 
 
+def _run_exp1_from_workspace(
+    *,
+    out_dir: Path,
+    cube_dir: str | Path | None,
+    rq_panel_dir: Path | None,
+    barra_panel_dir: Path | None,
+    raw_anon_dir: Path | None,
+    whitebox_snapshot_path: Path | None,
+    dev_end_date: str | None,
+    root: Path | None,
+) -> dict[str, Any]:
+    """真实工作区 R-Exp1：严格串行释放 rq_panel 后再加载 barra_panel，完整接线课程标签与白盒 Spanning 基准。"""
+    if cube_dir is None or barra_panel_dir is None:
+        raise ConfigError("非合成模式 R-Exp1 需要提供 --cube-dir 与 --barra-panel")
+    cube = open_anon400_cube(cube_dir)
+    try:
+        # 1) 若存在纯 rq 面板，先求值白盒基准池并立即释放 rq_panel（绝不与 barra 同时驻留内存）
+        benchmark_factors: list[np.ndarray] | None = None
+        wb_meta: dict[str, Any] | None = None
+        if rq_panel_dir is not None and rq_panel_dir.is_dir():
+            wb_cube, wb_dates, wb_syms, _, wb_meta = _evaluate_whitebox_pool_compact(
+                rq_panel_dir=rq_panel_dir,
+                target_dates=cube.dates,
+                target_symbols=cube.stocks,
+                snapshot_path=whitebox_snapshot_path,
+                root=root,
+            )
+            # 投影到 cube (T, N) 网格（不在 rq 中的如北交所股票保留 NaN）
+            c_dmap = {d: i for i, d in enumerate(cube.dates)}
+            c_smap = {s: j for j, s in enumerate(cube.stocks)}
+            dst_r = np.array([c_dmap[d] for d in wb_dates], dtype=np.int64)
+            dst_c = np.array([c_smap[s] for s in wb_syms], dtype=np.int64)
+            dst_ix = np.ix_(dst_r, dst_c)
+            benchmark_factors = []
+            for fi in range(wb_cube.shape[2]):
+                mat = np.full((cube.n_dates, cube.n_stocks), np.nan, dtype=np.float32)
+                mat[dst_ix] = wb_cube[:, :, fi]
+                benchmark_factors.append(mat)
+            del wb_cube
+            gc.collect()
+
+        # 2) 按显式 (date, stock) 键加载课程包 label/label.parquet 及其有限掩码
+        course_label: np.ndarray | None = None
+        course_label_valid_mask: np.ndarray | None = None
+        course_label_meta: dict[str, Any] | None = None
+        if raw_anon_dir is not None:
+            loaded_cl = _load_course_label_aligned(raw_anon_dir, cube.dates, cube.stocks)
+            if loaded_cl is not None:
+                course_label, course_label_valid_mask, course_label_meta = loaded_cl
+
+        # 3) 仅在 rq_panel 完全释放后加载 barra 执行面板（仅加载 Exp1 所需字段子集降低峰值 RAM）
+        exp1_barra_fields = (
+            "close_adj",
+            "vwap_open_30m_adj",
+            "mkt_cap",
+            "barra_industry",
+            *(f"barra_{s.lower()}" for s in BARRA_STYLE_FACTORS),
+            "bench_c2c",
+            "bench_fwd_close_1",
+            "can_buy_mask",
+            "can_sell_mask",
+            "is_suspended",
+        )
+        profile = StocksProfile(root=root)
+        raw_barra = profile.load_panel(
+            PanelSpec(
+                version="barra",
+                panel_dir=barra_panel_dir,
+                fields_subset=exp1_barra_fields,
+                load_labels=True,
+            )
+        )
+        # 立即对齐裁切到 cube 日期区间并释放全长 raw_barra，腾出 RAM
+        aligned_cube, aligned_barra, c_di, c_si, _, _ = align_cube_and_barra_panel(cube, raw_barra)
+        del raw_barra
+        gc.collect()
+
+        c_ix = np.ix_(c_di, c_si)
+        if course_label is not None:
+            course_label = course_label[c_ix]
+        if course_label_valid_mask is not None:
+            course_label_valid_mask = course_label_valid_mask[c_ix]
+        if benchmark_factors is not None:
+            benchmark_factors = [b[c_ix] for b in benchmark_factors]
+
+        return run_anon400_exp1(
+            out_dir=out_dir,
+            barra_panel=aligned_barra,
+            cube=aligned_cube,
+            benchmark_factors=benchmark_factors,
+            course_label=course_label,
+            course_label_valid_mask=course_label_valid_mask,
+            dev_end_date=dev_end_date,
+            data_fingerprint=cube.manifest_fingerprint,
+            whitebox_meta=wb_meta,
+            course_label_meta=course_label_meta,
+        )
+    finally:
+        cube.close()
+
+
 def _run_exp2_from_workspace(
     *,
     out_dir: Path,
     cube_dir: str | Path | None,
-    rq_panel_dir: str | Path | None,
-    barra_panel_dir: str | Path | None,
+    rq_panel_dir: Path | None,
+    barra_panel_dir: Path | None,
+    whitebox_snapshot_path: Path | None,
     root: Path | None,
     device: str,
 ) -> dict[str, Any]:
+    """真实工作区 R-Exp2：先求值并释放 rq_v2 白盒池，再仅加载 barra_v2 最小字段，严控峰值 RAM < 13 GB。"""
     if cube_dir is None or barra_panel_dir is None or rq_panel_dir is None:
         raise ConfigError("非合成模式 R-Exp2 需要提供 --cube-dir、--rq-panel 与 --barra-panel")
     cube = open_anon400_cube(cube_dir)
     try:
+        # 1) 先在纯 rq_v2 上求值冻结白盒因子池并立即释放 rq_panel（严禁与 barra_v2 并发驻留）
+        wb_raw, wb_dates, wb_syms, wb_names, wb_meta = _evaluate_whitebox_pool_compact(
+            rq_panel_dir=rq_panel_dir,
+            target_dates=cube.dates,
+            target_symbols=cube.stocks,
+            snapshot_path=whitebox_snapshot_path,
+            root=root,
+        )
+
+        # 2) 仅在 rq_panel 释放后加载 barra_v2 最小必要字段与标签
+        exp2_barra_fields = (
+            "close_adj",
+            "vwap_open_30m_adj",
+            "bench_c2c",
+            "can_buy_mask",
+            "can_sell_mask",
+            "is_suspended",
+        )
         profile = StocksProfile(root=root)
         barra_panel = profile.load_panel(
-            PanelSpec(version="barra", panel_dir=Path(barra_panel_dir))
+            PanelSpec(
+                version="barra",
+                panel_dir=barra_panel_dir,
+                fields_subset=exp2_barra_fields,
+                load_labels=True,
+            )
         )
-        rq_panel = load_pure_rq_panel(
-            root=root,
-            panel_dir=Path(rq_panel_dir),
-            fields_subset=("c2c_ret", "daily_derived_returns_intra", "log_amount", "turnover_rate"),
-        )
-        # 对齐公共日期与 6 位标的构建统一特征张量（仅供小规模/测试工作区或 5B 入口调用）
-        date_set = sorted(
-            set(cube.dates)
-            & {str(d)[:10] for d in barra_panel.dates}
-            & {str(d)[:10] for d in rq_panel.dates}
-        )
+
+        # 3) 对齐三源共同交易日与共同 6 位股票代码
+        b_dmap = {str(d)[:10]: i for i, d in enumerate(barra_panel.dates)}
+        w_dmap = {d: i for i, d in enumerate(wb_dates)}
+        c_dmap = {d: i for i, d in enumerate(cube.dates)}
+        date_set = sorted(set(c_dmap) & set(b_dmap) & set(w_dmap))
         if len(date_set) < 40:
             raise DataAlignmentError(f"三源共同交易日不足 ({len(date_set)})")
-        b_dmap = {str(d)[:10]: i for i, d in enumerate(barra_panel.dates)}
-        r_dmap = {str(d)[:10]: i for i, d in enumerate(rq_panel.dates)}
-        c_dmap = {d: i for i, d in enumerate(cube.dates)}
-        b_smap = {str(s).split(".", 1)[0].zfill(6): j for j, s in enumerate(barra_panel.symbols)}
-        r_smap = {str(s).split(".", 1)[0].zfill(6): j for j, s in enumerate(rq_panel.symbols)}
+
+        b_smap: dict[str, int] = {}
+        for j, s in enumerate(barra_panel.symbols):
+            b_smap.setdefault(_norm_sym6(s), j)
+        w_smap = {s: j for j, s in enumerate(wb_syms)}
         c_smap = {s: j for j, s in enumerate(cube.stocks)}
-        common_syms = sorted(set(c_smap) & set(b_smap) & set(r_smap))
+        common_syms = sorted(set(c_smap) & set(b_smap) & set(w_smap))
         if not common_syms:
             raise DataAlignmentError("三源无共同 6 位股票代码")
 
         c_di = np.array([c_dmap[d] for d in date_set], dtype=np.int64)
         b_di = np.array([b_dmap[d] for d in date_set], dtype=np.int64)
-        r_di = np.array([r_dmap[d] for d in date_set], dtype=np.int64)
+        w_di = np.array([w_dmap[d] for d in date_set], dtype=np.int64)
         c_si = np.array([c_smap[s] for s in common_syms], dtype=np.int64)
         b_si = np.array([b_smap[s] for s in common_syms], dtype=np.int64)
-        r_si = np.array([r_smap[s] for s in common_syms], dtype=np.int64)
+        w_si = np.array([w_smap[s] for s in common_syms], dtype=np.int64)
 
-        wb_names = [
-            f
-            for f in ("c2c_ret", "daily_derived_returns_intra", "log_amount", "turnover_rate")
-            if f in rq_panel.fields
-        ]
-        wb_cube = np.stack(
-            [rq_panel.fields[f][np.ix_(r_di, r_si)].astype(np.float32) for f in wb_names],
-            axis=-1,
-        )
+        wb_cube = np.ascontiguousarray(wb_raw[np.ix_(w_di, w_si)], dtype=np.float32)
+        del wb_raw
+        b_ix = np.ix_(b_di, b_si)
         labels_sub = {
-            k: barra_panel.labels[k][np.ix_(b_di, b_si)]
+            k: np.asarray(barra_panel.labels[k][b_ix], dtype=np.float64)
             for k in ("y_5", "y_idio_5")
             if k in barra_panel.labels
         }
+        base_mask = np.asarray(barra_panel.mask[b_ix], dtype=bool)
         split = _resolve_exp2_calendar_split(date_set, horizon=5)
+
+        # 仅保留对齐后测试回测所需的紧凑 barra 面板，立即释放全量 barra_panel（11 个多余标签等）
+        test_start_row = int(split.test_indices[0])
+        test_end_row = int(split.test_indices[-1]) + 1
+        bt_b_di = b_di[test_start_row:test_end_row]
+        bt_ix = np.ix_(bt_b_di, b_si)
+        bt_barra_panel = Panel(
+            dates=barra_panel.dates[bt_b_di].copy(),
+            symbols=[barra_panel.symbols[int(j)] for j in b_si.tolist()],
+            fields={k: np.asfortranarray(v[bt_ix]) for k, v in barra_panel.fields.items()},
+            mask=np.asfortranarray(barra_panel.mask[bt_ix], dtype=bool),
+            labels={},
+            aux_fields={k: np.asfortranarray(v[bt_ix]) for k, v in barra_panel.aux_fields.items()},
+            meta=dict(barra_panel.meta),
+        )
+        del barra_panel
+        gc.collect()
+
         return run_anon400_exp2(
             out_dir=out_dir,
             whitebox_features=wb_cube,
@@ -3728,11 +4576,12 @@ def _run_exp2_from_workspace(
             labels=labels_sub,
             dates=date_set,
             symbols=common_syms,
-            base_mask=barra_panel.mask[np.ix_(b_di, b_si)],
-            barra_panel=barra_panel,
+            base_mask=base_mask,
+            barra_panel=bt_barra_panel,
             split=split,
             device=device,
             data_fingerprint=cube.manifest_fingerprint,
+            whitebox_meta=wb_meta,
         )
     finally:
         cube.close()
@@ -3741,15 +4590,30 @@ def _run_exp2_from_workspace(
 def _run_exp3_from_workspace(
     *,
     out_dir: Path,
-    barra_panel_dir: str | Path | None,
-    index_bar_path: str | Path | None,
+    barra_panel_dir: Path | None,
+    index_bar_path: Path | None,
     root: Path | None,
 ) -> dict[str, Any]:
     if barra_panel_dir is None:
         raise ConfigError("非合成模式 R-Exp3 需要提供 --barra-panel")
     profile = StocksProfile(root=root)
-    barra_panel = profile.load_panel(PanelSpec(version="barra", panel_dir=Path(barra_panel_dir)))
-    risk_dir = Path(barra_panel_dir) / "risk_store"
+    exp3_barra_fields = (
+        "close_adj",
+        "vwap_open_30m_adj",
+        "bench_c2c",
+        "can_buy_mask",
+        "can_sell_mask",
+        "is_suspended",
+    )
+    barra_panel = profile.load_panel(
+        PanelSpec(
+            version="barra",
+            panel_dir=barra_panel_dir,
+            fields_subset=exp3_barra_fields,
+            load_labels=False,
+        )
+    )
+    risk_dir = barra_panel_dir / "risk_store"
     risk_store = BarraRiskModelStore.load(risk_dir) if (risk_dir / "store.json").is_file() else None
     return run_anon400_exp3(
         out_dir=out_dir,
@@ -3781,20 +4645,44 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--rq-panel",
         type=Path,
-        default=Path("data/derived/stocks/rq"),
-        help="纯 rq 派生面板目录",
+        default=None,
+        help="纯 rq 派生面板目录（默认自动优先 data/derived/stocks/rq_v2，否则回退 data/derived/stocks/rq）",
     )
     parser.add_argument(
         "--barra-panel",
         type=Path,
-        default=Path("data/derived/stocks/barra"),
-        help="Barra 执行面板目录",
+        default=None,
+        help="Barra 执行面板目录（默认自动优先 data/derived/stocks/barra_v2，否则回退 data/derived/stocks/barra）",
     )
     parser.add_argument(
         "--index-bar",
         type=Path,
-        default=Path("data/raw/stocks/rq/index_bar_1d.parquet"),
-        help="真实指数日线行情 Parquet 路径（用于 R-Exp3a）",
+        default=DEFAULT_INDEX_BAR_PATH,
+        help="真实指数日线行情 Parquet 路径（用于 R-Exp3a，默认 data/raw/stocks/rq/benchmark/index_bar_1d.parquet）",
+    )
+    parser.add_argument(
+        "--raw-anon-dir",
+        type=Path,
+        default=DEFAULT_RAW_ANON_DIR,
+        help="anon400 原始目录（用于 R-Exp1 加载 label/label.parquet 课程标签与有效掩码）",
+    )
+    parser.add_argument(
+        "--whitebox-snapshot",
+        type=Path,
+        default=None,
+        help="冻结白盒因子池快照 JSON 路径（默认若 runs/phase5b/whitebox_pool_snapshot.json 存在则自动加载）",
+    )
+    parser.add_argument(
+        "--dev-end-date",
+        type=str,
+        default=None,
+        help="开发期截止日期 YYYY-MM-DD（2017–2024+ 长日历默认冻结为 2021-12-31，供 R-Exp1 方向冻结与 R-Exp4 使用）",
+    )
+    parser.add_argument(
+        "--holdout-start-date",
+        type=str,
+        default=None,
+        help="历史留出检验起始日期 YYYY-MM-DD（2017–2026 长日历默认 2025-01-02，供 R-Exp4 使用）",
     )
     parser.add_argument(
         "--out-dir",
@@ -3851,6 +4739,10 @@ def run_anon400_suite_cli(argv: Sequence[str] | None = None, *, root: Path | Non
         rq_panel_dir=_resolve(args.rq_panel),
         barra_panel_dir=_resolve(args.barra_panel),
         index_bar_path=_resolve(args.index_bar),
+        raw_anon_dir=_resolve(args.raw_anon_dir),
+        whitebox_snapshot_path=_resolve(args.whitebox_snapshot),
+        dev_end_date=args.dev_end_date,
+        holdout_start_date=args.holdout_start_date,
         device=args.device,
         register_candidates=bool(args.register_candidates),
         registry_db_path=_resolve(args.db),

@@ -349,3 +349,68 @@ def test_pure_cpu_anon400_cli_commands_do_not_import_torch(tmp_path: Path) -> No
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_research_anon400_cli_flags_and_forwarding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """GAP-01/02/03: 验证 research anon400 新 CLI 参数暴露、默认值与完整转发。"""
+    with pytest.raises(SystemExit) as exc:
+        cli_main(["research", "anon400", "--help"])
+    assert exc.value.code == 0
+    help_text = capsys.readouterr().out
+    for flag in (
+        "--dev-end-date",
+        "--holdout-start-date",
+        "--raw-anon-dir",
+        "--whitebox-snapshot",
+        "--rq-panel",
+        "--barra-panel",
+        "--index-bar",
+        "benchmark/index_bar_1d.parquet",
+    ):
+        assert flag in help_text
+
+    mock_cli = Mock(return_value=0)
+    monkeypatch.setattr(research.anon400_suite, "run_anon400_suite_cli", mock_cli)
+    rc = cli_main(
+        [
+            "--root",
+            str(tmp_path),
+            "research",
+            "anon400",
+            "--exp",
+            "4",
+            "--dev-end-date",
+            "2021-12-31",
+            "--holdout-start-date",
+            "2025-01-02",
+            "--raw-anon-dir",
+            "raw_anon",
+            "--whitebox-snapshot",
+            "wb.json",
+            "--rq-panel",
+            "rq_v2",
+            "--barra-panel",
+            "barra_v2",
+            "--index-bar",
+            "idx.parquet",
+        ]
+    )
+    assert rc == 0
+    mock_cli.assert_called_once()
+    forwarded_argv, kwargs = mock_cli.call_args
+    argv_list = forwarded_argv[0]
+    assert kwargs["root"] == tmp_path.resolve()
+    for pair in (
+        ("--exp", "4"),
+        ("--dev-end-date", "2021-12-31"),
+        ("--holdout-start-date", "2025-01-02"),
+        ("--raw-anon-dir", "raw_anon"),
+        ("--whitebox-snapshot", "wb.json"),
+        ("--rq-panel", "rq_v2"),
+        ("--barra-panel", "barra_v2"),
+        ("--index-bar", "idx.parquet"),
+    ):
+        idx = argv_list.index(pair[0])
+        assert argv_list[idx + 1] == pair[1]

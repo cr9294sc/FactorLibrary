@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -1009,3 +1010,484 @@ def test_exp2_calendar_split_preserves_frozen_2017_2024_boundaries() -> None:
     assert test_last.startswith("2024-12-")
     assert int(sp.val_indices[0]) - int(sp.train_indices[-1]) - 1 >= 6
     assert int(sp.test_indices[0]) - int(sp.val_indices[-1]) - 1 >= 6
+
+
+# ---------------------------------------------------------------------------
+# 9. GAP-01..05, GAP-12, GAP-13 与 5-Seed ResidualMLP 块共享确定性回归测试
+# ---------------------------------------------------------------------------
+
+
+def test_gap01_02_03_defaults_and_frozen_calendar_resolution(tmp_path: Path) -> None:
+    """GAP-01/02/03: 默认 index-bar、v2 面板自动优先解析、以及 2017–2026 冻结开发/留出边界。"""
+    from factorlib.research.anon400_suite import (
+        DEFAULT_BARRA_PANEL_FALLBACK,
+        DEFAULT_BARRA_PANEL_PREFERRED,
+        DEFAULT_INDEX_BAR_PATH,
+        DEFAULT_RQ_PANEL_FALLBACK,
+        DEFAULT_RQ_PANEL_PREFERRED,
+        _make_business_dates,
+        _resolve_default_panel_dir,
+        _resolve_frozen_dev_end_date,
+        _resolve_frozen_holdout_start_date,
+        build_parser,
+    )
+
+    parser = build_parser()
+    args = parser.parse_args(["--exp", "3"])
+    assert args.index_bar == DEFAULT_INDEX_BAR_PATH
+    assert args.index_bar == Path("data/raw/stocks/rq/benchmark/index_bar_1d.parquet")
+    assert args.rq_panel is None
+    assert args.barra_panel is None
+    assert args.dev_end_date is None
+    assert args.holdout_start_date is None
+
+    # 无 v2 目录时回退 legacy；创建 v2 目录后自动优先 v2；显式传参始终优先
+    assert (
+        _resolve_default_panel_dir(
+            tmp_path, DEFAULT_RQ_PANEL_PREFERRED, DEFAULT_RQ_PANEL_FALLBACK, None
+        )
+        == tmp_path / DEFAULT_RQ_PANEL_FALLBACK
+    )
+    (tmp_path / DEFAULT_RQ_PANEL_PREFERRED).mkdir(parents=True)
+    (tmp_path / DEFAULT_BARRA_PANEL_PREFERRED).mkdir(parents=True)
+    assert (
+        _resolve_default_panel_dir(
+            tmp_path, DEFAULT_RQ_PANEL_PREFERRED, DEFAULT_RQ_PANEL_FALLBACK, None
+        )
+        == tmp_path / DEFAULT_RQ_PANEL_PREFERRED
+    )
+    assert (
+        _resolve_default_panel_dir(
+            tmp_path, DEFAULT_BARRA_PANEL_PREFERRED, DEFAULT_BARRA_PANEL_FALLBACK, None
+        )
+        == tmp_path / DEFAULT_BARRA_PANEL_PREFERRED
+    )
+    assert (
+        _resolve_default_panel_dir(
+            tmp_path, DEFAULT_RQ_PANEL_PREFERRED, DEFAULT_RQ_PANEL_FALLBACK, Path("custom_rq")
+        )
+        == tmp_path / "custom_rq"
+    )
+
+    # 2017–2026 长日历严禁回退 75% (~2024-01)，必须冻结在 2021-12-31 与 2025-01-02+
+    long_dates = [d for d in _make_business_dates(date(2017, 1, 3), 2600) if d <= "2026-11-06"]
+    dev_end = _resolve_frozen_dev_end_date(long_dates, None, allow_proportional_fallback=True)
+    assert dev_end == "2021-12-31"
+    holdout_start = _resolve_frozen_holdout_start_date(long_dates, dev_end, None)
+    assert holdout_start == "2025-01-02"
+    assert (
+        _resolve_frozen_dev_end_date(long_dates, "2020-12-31", allow_proportional_fallback=True)
+        == "2020-12-31"
+    )
+    assert (
+        _resolve_frozen_holdout_start_date(long_dates, "2021-12-31", "2025-06-02") == "2025-06-02"
+    )
+
+
+def test_gap04_13_exp1_course_label_loader_composite_signal_and_spanning(tmp_path: Path) -> None:
+    """GAP-04 & GAP-13: 课程标签按键对齐加载、事前等权复合信号与白盒 Spanning 增量检验。"""
+    import polars as pl
+    from factorlib.research.anon400_suite import _load_course_label_aligned
+
+    ws = build_synthetic_anon400_workspace(n_days=65, n_stocks=32, n_anon_factors=4, seed=93)
+    raw_anon = tmp_path / "raw_anon"
+    (raw_anon / "label").mkdir(parents=True)
+
+    # 构造打乱行序的 Int32 YYYYMMDD + 6 位股票代码 label.parquet，验证严格按键对齐
+    n_t, n_n = len(ws.dates), len(ws.symbols)
+    dates_int = np.repeat(
+        np.array([int(d.replace("-", "")) for d in ws.dates], dtype=np.int32), n_n
+    )
+    stocks_arr = np.tile(np.array(ws.symbols, dtype=object), n_t)
+    vals = ws.course_label.ravel()
+    perm = np.random.default_rng(7).permutation(dates_int.size)
+    pl.DataFrame(
+        {"date": dates_int[perm], "stock": stocks_arr[perm].tolist(), "label": vals[perm]}
+    ).write_parquet(raw_anon / "label" / "label.parquet")
+
+    loaded = _load_course_label_aligned(raw_anon, ws.dates, ws.symbols)
+    assert loaded is not None
+    cl_mat, cl_mask, cl_meta = loaded
+    assert np.array_equal(cl_mat, ws.course_label, equal_nan=True)
+    assert np.array_equal(cl_mask, ws.course_label_valid_mask)
+    assert cl_meta["source"] == "course_label_parquet"
+
+    # 不显式传入 signal_matrix，传入白盒 benchmark_factors 与课程标签掩码
+    wb_list = [ws.whitebox_features[:, :, i] for i in range(ws.whitebox_features.shape[2])]
+    out_dir = tmp_path / "exp1_gap04_13"
+    res = run_anon400_exp1(
+        out_dir=out_dir,
+        barra_panel=ws.barra_panel,
+        cube=ws.anon_cube,
+        benchmark_factors=wb_list,
+        signal_matrix=None,
+        course_label=cl_mat,
+        course_label_valid_mask=cl_mask,
+        course_label_meta=cl_meta,
+        whitebox_meta={"source": "test_wb", "n_factors": len(wb_list), "uses_snapshot_sign": False},
+        dates=ws.dates,
+        symbols=ws.symbols,
+        factor_names=ws.factor_names,
+        dev_end_date=ws.dev_end_date,
+        xray_config=BarraXRayConfig(
+            min_obs=12, min_ic_names=5, min_valid_days=5, max_lag=5, dev_end_date=ws.dev_end_date
+        ),
+        data_fingerprint=ws.data_fingerprint,
+    )
+    assert res["exit_status"] == "completed"
+    assert res["signal_config"]["signal_source"] == "ex_ante_cs_zscore_equal_composite"
+    assert res["signal_config"]["causal_ex_ante_only"] is True
+    assert res["subtasks"]["measurement_bias_2x2"]["status"] == "completed"
+    assert len(res["measurement_bias_2x2"]["cells"]) == 4
+    assert res["barra_xray"]["spanning_benchmark_count"] == len(wb_list)
+    xray_df = pl.read_parquet(out_dir / "anon400_xray.parquet")
+    assert "spanning_t_stat" in xray_df.columns
+    assert int(np.max(xray_df["spanning_valid_days"].to_numpy())) > 0
+
+
+def test_gap05_whitebox_snapshot_pipe_and_sequential_rq_before_barra(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GAP-05: 白盒快照 |> 管线解析、禁用快照 sign 防后视、以及先释放 rq 再加载 barra 顺序。"""
+    from factorlib.core.io import write_json_atomic
+    from factorlib.research import anon400_suite as suite_mod
+
+    snap_pos = tmp_path / "wb_pos.json"
+    snap_neg = tmp_path / "wb_neg.json"
+    factors_base = [
+        {
+            "name": "VP2_piped",
+            "status": "accepted",
+            "sign": 1,
+            "canon_hash": "h1",
+            "canon_expr": (
+                "neg(add(cs_zscore(ts_std(c2c_ret, 10)), cs_zscore(ts_corr(close_hfq, log_amount, 10)))) "
+                "|> baseUniMask() |> trdMask() |> dropNewStock(60) |> MAD(3) |> zScore() |> indNeut(sector) |> decay(3) |> rank()"
+            ),
+        },
+        {
+            "name": "ms_turn",
+            "status": "accepted",
+            "sign": 1,
+            "canon_hash": "h2",
+            "canon_expr": "neg(ts_std(slog(addc(turnover_rate, 0.0001)), 10))",
+        },
+        {
+            "name": "ignored_candidate",
+            "status": "candidate",
+            "sign": 1,
+            "canon_hash": "h3",
+            "canon_expr": "c2c_ret",
+        },
+    ]
+    write_json_atomic(snap_pos, {"count": 3, "factors": factors_base})
+    factors_flipped = [{**f, "sign": -1} for f in factors_base]
+    write_json_atomic(snap_neg, {"count": 3, "factors": factors_flipped})
+
+    specs_pos, meta_pos = suite_mod._load_whitebox_specs(snap_pos)
+    specs_neg, _ = suite_mod._load_whitebox_specs(snap_neg)
+    assert len(specs_pos) == 2
+    assert [s[0] for s in specs_pos] == ["VP2_piped", "ms_turn"]
+    assert len(specs_pos[0][2]) == 8
+    assert meta_pos["uses_snapshot_sign"] is False
+    assert specs_pos == specs_neg
+
+    # 验证 _evaluate_whitebox_pool_compact 对 piped 表达式求值且绝不受 snapshot sign 影响
+    ws = build_synthetic_anon400_workspace(n_days=60, n_stocks=24, n_anon_factors=4, seed=94)
+    monkeypatch.setattr(suite_mod, "load_pure_rq_panel", lambda **kwargs: ws.rq_panel)
+    wb1, d1, s1, names1, wmeta1 = suite_mod._evaluate_whitebox_pool_compact(
+        rq_panel_dir=tmp_path / "rq_v2",
+        target_dates=ws.dates,
+        target_symbols=ws.symbols,
+        snapshot_path=snap_pos,
+        root=tmp_path,
+    )
+    wb2, _, _, _, _ = suite_mod._evaluate_whitebox_pool_compact(
+        rq_panel_dir=tmp_path / "rq_v2",
+        target_dates=ws.dates,
+        target_symbols=ws.symbols,
+        snapshot_path=snap_neg,
+        root=tmp_path,
+    )
+    assert wb1.dtype == np.float32
+    assert wb1.shape == (len(ws.dates), len(ws.symbols), 2)
+    assert names1 == ("VP2_piped", "ms_turn")
+    assert d1 == ws.dates
+    assert s1 == ws.symbols
+    assert wmeta1["uses_snapshot_sign"] is False
+    assert np.array_equal(wb1, wb2, equal_nan=True)
+
+    # 验证 _run_exp2_from_workspace 严格先完成 rq 白盒求值并释放，随后才加载 barra_panel
+    call_order: list[str] = []
+
+    def _fake_eval_wb(**kwargs: object) -> tuple[Any, ...]:
+        call_order.append("rq_eval_and_free")
+        return wb1, d1, s1, names1, wmeta1
+
+    class _FakeProfile:
+        def __init__(self, root: Path | None = None) -> None:
+            self.root = root
+
+        def load_panel(self, spec: Any) -> Panel:
+            call_order.append(f"barra_load:{spec.fields_subset is not None}")
+            return ws.barra_panel
+
+    class _FakeCube:
+        dates = ws.dates
+        stocks = ws.symbols
+        factor_names = ws.factor_names
+        manifest_fingerprint = ws.data_fingerprint
+        n_dates = len(ws.dates)
+        n_stocks = len(ws.symbols)
+        n_factors = len(ws.factor_names)
+        valid_counts = np.sum(np.isfinite(ws.anon_cube), axis=0, dtype=np.int32)
+
+        def read_date_slice(self, start: int, stop: int) -> np.ndarray:
+            return ws.anon_cube[:, start:stop, :]
+
+        def read_date(self, idx: int) -> np.ndarray:
+            return ws.anon_cube[:, idx, :]
+
+        def close(self) -> None:
+            call_order.append("cube_close")
+
+    captured_exp2: dict[str, Any] = {}
+
+    def _fake_run_exp2(**kwargs: Any) -> dict[str, Any]:
+        call_order.append("run_exp2")
+        captured_exp2.update(kwargs)
+        return {"experiment": "exp2", "exit_status": "completed", "manifest_path": "m.json"}
+
+    monkeypatch.setattr(suite_mod, "open_anon400_cube", lambda _: _FakeCube())
+    monkeypatch.setattr(suite_mod, "_evaluate_whitebox_pool_compact", _fake_eval_wb)
+    monkeypatch.setattr(suite_mod, "StocksProfile", _FakeProfile)
+    monkeypatch.setattr(suite_mod, "run_anon400_exp2", _fake_run_exp2)
+
+    suite_mod._run_exp2_from_workspace(
+        out_dir=tmp_path / "exp2_seq",
+        cube_dir=tmp_path / "cube",
+        rq_panel_dir=tmp_path / "rq_v2",
+        barra_panel_dir=tmp_path / "barra_v2",
+        whitebox_snapshot_path=snap_pos,
+        root=tmp_path,
+        device="cpu",
+    )
+    assert call_order == ["rq_eval_and_free", "barra_load:True", "run_exp2", "cube_close"]
+    assert captured_exp2["whitebox_feature_names"] == ("VP2_piped", "ms_turn")
+    assert captured_exp2["barra_panel"].labels == {}
+
+
+def test_gap12_exp3a_trailing_barra_dates_vs_internal_gaps(tmp_path: Path) -> None:
+    """GAP-12: barra 尾部超出 index_bar 的日期记入 trailing_unaligned_dates 且不误判暂停；内部缺口仍暂停。"""
+    ws = build_synthetic_anon400_workspace(
+        n_days=55,
+        n_stocks=24,
+        n_anon_factors=4,
+        seed=95,
+        start_date=date(2024, 1, 2),
+        include_morning_30m_amount=False,
+        include_constituent_weights=False,
+    )
+    # 场景 1: 最后 2 个交易日为 NaN（模拟 barra_v2 2026-11-09..10 超出 index_bar 2026-11-06）
+    trailing_closes = {k: v.copy() for k, v in ws.index_closes.items()}
+    for k in trailing_closes:
+        trailing_closes[k][-2:] = np.nan
+
+    res_trail = run_anon400_exp3(
+        out_dir=tmp_path / "exp3_trailing",
+        barra_panel=ws.barra_panel,
+        signal_matrix=None,
+        index_closes=trailing_closes,
+        constituent_weights=None,
+        risk_store=ws.risk_store,
+        data_fingerprint=ws.data_fingerprint,
+    )
+    sub_3a = res_trail["subtasks"]["3a_real_index_returns"]
+    assert sub_3a["status"] == "completed"
+    assert sub_3a["metrics"]["trailing_unaligned_dates"] == list(ws.dates[-2:])
+    assert sub_3a["metrics"]["common_window"]["close_end_date"] == ws.dates[-3]
+    assert sub_3a["metrics"]["common_window"]["n_days"] == len(ws.dates) - 3
+    assert sub_3a["metrics"]["anon400_subwindow"] is not None
+    assert sub_3a["metrics"]["anon400_subwindow"]["end_date"] == ws.dates[-3]
+    # 3b 与 3c 仍严格保持 paused_insufficient_data
+    assert res_trail["subtasks"]["3b_friction_and_crisis"]["status"] == "paused_insufficient_data"
+    assert res_trail["subtasks"]["3c_capacity"]["status"] == "paused_insufficient_data"
+
+    # 场景 2: 内部缺口（即使同时带尾部未对齐）必须严格触发 paused_insufficient_data
+    internal_gap_closes = {k: v.copy() for k, v in trailing_closes.items()}
+    internal_gap_closes["000852.XSHG"][15] = np.nan
+    res_gap = run_anon400_exp3(
+        out_dir=tmp_path / "exp3_internal_gap",
+        barra_panel=ws.barra_panel,
+        signal_matrix=None,
+        index_closes=internal_gap_closes,
+        constituent_weights=None,
+        risk_store=ws.risk_store,
+    )
+    assert res_gap["subtasks"]["3a_real_index_returns"]["status"] == "paused_insufficient_data"
+    assert (
+        ws.dates[15]
+        in res_gap["subtasks"]["3a_real_index_returns"]["missing_data"]["gap_dates_sample"][
+            "000852.XSHG"
+        ]
+    )
+
+    # 场景 3: index_bar parquet 自身最大发布日处的收盘价为 NaN（发布区间尾部损坏）必须判定为缺口暂停
+    import polars as pl
+
+    corrupt_rows: list[dict[str, object]] = []
+    for idx_id, series in ws.index_closes.items():
+        # 指数 parquet 发布到 ws.dates[-3]（最后 2 日为 barra-only 尾部），但把其自身末日 ws.dates[-3] 破坏为 NaN
+        for d_i in range(len(ws.dates) - 2):
+            c_val = (
+                float("nan")
+                if (idx_id == "000905.XSHG" and d_i == len(ws.dates) - 3)
+                else float(series[d_i])
+            )
+            corrupt_rows.append(
+                {"order_book_id": idx_id, "trading_date": ws.dates[d_i], "close": c_val}
+            )
+    corrupt_pq = tmp_path / "corrupt_index_bar.parquet"
+    pl.DataFrame(corrupt_rows).write_parquet(corrupt_pq)
+    res_corrupt = run_anon400_exp3(
+        out_dir=tmp_path / "exp3_corrupt_tail",
+        barra_panel=ws.barra_panel,
+        signal_matrix=None,
+        index_bar_path=corrupt_pq,
+        constituent_weights=None,
+        risk_store=ws.risk_store,
+    )
+    assert res_corrupt["subtasks"]["3a_real_index_returns"]["status"] == "paused_insufficient_data"
+    assert (
+        ws.dates[-3]
+        in res_corrupt["subtasks"]["3a_real_index_returns"]["missing_data"]["gap_dates_sample"][
+            "000905.XSHG"
+        ]
+    )
+
+
+def test_mlp_chunk_shared_5seed_determinism_isolation_and_disk_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 5-seed 块共享训练的跨种子隔离确定性、磁盘分块缓存一致性与 T14 留出不变性。"""
+    from factorlib.markets.stocks.anon400 import models as models_mod
+
+    ws = build_synthetic_anon400_workspace(n_days=68, n_stocks=28, n_anon_factors=6, seed=96)
+    x_tnf = np.transpose(ws.anon_cube, (1, 2, 0))
+    cfg_multi = ResidualMLPConfig(
+        seeds=DEFAULT_MLP_SEEDS,
+        hidden_dim=16,
+        n_blocks=1,
+        dropout=0.2,
+        epochs=3,
+        patience=3,
+        batch_days=4,
+        chunk_days=12,
+        standardize_features=True,
+        min_names_per_day=5,
+        device="cpu",
+        target_label="y_5",
+    )
+
+    r_multi_1 = fit_predict_residual_mlp_ensemble(
+        x_tnf,
+        ws.labels["y_5"],
+        ws.dates,
+        ws.split,
+        config=cfg_multi,
+        signal_mask=ws.barra_panel.mask,
+    )
+    r_multi_2 = fit_predict_residual_mlp_ensemble(
+        x_tnf,
+        ws.labels["y_5"],
+        ws.dates,
+        ws.split,
+        config=cfg_multi,
+        signal_mask=ws.barra_panel.mask,
+    )
+
+    # 1) 同配置重跑（含 dropout=0.2）逐比特一致，且 5 个种子产出彼此独立的预测
+    assert np.array_equal(
+        r_multi_1.ensemble_test_predictions, r_multi_2.ensemble_test_predictions, equal_nan=True
+    )
+    assert not np.array_equal(
+        r_multi_1.seed_results[0].test_predictions,
+        r_multi_1.seed_results[1].test_predictions,
+        equal_nan=True,
+    )
+
+    # 2) 无随机 dropout 干扰下，5 种子融合批训练中 seed=42 与单独运行 seed=42 的截面中心化预测、
+    #    验证 RankIC 与早停轮次严格一致（证明零跨种子梯度/优化器耦合）
+    cfg_nodrop_multi = ResidualMLPConfig(
+        seeds=DEFAULT_MLP_SEEDS,
+        hidden_dim=16,
+        n_blocks=1,
+        dropout=0.0,
+        epochs=3,
+        patience=3,
+        batch_days=4,
+        chunk_days=12,
+        standardize_features=True,
+        min_names_per_day=5,
+        device="cpu",
+        target_label="y_5",
+    )
+    cfg_nodrop_single = ResidualMLPConfig(
+        seeds=(42,),
+        hidden_dim=16,
+        n_blocks=1,
+        dropout=0.0,
+        epochs=3,
+        patience=3,
+        batch_days=4,
+        chunk_days=12,
+        standardize_features=True,
+        min_names_per_day=5,
+        device="cpu",
+        target_label="y_5",
+    )
+    r_nd_multi = fit_predict_residual_mlp_ensemble(
+        x_tnf,
+        ws.labels["y_5"],
+        ws.dates,
+        ws.split,
+        config=cfg_nodrop_multi,
+        signal_mask=ws.barra_panel.mask,
+    )
+    r_nd_single = fit_predict_residual_mlp_ensemble(
+        x_tnf,
+        ws.labels["y_5"],
+        ws.dates,
+        ws.split,
+        config=cfg_nodrop_single,
+        signal_mask=ws.barra_panel.mask,
+    )
+    vp_m = r_nd_multi.seed_results[0].val_predictions
+    vp_s = r_nd_single.seed_results[0].val_predictions
+    tp_m = r_nd_multi.seed_results[0].test_predictions
+    tp_s = r_nd_single.seed_results[0].test_predictions
+    vp_m_c = vp_m - np.nanmean(vp_m, axis=1, keepdims=True)
+    vp_s_c = vp_s - np.nanmean(vp_s, axis=1, keepdims=True)
+    tp_m_c = tp_m - np.nanmean(tp_m, axis=1, keepdims=True)
+    tp_s_c = tp_s - np.nanmean(tp_s, axis=1, keepdims=True)
+    assert np.allclose(vp_m_c, vp_s_c, atol=1e-5, rtol=1e-5, equal_nan=True)
+    assert np.allclose(tp_m_c, tp_s_c, atol=1e-5, rtol=1e-5, equal_nan=True)
+    assert (
+        abs(r_nd_multi.seed_results[0].best_val_score - r_nd_single.seed_results[0].best_val_score)
+        < 1e-12
+    )
+    assert r_nd_multi.seed_results[0].best_epoch == r_nd_single.seed_results[0].best_epoch
+
+    # 3) 强制触发顺序磁盘缓存路径，输出必须与内存缓存路径逐比特一致且满足 T14 留出不变性
+    monkeypatch.setattr(models_mod, "_IN_MEMORY_SPLIT_CACHE_BYTES", 1)
+    y_pert = ws.labels["y_5"].copy()
+    assert ws.split.holdout_indices is not None
+    y_pert[ws.split.holdout_indices] = -88.0 * np.nan_to_num(y_pert[ws.split.holdout_indices])
+    r_disk = fit_predict_residual_mlp_ensemble(
+        x_tnf, y_pert, ws.dates, ws.split, config=cfg_multi, signal_mask=ws.barra_panel.mask
+    )
+    assert np.array_equal(
+        r_multi_1.ensemble_test_predictions, r_disk.ensemble_test_predictions, equal_nan=True
+    )
+    for sr_mem, sr_dsk in zip(r_multi_1.seed_results, r_disk.seed_results, strict=True):
+        assert np.array_equal(sr_mem.test_predictions, sr_dsk.test_predictions, equal_nan=True)

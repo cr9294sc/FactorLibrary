@@ -23,11 +23,12 @@
 
 from __future__ import annotations
 
-import copy
 import math
 import random
 import subprocess
+import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
@@ -1104,7 +1105,7 @@ class ResidualMLPConfig:
     epochs: int = 20
     patience: int = 6
     batch_days: int = 4
-    chunk_days: int = 32
+    chunk_days: int = 64
     min_names_per_day: int = 5
     ic_eps: float = 1e-8
     grad_clip_norm: float = 1.0
@@ -1352,104 +1353,130 @@ def fit_predict_residual_mlp_ensemble(
     train_target_raw = np.asarray(target_mat[split.train_indices], dtype=np.float64)
     val_target_raw = np.asarray(target_mat[split.val_indices], dtype=np.float64)
 
-    train_sig_mask = _collect_signal_mask(provider, split.train_indices, n_stocks, n_features)
-    val_sig_mask = _collect_signal_mask(provider, split.val_indices, n_stocks, n_features)
-
-    train_loss_mask = loss_mask(train_sig_mask, train_target_raw)
-    if int(train_loss_mask.sum()) == 0:
-        raise DataAlignmentError("训练期 loss_mask 上没有任何有效监督样本")
-
-    if cfg.target_transform == "rank_gauss":
-        train_target_proc = cs_rank_gauss(
-            train_target_raw,
-            train_loss_mask,
+    # 单次顺序流式扫描构建标准化/清理后的 train & val 紧凑缓存并同步收集 signal_mask（严禁触碰 test / holdout）。
+    eff_chunk_days = max(cfg.chunk_days, cfg.batch_days)
+    with (
+        _PreparedSplitCache.build(
+            provider=provider,
+            days=split.train_indices,
+            n_stocks=n_stocks,
+            n_features=n_features,
+            chunk_days=eff_chunk_days,
+            feat_mean=feat_mean,
+            feat_std=feat_std,
+            non_finite_fill=cfg.non_finite_fill,
+            target_raw=train_target_raw,
+            target_transform=cfg.target_transform,
+            target_clip=cfg.target_clip,
+            target_eps=cfg.target_eps,
             min_names=cfg.min_names_per_day,
-            clip=cfg.target_clip,
-            eps=cfg.target_eps,
-            chunk_days=cfg.chunk_days,
-            dtype=np.float64,
+            ic_eps=cfg.ic_eps,
+        ) as train_cache,
+        _PreparedSplitCache.build(
+            provider=provider,
+            days=split.val_indices,
+            n_stocks=n_stocks,
+            n_features=n_features,
+            chunk_days=eff_chunk_days,
+            feat_mean=feat_mean,
+            feat_std=feat_std,
+            non_finite_fill=cfg.non_finite_fill,
+            target_raw=None,
+            target_transform="none",
+            target_clip=None,
+            target_eps=None,
+            min_names=cfg.min_names_per_day,
+            ic_eps=cfg.ic_eps,
+        ) as val_cache,
+    ):
+        if train_cache.total_valid_rows == 0:
+            raise DataAlignmentError("训练期 loss_mask 上没有任何有效监督样本")
+        val_sig_mask = val_cache.signal_mask
+        precomp_val = _PrecomputedValTargets(
+            val_target_raw=val_target_raw,
+            val_sig_mask=val_sig_mask,
+            min_names=cfg.min_names_per_day,
         )
-        # 仅保留 Rank-Gauss 后有限且属于 loss_mask 的样本作为监督掩码。
-        train_loss_mask = loss_mask(train_loss_mask, train_target_proc)
-    else:
-        train_target_proc = train_target_raw
 
-    # 可选超参网格搜索: 严格使用 train/val 平均验证指标，绝不触碰 test。
-    base_hp: dict[str, Any] = {
-        "hidden_dim": cfg.hidden_dim,
-        "n_blocks": cfg.n_blocks,
-        "dropout": cfg.dropout,
-        "lr": cfg.lr,
-        "weight_decay": cfg.weight_decay,
-    }
-    candidates = _resolve_mlp_hp_candidates(base_hp, cfg.hyperparam_grid)
-    hyperparam_table: list[dict[str, Any]] = []
-    best_hp = dict(base_hp)
-    best_seed_results: list[SeedRunResult] | None = None
-    best_grid_score = -float("inf")
+        # 可选超参网格搜索: 严格使用 train/val 平均验证指标，绝不触碰 test。
+        base_hp: dict[str, Any] = {
+            "hidden_dim": cfg.hidden_dim,
+            "n_blocks": cfg.n_blocks,
+            "dropout": cfg.dropout,
+            "lr": cfg.lr,
+            "weight_decay": cfg.weight_decay,
+        }
+        candidates = _resolve_mlp_hp_candidates(base_hp, cfg.hyperparam_grid)
+        hyperparam_table: list[dict[str, Any]] = []
+        best_hp = dict(base_hp)
+        best_seed_results: list[SeedRunResult] | None = None
+        best_test_sig_mask: np.ndarray | None = None
+        best_grid_score = -float("inf")
 
-    for cand_idx, hp in enumerate(candidates):
-        cand_seeds = cfg.seeds if len(candidates) == 1 else cfg.seeds[:1]
-        cand_runs: list[SeedRunResult] = []
-        for seed in cand_seeds:
-            run = _train_single_mlp_seed(
-                seed=seed,
+        for cand_idx, hp in enumerate(candidates):
+            cand_seeds = cfg.seeds if len(candidates) == 1 else cfg.seeds[:1]
+            want_test = len(cand_seeds) == len(cfg.seeds)
+            cand_runs, cand_test_sig = _train_mlp_seeds_shared(
+                seeds=cand_seeds,
                 hp=hp,
                 cfg=cfg,
                 provider=provider,
+                train_cache=train_cache,
+                val_cache=val_cache,
+                precomp_val=precomp_val,
                 n_stocks=n_stocks,
                 n_features=n_features,
                 split=split,
-                train_target_proc=train_target_proc,
-                train_loss_mask=train_loss_mask,
                 val_target_raw=val_target_raw,
                 val_sig_mask=val_sig_mask,
                 feat_mean=feat_mean,
                 feat_std=feat_std,
                 device=device,
+                predict_test=want_test,
             )
-            cand_runs.append(run)
 
-        mean_val_score = float(np.mean([r.best_val_score for r in cand_runs]))
-        hyperparam_table.append(
-            {
-                "candidate_idx": cand_idx,
-                **hp,
-                "evaluated_seeds": list(cand_seeds),
-                "mean_val_score": mean_val_score,
-            }
-        )
-        if mean_val_score > best_grid_score:
-            best_grid_score = mean_val_score
-            best_hp = dict(hp)
-            if len(cand_seeds) == len(cfg.seeds):
-                best_seed_results = cand_runs
+            mean_val_score = float(np.mean([r.best_val_score for r in cand_runs]))
+            hyperparam_table.append(
+                {
+                    "candidate_idx": cand_idx,
+                    **hp,
+                    "evaluated_seeds": list(cand_seeds),
+                    "mean_val_score": mean_val_score,
+                }
+            )
+            if mean_val_score > best_grid_score:
+                best_grid_score = mean_val_score
+                best_hp = dict(hp)
+                if want_test:
+                    best_seed_results = cand_runs
+                    best_test_sig_mask = cand_test_sig
 
-    # 使用最优超参训练完整 5 种子集合（单配置时不重复训练）。
-    if best_seed_results is None:
-        seed_results = [
-            _train_single_mlp_seed(
-                seed=seed,
+        # 使用最优超参训练完整 5 种子集合（单配置时不重复训练）。
+        if best_seed_results is None:
+            seed_results, test_sig_mask_opt = _train_mlp_seeds_shared(
+                seeds=cfg.seeds,
                 hp=best_hp,
                 cfg=cfg,
                 provider=provider,
+                train_cache=train_cache,
+                val_cache=val_cache,
+                precomp_val=precomp_val,
                 n_stocks=n_stocks,
                 n_features=n_features,
                 split=split,
-                train_target_proc=train_target_proc,
-                train_loss_mask=train_loss_mask,
                 val_target_raw=val_target_raw,
                 val_sig_mask=val_sig_mask,
                 feat_mean=feat_mean,
                 feat_std=feat_std,
                 device=device,
+                predict_test=True,
             )
-            for seed in cfg.seeds
-        ]
-    else:
-        seed_results = best_seed_results
-
-    test_sig_mask = _collect_signal_mask(provider, split.test_indices, n_stocks, n_features)
+            assert test_sig_mask_opt is not None
+            test_sig_mask = test_sig_mask_opt
+        else:
+            seed_results = best_seed_results
+            assert best_test_sig_mask is not None
+            test_sig_mask = best_test_sig_mask
 
     # 等权融合: 先保留每个种子的独立预测，再融合。
     ens_val_preds = _fuse_seed_predictions(
@@ -1883,28 +1910,57 @@ def _streaming_feature_stats(
             n_features = int(chunk.X.shape[2])
             mean = np.zeros(n_features, dtype=np.float64)
             m2 = np.zeros(n_features, dtype=np.float64)
-        for local_i in range(chunk.day_indices.size):
-            row_sig = chunk.signal_mask[local_i]
-            m = int(np.count_nonzero(row_sig))
-            if m == 0:
-                continue
-            if memory_budget_bytes is not None and m * n_features * 8 > memory_budget_bytes:
-                raise MemoryError("单日特征标准化工作集超出 memory_budget_mb")
-            x_day = np.asarray(chunk.X[local_i, row_sig, :], dtype=np.float64)
-            x_day = np.where(np.isfinite(x_day), x_day, non_finite_fill)
-            day_mean = np.mean(x_day, axis=0)
-            xc = x_day - day_mean
-            day_m2 = np.sum(xc * xc, axis=0)
-            if total_n == 0:
-                mean = day_mean
-                m2 = day_m2
-                total_n = m
-            else:
-                new_n = total_n + m
-                delta = day_mean - mean
-                mean = mean + delta * (m / new_n)
-                m2 = m2 + day_m2 + (delta * delta) * (total_n * m / new_n)
-                total_n = new_n
+        sig_m = chunk.signal_mask
+        m_chunk = int(np.count_nonzero(sig_m))
+        if m_chunk == 0:
+            continue
+        if memory_budget_bytes is not None and m_chunk * n_features * 8 > memory_budget_bytes:
+            # 块级超预算时安全降级为逐日累加，保证严格内存上限。
+            for local_i in range(chunk.day_indices.size):
+                row_sig = sig_m[local_i]
+                m = int(np.count_nonzero(row_sig))
+                if m == 0:
+                    continue
+                if m * n_features * 8 > memory_budget_bytes:
+                    raise MemoryError("单日特征标准化工作集超出 memory_budget_mb")
+                x_day = np.asarray(chunk.X[local_i, row_sig, :], dtype=np.float64)
+                x_day = np.where(np.isfinite(x_day), x_day, non_finite_fill)
+                day_mean = np.mean(x_day, axis=0)
+                xc = x_day - day_mean
+                day_m2 = np.sum(xc * xc, axis=0)
+                if total_n == 0:
+                    mean = day_mean
+                    m2 = day_m2
+                    total_n = m
+                else:
+                    new_n = total_n + m
+                    delta = day_mean - mean
+                    mean = mean + delta * (m / new_n)
+                    m2 = m2 + day_m2 + (delta * delta) * (total_n * m / new_n)
+                    total_n = new_n
+            continue
+
+        x_valid = np.asarray(chunk.X[sig_m], dtype=np.float64)
+        np.nan_to_num(
+            x_valid,
+            copy=False,
+            nan=non_finite_fill,
+            posinf=non_finite_fill,
+            neginf=non_finite_fill,
+        )
+        c_mean = np.mean(x_valid, axis=0)
+        x_valid -= c_mean
+        c_m2 = np.sum(x_valid * x_valid, axis=0)
+        if total_n == 0:
+            mean = c_mean
+            m2 = c_m2
+            total_n = m_chunk
+        else:
+            new_n = total_n + m_chunk
+            delta = c_mean - mean
+            mean = mean + delta * (m_chunk / new_n)
+            m2 = m2 + c_m2 + (delta * delta) * (total_n * m_chunk / new_n)
+            total_n = new_n
 
     if mean is None or m2 is None or total_n == 0:
         raise DataAlignmentError("训练期 signal_mask 上没有任何有效特征样本")
@@ -2240,6 +2296,24 @@ def _resolve_mlp_hp_candidates(
     return out
 
 
+_IN_MEMORY_SPLIT_CACHE_BYTES = 512 * 1024 * 1024
+
+
+def _clean_and_standardize_f32(
+    x_block: np.ndarray,
+    feat_mean32: np.ndarray | None,
+    feat_inv_std32: np.ndarray | None,
+    fill32: np.float32,
+) -> np.ndarray:
+    """向量化 float32 非有限填充与特征标准化，单次原地完成减少中间分配。"""
+    arr = np.array(x_block, dtype=np.float32, order="C", copy=True)
+    np.nan_to_num(arr, copy=False, nan=float(fill32), posinf=float(fill32), neginf=float(fill32))
+    if feat_mean32 is not None and feat_inv_std32 is not None:
+        arr -= feat_mean32
+        arr *= feat_inv_std32
+    return arr
+
+
 def _transform_np_to_tensor(
     x_block: np.ndarray,
     feat_mean: np.ndarray | None,
@@ -2247,16 +2321,790 @@ def _transform_np_to_tensor(
     non_finite_fill: float,
     device: torch.device,
 ) -> torch.Tensor:
-    arr = np.asarray(x_block, dtype=np.float32)
-    arr = np.where(np.isfinite(arr), arr, np.float32(non_finite_fill))
-    if feat_mean is not None and feat_std is not None:
-        arr = (arr - feat_mean.astype(np.float32)) / feat_std.astype(np.float32)
-    return torch.from_numpy(np.ascontiguousarray(arr)).to(device)
+    mean32 = None if feat_mean is None else feat_mean.astype(np.float32, copy=False)
+    inv_std32 = (
+        None
+        if feat_std is None
+        else (1.0 / np.where(feat_std > 1e-12, feat_std, 1.0)).astype(np.float32)
+    )
+    arr = _clean_and_standardize_f32(x_block, mean32, inv_std32, np.float32(non_finite_fill))
+    return torch.from_numpy(arr).to(device, non_blocking=(device.type == "cuda"))
+
+
+@dataclass(frozen=True)
+class _CachedChunkSpec:
+    local_start: int
+    local_stop: int
+    n_valid_rows: int
+    day_offsets: np.ndarray  # (B + 1,) int64
+    valid_cols_flat: np.ndarray  # (M_valid,) int64
+    shape: tuple[int, int]  # (M_valid, F)
+    byte_offset: int
+    nbytes: int
+    in_memory: np.ndarray | None
+    y_flat: np.ndarray | None  # (M_valid,) float32
+    day_ids_flat: np.ndarray  # (M_valid,) int64 in [0, B)
+    day_counts: np.ndarray  # (B,) int64
+    day_trainable: np.ndarray | None  # (B,) bool
+
+
+class _PreparedSplitCache:
+    """一次性顺序提取、仅保留有效样本行的紧凑分块缓存（支持双缓冲异步磁盘预取，零 memmap RSS 膨胀）。"""
+
+    def __init__(
+        self,
+        *,
+        specs: list[_CachedChunkSpec],
+        signal_mask: np.ndarray,
+        total_valid_rows: int,
+        n_days: int,
+        n_stocks: int,
+        n_features: int,
+        tmp_dir: tempfile.TemporaryDirectory[str] | None,
+        bin_path: Path | None,
+        max_chunk_nbytes: int,
+    ) -> None:
+        self.specs = specs
+        self.signal_mask = signal_mask
+        self.total_valid_rows = int(total_valid_rows)
+        self.n_days = n_days
+        self.n_stocks = n_stocks
+        self.n_features = n_features
+        self._tmp_dir = tmp_dir
+        self._bin_path = bin_path
+        self._fh: Any | None = None
+        # 双缓冲支持异步预取下一块，隐藏顺序磁盘读取延迟且严格限制常驻 RAM
+        self._bufs: tuple[bytearray, bytearray] | None = (
+            (bytearray(max_chunk_nbytes), bytearray(max_chunk_nbytes))
+            if bin_path is not None and max_chunk_nbytes > 0
+            else None
+        )
+
+    @property
+    def is_disk_backed(self) -> bool:
+        return self._bin_path is not None
+
+    def __enter__(self) -> _PreparedSplitCache:
+        if self._bin_path is not None:
+            self._fh = self._bin_path.open("rb")
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            finally:
+                self._fh = None
+        if self._tmp_dir is not None:
+            self._tmp_dir.cleanup()
+            self._tmp_dir = None
+
+    def load_chunk_x(self, idx: int, *, buf_slot: int = 0) -> np.ndarray:
+        spec = self.specs[idx]
+        if spec.in_memory is not None:
+            return spec.in_memory
+        if spec.nbytes == 0:
+            return np.empty(spec.shape, dtype=np.float32)
+        assert self._fh is not None
+        assert self._bufs is not None
+        buf = self._bufs[buf_slot & 1]
+        self._fh.seek(spec.byte_offset)
+        mv = memoryview(buf)[: spec.nbytes]
+        n_read = self._fh.readinto(mv)
+        if n_read != spec.nbytes:
+            raise DataAlignmentError(
+                f"读取分块缓存字节数不匹配: 实际 {n_read} != 期望 {spec.nbytes}"
+            )
+        return np.frombuffer(mv, dtype=np.float32).reshape(spec.shape)
+
+    def iter_chunks_prefetched(
+        self, order: Sequence[int]
+    ) -> Iterator[tuple[int, _CachedChunkSpec, np.ndarray]]:
+        """按给定块序迭代；磁盘缓存时用单后台线程双缓冲预取下一块与 GPU 计算重叠。"""
+        if not order:
+            return
+        if not self.is_disk_backed or len(order) == 1:
+            for c_idx in order:
+                yield c_idx, self.specs[c_idx], self.load_chunk_x(c_idx, buf_slot=0)
+            return
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            slot = 0
+            fut: Future[np.ndarray] = pool.submit(self.load_chunk_x, order[0], buf_slot=slot)
+            for pos, c_idx in enumerate(order):
+                x_np = fut.result()
+                next_slot = 1 - slot
+                if pos + 1 < len(order):
+                    fut = pool.submit(self.load_chunk_x, order[pos + 1], buf_slot=next_slot)
+                yield c_idx, self.specs[c_idx], x_np
+                slot = next_slot
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        provider: FeatureChunkProvider,
+        days: np.ndarray,
+        n_stocks: int,
+        n_features: int,
+        chunk_days: int,
+        feat_mean: np.ndarray | None,
+        feat_std: np.ndarray | None,
+        non_finite_fill: float,
+        target_raw: np.ndarray | None,
+        target_transform: TargetTransformMode,
+        target_clip: float | None,
+        target_eps: float | None,
+        min_names: int,
+        ic_eps: float,
+    ) -> _PreparedSplitCache:
+        mean32 = None if feat_mean is None else feat_mean.astype(np.float32, copy=False)
+        inv_std32 = (
+            None
+            if feat_std is None
+            else (1.0 / np.where(feat_std > 1e-12, feat_std, 1.0)).astype(np.float32)
+        )
+        fill32 = np.float32(non_finite_fill)
+
+        # 按单次顺序流式扫描构建；累计超过内存阈值时自动无缝切换至临时顺序二进制文件。
+        tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+        bin_path: Path | None = None
+        writer: Any | None = None
+        mem_bytes_used = 0
+        byte_offset = 0
+        max_chunk_nbytes = 0
+        total_valid_rows = 0
+        signal_mask_out = np.zeros((days.size, n_stocks), dtype=bool)
+        specs: list[_CachedChunkSpec] = []
+
+        def _spill_existing_to_disk() -> None:
+            nonlocal tmp_dir, bin_path, writer, byte_offset
+            if writer is not None:
+                return
+            tmp_dir = tempfile.TemporaryDirectory(prefix="anon400_mlp_cache_")
+            bin_path = Path(tmp_dir.name) / "split_x.bin"
+            writer = bin_path.open("wb")
+            for idx, sp in enumerate(specs):
+                arr = sp.in_memory
+                if arr is None:
+                    continue
+                nb = int(arr.nbytes)
+                if nb > 0:
+                    writer.write(memoryview(arr).cast("B"))
+                specs[idx] = _CachedChunkSpec(
+                    local_start=sp.local_start,
+                    local_stop=sp.local_stop,
+                    n_valid_rows=sp.n_valid_rows,
+                    day_offsets=sp.day_offsets,
+                    valid_cols_flat=sp.valid_cols_flat,
+                    shape=sp.shape,
+                    byte_offset=byte_offset,
+                    nbytes=nb,
+                    in_memory=None,
+                    y_flat=sp.y_flat,
+                    day_ids_flat=sp.day_ids_flat,
+                    day_counts=sp.day_counts,
+                    day_trainable=sp.day_trainable,
+                )
+                byte_offset += nb
+
+        try:
+            buf_x: list[np.ndarray] = []
+            buf_sig: list[np.ndarray] = []
+            buf_len = 0
+            local_cursor = 0
+
+            def _flush(
+                cur_start: int,
+                cur_len: int,
+                parts: list[np.ndarray],
+                sig_parts: list[np.ndarray],
+            ) -> None:
+                nonlocal byte_offset, max_chunk_nbytes, mem_bytes_used, total_valid_rows
+                cur_stop = cur_start + cur_len
+                sig_slice = (
+                    sig_parts[0] if len(sig_parts) == 1 else np.concatenate(sig_parts, axis=0)
+                )
+                signal_mask_out[cur_start:cur_stop] = sig_slice
+
+                y_proc_slice: np.ndarray | None = None
+                if target_raw is not None:
+                    y_raw_slice = target_raw[cur_start:cur_stop]
+                    m_slice = loss_mask(sig_slice, y_raw_slice)
+                    if target_transform == "rank_gauss":
+                        y_proc_slice = cs_rank_gauss(
+                            y_raw_slice,
+                            m_slice,
+                            min_names=min_names,
+                            clip=target_clip,
+                            eps=target_eps,
+                            chunk_days=cur_len,
+                            dtype=np.float64,
+                        )
+                        m_slice = loss_mask(m_slice, y_proc_slice)
+                    else:
+                        y_proc_slice = y_raw_slice
+                else:
+                    m_slice = sig_slice
+
+                day_counts = np.sum(m_slice, axis=1, dtype=np.int64)
+                day_offsets = np.empty(cur_len + 1, dtype=np.int64)
+                day_offsets[0] = 0
+                np.cumsum(day_counts, out=day_offsets[1:])
+                n_valid_rows = int(day_offsets[-1])
+                total_valid_rows += n_valid_rows
+
+                if n_valid_rows == 0:
+                    x_clean = np.empty((0, n_features), dtype=np.float32)
+                    day_ids_flat = np.empty(0, dtype=np.int64)
+                    valid_cols_flat = np.empty(0, dtype=np.int64)
+                    y_flat = np.empty(0, dtype=np.float32) if y_proc_slice is not None else None
+                    day_trainable = (
+                        np.zeros(cur_len, dtype=bool) if y_proc_slice is not None else None
+                    )
+                else:
+                    day_ids_flat, valid_cols_flat = np.nonzero(m_slice)
+                    day_ids_flat = np.ascontiguousarray(day_ids_flat, dtype=np.int64)
+                    valid_cols_flat = np.ascontiguousarray(valid_cols_flat, dtype=np.int64)
+                    if len(parts) == 1:
+                        x_packed = parts[0][m_slice]
+                    else:
+                        x_chunks_valid: list[np.ndarray] = []
+                        p_off = 0
+                        for p in parts:
+                            p_len = int(p.shape[0])
+                            x_chunks_valid.append(p[m_slice[p_off : p_off + p_len]])
+                            p_off += p_len
+                        x_packed = np.concatenate(x_chunks_valid, axis=0)
+                    x_clean = _clean_and_standardize_f32(x_packed, mean32, inv_std32, fill32)
+
+                    y_flat = None
+                    day_trainable = None
+                    if y_proc_slice is not None:
+                        y_flat = np.ascontiguousarray(y_proc_slice[m_slice], dtype=np.float32)
+                        day_trainable = np.zeros(cur_len, dtype=bool)
+                        for bi in range(cur_len):
+                            o0 = int(day_offsets[bi])
+                            o1 = int(day_offsets[bi + 1])
+                            if o1 - o0 < min_names:
+                                continue
+                            yv = y_flat[o0:o1]
+                            fin_v = np.isfinite(yv)
+                            if int(np.count_nonzero(fin_v)) < min_names:
+                                continue
+                            yv64 = yv[fin_v].astype(np.float64, copy=False)
+                            yc = yv64 - float(np.mean(yv64))
+                            if float(np.dot(yc, yc)) > ic_eps:
+                                day_trainable[bi] = True
+
+                nbytes = int(x_clean.nbytes)
+                max_chunk_nbytes = max(max_chunk_nbytes, nbytes)
+                if writer is None and mem_bytes_used + nbytes > _IN_MEMORY_SPLIT_CACHE_BYTES:
+                    _spill_existing_to_disk()
+
+                if writer is not None:
+                    if nbytes > 0:
+                        writer.write(memoryview(x_clean).cast("B"))
+                    specs.append(
+                        _CachedChunkSpec(
+                            local_start=cur_start,
+                            local_stop=cur_stop,
+                            n_valid_rows=n_valid_rows,
+                            day_offsets=day_offsets,
+                            valid_cols_flat=valid_cols_flat,
+                            shape=x_clean.shape,
+                            byte_offset=byte_offset,
+                            nbytes=nbytes,
+                            in_memory=None,
+                            y_flat=y_flat,
+                            day_ids_flat=day_ids_flat,
+                            day_counts=day_counts,
+                            day_trainable=day_trainable,
+                        )
+                    )
+                    byte_offset += nbytes
+                else:
+                    mem_bytes_used += nbytes
+                    specs.append(
+                        _CachedChunkSpec(
+                            local_start=cur_start,
+                            local_stop=cur_stop,
+                            n_valid_rows=n_valid_rows,
+                            day_offsets=day_offsets,
+                            valid_cols_flat=valid_cols_flat,
+                            shape=x_clean.shape,
+                            byte_offset=0,
+                            nbytes=nbytes,
+                            in_memory=x_clean,
+                            y_flat=y_flat,
+                            day_ids_flat=day_ids_flat,
+                            day_counts=day_counts,
+                            day_trainable=day_trainable,
+                        )
+                    )
+
+            for chunk in _iter_checked_chunks(provider, days, n_stocks, n_features):
+                b = int(chunk.day_indices.size)
+                pos = 0
+                while pos < b:
+                    need = chunk_days - buf_len
+                    take = min(need, b - pos)
+                    buf_x.append(chunk.X[pos : pos + take])
+                    buf_sig.append(chunk.signal_mask[pos : pos + take])
+                    buf_len += take
+                    pos += take
+                    if buf_len == chunk_days:
+                        _flush(local_cursor, buf_len, buf_x, buf_sig)
+                        local_cursor += buf_len
+                        buf_x = []
+                        buf_sig = []
+                        buf_len = 0
+            if buf_len > 0:
+                _flush(local_cursor, buf_len, buf_x, buf_sig)
+        except BaseException:
+            if writer is not None:
+                writer.close()
+            if tmp_dir is not None:
+                tmp_dir.cleanup()
+            raise
+        finally:
+            if writer is not None:
+                writer.close()
+
+        return cls(
+            specs=specs,
+            signal_mask=signal_mask_out,
+            total_valid_rows=total_valid_rows,
+            n_days=int(days.size),
+            n_stocks=n_stocks,
+            n_features=n_features,
+            tmp_dir=tmp_dir,
+            bin_path=bin_path,
+            max_chunk_nbytes=max_chunk_nbytes,
+        )
+
+
+class _PrecomputedValTargets:
+    """预计算验证集目标中心化向量与平均秩，消除每轮早停重复对目标调用 rankdata。"""
+
+    def __init__(
+        self,
+        *,
+        val_target_raw: np.ndarray,
+        val_sig_mask: np.ndarray,
+        min_names: int,
+        eps: float = 1e-12,
+    ) -> None:
+        self.min_names = int(min_names)
+        self.eps = float(eps)
+        self.n_days = int(val_target_raw.shape[0])
+        self._day_idx: list[np.ndarray | None] = []
+        self._day_status: list[int] = []  # 0=ok, 1=insuff, 2=zero_var_y
+        self._yc: list[np.ndarray | None] = []
+        self._vy: list[float] = []
+        self._ryc: list[np.ndarray | None] = []
+        self._nry: list[float] = []
+
+        for t in range(self.n_days):
+            paired = metric_mask(val_sig_mask[t], val_target_raw[t])
+            idx = np.flatnonzero(paired)
+            if idx.size < self.min_names:
+                self._day_idx.append(None)
+                self._day_status.append(1)
+                self._yc.append(None)
+                self._vy.append(0.0)
+                self._ryc.append(None)
+                self._nry.append(0.0)
+                continue
+            y = val_target_raw[t, idx]
+            yc = y - float(np.mean(y))
+            vy = float(np.dot(yc, yc))
+            if vy <= self.eps:
+                self._day_idx.append(idx)
+                self._day_status.append(2)
+                self._yc.append(None)
+                self._vy.append(0.0)
+                self._ryc.append(None)
+                self._nry.append(0.0)
+                continue
+            ry = rankdata(y, method="average")
+            ryc = ry - float(np.mean(ry))
+            nry = float(np.dot(ryc, ryc))
+            self._day_idx.append(idx)
+            self._day_status.append(0)
+            self._yc.append(yc)
+            self._vy.append(vy)
+            self._ryc.append(ryc)
+            self._nry.append(nry)
+
+    def evaluate(
+        self,
+        preds: np.ndarray,
+        val_target_raw: np.ndarray,
+        val_sig_mask: np.ndarray,
+    ) -> dict[str, float]:
+        rank_ics: list[float] = []
+        pearson_ics: list[float] = []
+        zero_var_days = 0
+        insuff_days = 0
+
+        for t in range(self.n_days):
+            st = self._day_status[t]
+            if st == 1:
+                insuff_days += 1
+                continue
+            idx = self._day_idx[t]
+            assert idx is not None
+            p = preds[t, idx]
+            if not bool(np.all(np.isfinite(p))):
+                # 极少数含 NaN 预测日安全回退至精确逐日掩码分支
+                paired = metric_mask(val_sig_mask[t] & np.isfinite(preds[t]), val_target_raw[t])
+                if int(np.count_nonzero(paired)) < self.min_names:
+                    insuff_days += 1
+                    continue
+                pf = preds[t, paired]
+                yf = val_target_raw[t, paired]
+                pc = pf - float(np.mean(pf))
+                yc = yf - float(np.mean(yf))
+                vp = float(np.dot(pc, pc))
+                vy = float(np.dot(yc, yc))
+                if vp <= self.eps or vy <= self.eps:
+                    zero_var_days += 1
+                    continue
+                pearson_ics.append(float(np.clip(np.dot(pc, yc) / math.sqrt(vp * vy), -1.0, 1.0)))
+                ric = _spearman_1d(pf, yf, eps=self.eps)
+                if math.isfinite(ric):
+                    rank_ics.append(ric)
+                continue
+
+            if st == 2:
+                zero_var_days += 1
+                continue
+
+            pc = p - float(np.mean(p))
+            vp = float(np.dot(pc, pc))
+            if vp <= self.eps:
+                zero_var_days += 1
+                continue
+
+            yc_pre = self._yc[t]
+            ryc_pre = self._ryc[t]
+            assert yc_pre is not None
+            assert ryc_pre is not None
+            pic = float(np.clip(np.dot(pc, yc_pre) / math.sqrt(vp * self._vy[t]), -1.0, 1.0))
+            if math.isfinite(pic):
+                pearson_ics.append(pic)
+
+            if self._nry[t] > self.eps:
+                rp = rankdata(p, method="average")
+                rpc = rp - float(np.mean(rp))
+                nrp = float(np.dot(rpc, rpc))
+                if nrp > self.eps:
+                    ric = float(
+                        np.clip(np.dot(rpc, ryc_pre) / math.sqrt(nrp * self._nry[t]), -1.0, 1.0)
+                    )
+                    if math.isfinite(ric):
+                        rank_ics.append(ric)
+
+        return {
+            "ic_mean": float(np.mean(rank_ics)) if rank_ics else 0.0,
+            "pearson_ic_mean": float(np.mean(pearson_ics)) if pearson_ics else 0.0,
+            "valid_days": float(len(rank_ics)),
+            "zero_variance_days": float(zero_var_days),
+            "insufficient_sample_days": float(insuff_days),
+        }
+
+
+class _BatchedResidualMLP(nn.Module):
+    """等价于 S 个独立 ResidualMLP 的融合批处理模块：共享输入 LayerNorm 与首层矩阵乘，零跨种子耦合。"""
+
+    def __init__(
+        self,
+        *,
+        seeds: Sequence[int],
+        n_features: int,
+        hidden_dim: int,
+        n_blocks: int,
+        dropout: float,
+        deterministic: bool,
+        device: torch.device,
+    ) -> None:
+        super().__init__()
+        self.n_seeds = len(seeds)
+        self.n_features = int(n_features)
+        self.hidden_dim = int(hidden_dim)
+        self.n_blocks = int(n_blocks)
+        self.dropout = float(dropout)
+
+        # 用独立 ResidualMLP 按各种子精确初始化权重，确保与单种子模型初始化完全一致。
+        in_nw_list: list[torch.Tensor] = []
+        in_nb_list: list[torch.Tensor] = []
+        in_w_list: list[torch.Tensor] = []
+        in_b_list: list[torch.Tensor] = []
+        blk_nw_lists: list[list[torch.Tensor]] = [[] for _ in range(n_blocks)]
+        blk_nb_lists: list[list[torch.Tensor]] = [[] for _ in range(n_blocks)]
+        blk_w1_lists: list[list[torch.Tensor]] = [[] for _ in range(n_blocks)]
+        blk_b1_lists: list[list[torch.Tensor]] = [[] for _ in range(n_blocks)]
+        blk_w2_lists: list[list[torch.Tensor]] = [[] for _ in range(n_blocks)]
+        blk_b2_lists: list[list[torch.Tensor]] = [[] for _ in range(n_blocks)]
+        out_nw_list: list[torch.Tensor] = []
+        out_nb_list: list[torch.Tensor] = []
+        head_w_list: list[torch.Tensor] = []
+        head_b_list: list[torch.Tensor] = []
+
+        for seed in seeds:
+            _seed_everything(int(seed), deterministic=deterministic)
+            single = ResidualMLP(
+                n_features=self.n_features,
+                hidden_dim=self.hidden_dim,
+                n_blocks=self.n_blocks,
+                dropout=self.dropout,
+            )
+            in_nw_list.append(single.in_norm.weight.detach().clone())
+            in_nb_list.append(single.in_norm.bias.detach().clone())
+            in_w_list.append(single.in_proj.weight.detach().T.clone())
+            in_b_list.append(single.in_proj.bias.detach().clone())
+            for bi in range(n_blocks):
+                blk = single.blocks[bi]
+                assert isinstance(blk, _ResidualBlock)
+                blk_nw_lists[bi].append(blk.norm.weight.detach().clone())
+                blk_nb_lists[bi].append(blk.norm.bias.detach().clone())
+                blk_w1_lists[bi].append(blk.fc1.weight.detach().T.clone())
+                blk_b1_lists[bi].append(blk.fc1.bias.detach().clone())
+                blk_w2_lists[bi].append(blk.fc2.weight.detach().T.clone())
+                blk_b2_lists[bi].append(blk.fc2.bias.detach().clone())
+            out_nw_list.append(single.out_norm.weight.detach().clone())
+            out_nb_list.append(single.out_norm.bias.detach().clone())
+            head_w_list.append(single.head.weight.detach().T.clone())
+            head_b_list.append(single.head.bias.detach().clone())
+
+        self.in_norm_w = nn.Parameter(torch.stack(in_nw_list, dim=0).unsqueeze(1).to(device))
+        self.in_norm_b = nn.Parameter(torch.stack(in_nb_list, dim=0).unsqueeze(1).to(device))
+        self.in_w = nn.Parameter(torch.stack(in_w_list, dim=0).to(device))
+        self.in_b = nn.Parameter(torch.stack(in_b_list, dim=0).unsqueeze(1).to(device))
+        self.blk_nw = nn.ParameterList(
+            [nn.Parameter(torch.stack(xs, dim=0).unsqueeze(1).to(device)) for xs in blk_nw_lists]
+        )
+        self.blk_nb = nn.ParameterList(
+            [nn.Parameter(torch.stack(xs, dim=0).unsqueeze(1).to(device)) for xs in blk_nb_lists]
+        )
+        self.blk_w1 = nn.ParameterList(
+            [nn.Parameter(torch.stack(xs, dim=0).to(device)) for xs in blk_w1_lists]
+        )
+        self.blk_b1 = nn.ParameterList(
+            [nn.Parameter(torch.stack(xs, dim=0).unsqueeze(1).to(device)) for xs in blk_b1_lists]
+        )
+        self.blk_w2 = nn.ParameterList(
+            [nn.Parameter(torch.stack(xs, dim=0).to(device)) for xs in blk_w2_lists]
+        )
+        self.blk_b2 = nn.ParameterList(
+            [nn.Parameter(torch.stack(xs, dim=0).unsqueeze(1).to(device)) for xs in blk_b2_lists]
+        )
+        self.out_nw = nn.Parameter(torch.stack(out_nw_list, dim=0).unsqueeze(1).to(device))
+        self.out_nb = nn.Parameter(torch.stack(out_nb_list, dim=0).unsqueeze(1).to(device))
+        self.head_w = nn.Parameter(torch.stack(head_w_list, dim=0).to(device))
+        self.head_b = nn.Parameter(torch.stack(head_b_list, dim=0).unsqueeze(1).to(device))
+
+    @staticmethod
+    def _seeded_dropout(
+        h: torch.Tensor,
+        p: float,
+        generators: Sequence[torch.Generator] | None,
+        training: bool,
+    ) -> torch.Tensor:
+        if not training or p <= 0.0:
+            return h
+        if generators is None:
+            return F.dropout(h, p=p, training=True)
+        scale = 1.0 / (1.0 - p)
+        row_shape = h.shape[1:]
+        masks = [
+            (torch.rand(row_shape, generator=gen, device=h.device, dtype=h.dtype) >= p).to(h.dtype)
+            for gen in generators
+        ]
+        return h * torch.stack(masks, dim=0) * scale
+
+    def forward(
+        self,
+        x_2d: torch.Tensor,
+        *,
+        generators: Sequence[torch.Generator] | None = None,
+    ) -> torch.Tensor:
+        """前向传播: `x_2d` 形状 `(M, F)` -> 返回 `(S, M)`。"""
+        xn = F.layer_norm(x_2d, (self.n_features,))
+        # 精确代数合并: (xn * in_norm_w + in_norm_b) @ in_w + in_b，避免物化 (S, M, F)
+        w_eff = (
+            (self.in_norm_w.transpose(1, 2) * self.in_w)
+            .permute(1, 0, 2)
+            .reshape(self.n_features, self.n_seeds * self.hidden_dim)
+        )
+        b_eff = torch.bmm(self.in_norm_b, self.in_w) + self.in_b
+        h = torch.matmul(xn, w_eff).view(-1, self.n_seeds, self.hidden_dim).transpose(0, 1) + b_eff
+        h = self._seeded_dropout(F.gelu(h), self.dropout, generators, self.training)
+        for bi in range(self.n_blocks):
+            r = F.layer_norm(h, (self.hidden_dim,)) * self.blk_nw[bi] + self.blk_nb[bi]
+            r = self._seeded_dropout(
+                F.gelu(torch.bmm(r, self.blk_w1[bi]) + self.blk_b1[bi]),
+                self.dropout,
+                generators,
+                self.training,
+            )
+            r = self._seeded_dropout(
+                torch.bmm(r, self.blk_w2[bi]) + self.blk_b2[bi],
+                self.dropout,
+                generators,
+                self.training,
+            )
+            h = h + r
+        h = F.layer_norm(h, (self.hidden_dim,)) * self.out_nw + self.out_nb
+        return (torch.bmm(h, self.head_w) + self.head_b).squeeze(-1)
+
+    def snapshot_seed_state_cpu(self, seed_idx: int) -> dict[str, torch.Tensor]:
+        return {
+            name: param.detach()[seed_idx].cpu().clone() for name, param in self.named_parameters()
+        }
+
+    def load_seed_states(self, states: Sequence[Mapping[str, torch.Tensor]]) -> None:
+        with torch.no_grad():
+            for name, param in self.named_parameters():
+                stacked = torch.stack(
+                    [st[name].to(device=param.device, dtype=param.dtype) for st in states], dim=0
+                )
+                param.copy_(stacked)
+
+
+def _packed_batched_cs_ic_loss_tensors(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    day_ids: torch.Tensor,
+    n_batch_days: int,
+    *,
+    min_names: int = 5,
+    eps: float = 1e-8,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """压缩有效行上的零同步多-Seed 逐日截面 IC 损失。"""
+    n_seeds = pred.shape[0]
+    device = pred.device
+    dtype = pred.dtype
+
+    valid = torch.isfinite(target)
+    pred_valid_fin = torch.isfinite(
+        torch.where(valid.unsqueeze(0), pred, torch.zeros_like(pred))
+    ).all(dim=1)
+
+    w = valid.to(dtype=dtype)
+    counts = torch.zeros(n_batch_days, device=device, dtype=dtype)
+    counts.index_add_(0, day_ids, w)
+    denom_cnt = counts.clamp(min=1.0)
+
+    y_clean = torch.where(valid, target, torch.zeros_like(target))
+    y_sum = torch.zeros(n_batch_days, device=device, dtype=dtype)
+    y_sum.index_add_(0, day_ids, y_clean)
+    y_mean = y_sum / denom_cnt
+    dy = (y_clean - y_mean[day_ids]) * w
+    var_y = torch.zeros(n_batch_days, device=device, dtype=dtype)
+    var_y.index_add_(0, day_ids, dy * dy)
+
+    p_clean = torch.where(valid.unsqueeze(0), pred, torch.zeros_like(pred))
+    p_sum = torch.zeros((n_seeds, n_batch_days), device=device, dtype=dtype)
+    p_sum.index_add_(1, day_ids, p_clean)
+    p_mean = p_sum / denom_cnt.unsqueeze(0)
+    dp = (p_clean - p_mean[:, day_ids]) * w.unsqueeze(0)
+
+    cov = torch.zeros((n_seeds, n_batch_days), device=device, dtype=dtype)
+    cov.index_add_(1, day_ids, dp * dy.unsqueeze(0))
+    var_p = torch.zeros((n_seeds, n_batch_days), device=device, dtype=dtype)
+    var_p.index_add_(1, day_ids, dp * dp)
+
+    insuff_d = counts < float(min_names)
+    zv_y_d = (~insuff_d) & (var_y <= eps)
+    ok_d = (~insuff_d) & (~zv_y_d)
+    zv_p_sd = ok_d.unsqueeze(0) & (var_p <= eps)
+    zv_any_sd = zv_y_d.unsqueeze(0) | zv_p_sd
+
+    ok_sd = ok_d.unsqueeze(0).expand(n_seeds, n_batch_days)
+    safe_vp = torch.where(ok_sd, var_p, torch.zeros_like(var_p))
+    safe_vy = torch.where(ok_d, var_y, torch.ones_like(var_y)).unsqueeze(0)
+    safe_cov = torch.where(ok_sd, cov, torch.zeros_like(cov))
+
+    denom = torch.sqrt((safe_vp + eps) * (safe_vy + eps))
+    ics = torch.clamp(safe_cov / denom, min=-1.0, max=1.0)
+
+    n_ok_s = ok_sd.sum(dim=1, dtype=torch.int64)
+    n_insuff_s = insuff_d.sum(dtype=torch.int64).expand(n_seeds)
+    n_zv_y_s = zv_y_d.sum(dtype=torch.int64).expand(n_seeds)
+    n_zv_p_s = zv_p_sd.sum(dim=1, dtype=torch.int64)
+    n_zv_any_s = zv_any_sd.sum(dim=1, dtype=torch.int64)
+
+    ok_f = ok_d.to(dtype=dtype).unsqueeze(0)
+    mean_ic_s = (ics * ok_f).sum(dim=1) / ok_f.sum(dim=1).clamp(min=1.0)
+    loss_s = torch.where(n_ok_s > 0, 1.0 - mean_ic_s, pred.sum(dim=1) * 0.0)
+    non_finite_s = (~pred_valid_fin) | (~torch.isfinite(loss_s))
+    return loss_s, n_ok_s, n_insuff_s, n_zv_y_s, n_zv_p_s, n_zv_any_s, non_finite_s
+
+
+def _make_adamw(
+    params: Any, *, lr: float, weight_decay: float, device: torch.device
+) -> torch.optim.AdamW:
+    if device.type == "cuda":
+        try:
+            return torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay, fused=True)
+        except (TypeError, RuntimeError):
+            pass
+    return torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
 
 
 @torch.no_grad()
-def _predict_mlp_days(
-    model: ResidualMLP,
+def _predict_batched_on_cache(
+    batched_model: _BatchedResidualMLP,
+    active_indices: Sequence[int],
+    cache: _PreparedSplitCache,
+    *,
+    device: torch.device,
+) -> dict[int, np.ndarray]:
+    """共享单次压缩有效行顺序读取与单次融合前向传播，并行产出全部活跃种子的验证预测。"""
+    preds_map = {
+        idx: np.full((cache.n_days, cache.n_stocks), np.nan, dtype=np.float64)
+        for idx in active_indices
+    }
+    if not active_indices:
+        return preds_map
+
+    batched_model.eval()
+    non_blocking = device.type == "cuda"
+    order = list(range(len(cache.specs)))
+    for _, spec, x_np in cache.iter_chunks_prefetched(order):
+        if spec.n_valid_rows == 0:
+            continue
+        x_t = torch.from_numpy(x_np).to(device, non_blocking=non_blocking)
+        out_all = (
+            batched_model(x_t, generators=None)
+            .detach()
+            .cpu()
+            .numpy()
+            .astype(np.float64, copy=False)
+        )
+        global_rows = spec.day_ids_flat + spec.local_start
+        cols = spec.valid_cols_flat
+        for idx in active_indices:
+            preds_map[idx][global_rows, cols] = out_all[idx]
+    return preds_map
+
+
+@torch.no_grad()
+def _predict_batched_on_provider(
+    batched_model: _BatchedResidualMLP,
     provider: FeatureChunkProvider,
     days: np.ndarray,
     *,
@@ -2266,133 +3114,275 @@ def _predict_mlp_days(
     feat_std: np.ndarray | None,
     non_finite_fill: float,
     device: torch.device,
-) -> np.ndarray:
-    model.eval()
-    preds = np.full((days.size, n_stocks), np.nan, dtype=np.float64)
+) -> tuple[list[np.ndarray], np.ndarray]:
+    """共享单次顺序流式读取与融合前向传播，同步返回全部种子样本外预测与 signal_mask。"""
+    n_seeds = batched_model.n_seeds
+    preds_list = [np.full((days.size, n_stocks), np.nan, dtype=np.float64) for _ in range(n_seeds)]
+    sig_out = np.zeros((days.size, n_stocks), dtype=bool)
+    batched_model.eval()
+
+    mean32 = None if feat_mean is None else feat_mean.astype(np.float32, copy=False)
+    inv_std32 = (
+        None
+        if feat_std is None
+        else (1.0 / np.where(feat_std > 1e-12, feat_std, 1.0)).astype(np.float32)
+    )
+    fill32 = np.float32(non_finite_fill)
+    non_blocking = device.type == "cuda"
+
     cursor = 0
     for chunk in _iter_checked_chunks(provider, days, n_stocks, n_features):
-        b_size = chunk.day_indices.size
-        x_t = _transform_np_to_tensor(chunk.X, feat_mean, feat_std, non_finite_fill, device)
-        out_np = model(x_t).detach().cpu().numpy().astype(np.float64)
-        out_np[~chunk.signal_mask] = np.nan
-        preds[cursor : cursor + b_size] = out_np
+        b_size = int(chunk.day_indices.size)
+        sig_out[cursor : cursor + b_size] = chunk.signal_mask
+        if np.any(chunk.signal_mask):
+            d_loc, c_loc = np.nonzero(chunk.signal_mask)
+            x_clean = _clean_and_standardize_f32(
+                chunk.X[chunk.signal_mask], mean32, inv_std32, fill32
+            )
+            x_t = torch.from_numpy(x_clean).to(device, non_blocking=non_blocking)
+            out_all = (
+                batched_model(x_t, generators=None)
+                .detach()
+                .cpu()
+                .numpy()
+                .astype(np.float64, copy=False)
+            )
+            g_rows = d_loc + cursor
+            for s_idx in range(n_seeds):
+                preds_list[s_idx][g_rows, c_loc] = out_all[s_idx]
         cursor += b_size
-    return preds
+    return preds_list, sig_out
 
 
-def _train_single_mlp_seed(
+def _train_mlp_seeds_shared(
     *,
-    seed: int,
+    seeds: Sequence[int],
     hp: Mapping[str, Any],
     cfg: ResidualMLPConfig,
     provider: FeatureChunkProvider,
+    train_cache: _PreparedSplitCache,
+    val_cache: _PreparedSplitCache,
+    precomp_val: _PrecomputedValTargets,
     n_stocks: int,
     n_features: int,
     split: ModelSplit,
-    train_target_proc: np.ndarray,
-    train_loss_mask: np.ndarray,
     val_target_raw: np.ndarray,
     val_sig_mask: np.ndarray,
     feat_mean: np.ndarray | None,
     feat_std: np.ndarray | None,
     device: torch.device,
-) -> SeedRunResult:
-    _seed_everything(seed, deterministic=cfg.deterministic)
-    model = ResidualMLP(
+    predict_test: bool,
+) -> tuple[list[SeedRunResult], np.ndarray | None]:
+    """多种子融合批处理训练：共享压缩有效行缓存与双缓冲预取，同时保持每个种子的独立权重、独立 RNG、独立裁剪与独立早停。"""
+    n_seeds = len(seeds)
+    batched_model = _BatchedResidualMLP(
+        seeds=seeds,
         n_features=n_features,
         hidden_dim=int(hp["hidden_dim"]),
         n_blocks=int(hp["n_blocks"]),
         dropout=float(hp["dropout"]),
-    ).to(device)
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
+        deterministic=cfg.deterministic,
+        device=device,
+    )
+    params_list = list(batched_model.parameters())
+    optimizer = _make_adamw(
+        params_list,
         lr=float(hp["lr"]),
         weight_decay=float(hp["weight_decay"]),
+        device=device,
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(1, cfg.epochs), eta_min=float(hp["lr"]) * 0.1
     )
 
-    train_days = split.train_indices
-    train_pos_map = {int(day): idx for idx, day in enumerate(train_days.tolist())}
-    rng = np.random.default_rng(seed)
+    best_scores: list[float] = [-float("inf")] * n_seeds
+    best_epochs: list[int] = [0] * n_seeds
+    best_states: list[dict[str, torch.Tensor]] = [
+        batched_model.snapshot_seed_state_cpu(i) for i in range(n_seeds)
+    ]
+    no_improve: list[int] = [0] * n_seeds
+    early_stopped: list[bool] = [False] * n_seeds
+    histories: list[list[dict[str, float]]] = [[] for _ in range(n_seeds)]
 
-    best_score = -float("inf")
-    best_epoch = 0
-    best_state = copy.deepcopy(model.state_dict())
-    no_improve = 0
-    history: list[dict[str, float]] = []
+    total_tr_zv = [0] * n_seeds
+    total_tr_zv_y = [0] * n_seeds
+    total_tr_zv_p = [0] * n_seeds
+    total_tr_insuff = [0] * n_seeds
 
-    total_tr_zv = 0
-    total_tr_zv_y = 0
-    total_tr_zv_p = 0
-    total_tr_insuff = 0
+    n_chunks = len(train_cache.specs)
+    non_blocking = device.type == "cuda"
 
     for epoch in range(1, cfg.epochs + 1):
-        model.train()
-        ep_loss_sum = 0.0
-        ep_valid_days = 0
-        ep_zv = 0
-        ep_zv_y = 0
-        ep_zv_p = 0
-        ep_insuff = 0
+        active = [i for i in range(n_seeds) if not early_stopped[i]]
+        if not active:
+            break
 
-        # 按批随机打乱训练日块，每次仅从 provider 读取当前批，避免物化完整训练立方体。
-        order_days = train_days.copy()
-        rng.shuffle(order_days)
-        for b_start in range(0, order_days.size, cfg.batch_days):
-            batch_days = np.sort(order_days[b_start : b_start + cfg.batch_days])
-            x_parts: list[np.ndarray] = []
-            y_parts: list[np.ndarray] = []
-            m_parts: list[np.ndarray] = []
-            for chunk in _iter_checked_chunks(provider, batch_days, n_stocks, n_features):
-                rows = [train_pos_map[int(d)] for d in chunk.day_indices.tolist()]
-                x_parts.append(np.asarray(chunk.X, dtype=np.float32))
-                y_parts.append(train_target_proc[rows].astype(np.float32, copy=False))
-                m_parts.append(train_loss_mask[rows])
+        batched_model.train()
+        active_mask_t = torch.tensor(
+            [0.0 if early_stopped[i] else 1.0 for i in range(n_seeds)],
+            dtype=torch.float32,
+            device=device,
+        )
 
-            x_np = np.concatenate(x_parts, axis=0)
-            y_np = np.concatenate(y_parts, axis=0)
-            m_np = np.concatenate(m_parts, axis=0)
+        # 块序、批序与融合 Dropout RNG 仅由确定性种子与 epoch 决定（各独立种子获得独立 Bernoulli 掩码且全链路可复现）。
+        _seed_everything(int(seeds[0]) ^ (epoch * 1_000_003), deterministic=cfg.deterministic)
+        ep_rng = np.random.default_rng(epoch)
+        chunk_order = ep_rng.permutation(n_chunks).tolist() if n_chunks > 1 else [0]
 
-            x_t = _transform_np_to_tensor(x_np, feat_mean, feat_std, cfg.non_finite_fill, device)
-            y_t = torch.from_numpy(np.ascontiguousarray(y_np)).to(device)
-            m_t = torch.from_numpy(np.ascontiguousarray(m_np)).to(device)
+        ep_loss_sum_t = torch.zeros(n_seeds, dtype=torch.float64, device=device)
+        ep_valid_days_t = torch.zeros(n_seeds, dtype=torch.int64, device=device)
+        ep_zv_t = torch.zeros(n_seeds, dtype=torch.int64, device=device)
+        ep_zv_y_t = torch.zeros(n_seeds, dtype=torch.int64, device=device)
+        ep_zv_p_t = torch.zeros(n_seeds, dtype=torch.int64, device=device)
+        ep_insuff_t = torch.zeros(n_seeds, dtype=torch.int64, device=device)
+        ep_non_finite_t = torch.zeros(n_seeds, dtype=torch.bool, device=device)
 
-            optimizer.zero_grad(set_to_none=True)
-            pred_t = model(x_t)
-            loss, stats = daily_cross_sectional_ic_loss(
-                pred_t,
-                y_t,
-                m_t,
-                min_names=cfg.min_names_per_day,
-                eps=cfg.ic_eps,
+        for _, spec, x_np in train_cache.iter_chunks_prefetched(chunk_order):
+            b_chunk = spec.local_stop - spec.local_start
+            if spec.n_valid_rows == 0:
+                ep_insuff_t += b_chunk
+                continue
+
+            assert spec.y_flat is not None
+            assert spec.day_trainable is not None
+            x_c = torch.from_numpy(x_np).to(device, non_blocking=non_blocking)
+            y_c = torch.from_numpy(spec.y_flat).to(device, non_blocking=non_blocking)
+            d_ids_c = torch.from_numpy(spec.day_ids_flat).to(device, non_blocking=non_blocking)
+            offsets = spec.day_offsets
+            trainable_cpu = spec.day_trainable
+
+            # 按连续 batch_days 窗口零拷贝切片，完全避免随机索引 gather 复制。
+            batch_starts = list(range(0, b_chunk, cfg.batch_days))
+            if len(batch_starts) > 1:
+                batch_starts = [batch_starts[k] for k in ep_rng.permutation(len(batch_starts))]
+
+            for b_start in batch_starts:
+                b_stop = min(b_start + cfg.batch_days, b_chunk)
+                n_b_days = b_stop - b_start
+                o0 = int(offsets[b_start])
+                o1 = int(offsets[b_stop])
+                if o1 == o0:
+                    ep_insuff_t += n_b_days
+                    continue
+
+                x_b = x_c[o0:o1]
+                y_b = y_c[o0:o1]
+                d_b = d_ids_c[o0:o1] - b_start
+                has_valid = bool(trainable_cpu[b_start:b_stop].any())
+
+                if has_valid:
+                    optimizer.zero_grad(set_to_none=True)
+                    pred_b = batched_model(x_b, generators=None)
+                else:
+                    with torch.no_grad():
+                        pred_b = batched_model(x_b, generators=None)
+
+                loss_s, n_ok_s, n_insuff_s, n_zv_y_s, n_zv_p_s, n_zv_any_s, non_fin_s = (
+                    _packed_batched_cs_ic_loss_tensors(
+                        pred_b,
+                        y_b,
+                        d_b,
+                        n_b_days,
+                        min_names=cfg.min_names_per_day,
+                        eps=cfg.ic_eps,
+                    )
+                )
+                ep_valid_days_t += n_ok_s
+                ep_insuff_t += n_insuff_s
+                ep_zv_t += n_zv_any_s
+                ep_zv_y_t += n_zv_y_s
+                ep_zv_p_t += n_zv_p_s
+                ep_non_finite_t |= non_fin_s
+
+                if has_valid:
+                    # 仅对未早停的活跃种子反传，各独立种子梯度彼此完全解耦。
+                    total_loss = (loss_s * active_mask_t).sum()
+                    total_loss.backward()
+                    # 精确逐种子 L2 梯度范数裁剪（保持与单种子 clip_grad_norm_ 数学一致）
+                    sq_norms = torch.zeros(n_seeds, dtype=torch.float32, device=device)
+                    for param in params_list:
+                        g = param.grad
+                        if g is not None:
+                            sq_norms += g.reshape(n_seeds, -1).pow(2).sum(dim=1)
+                    scales = (float(cfg.grad_clip_norm) / (sq_norms.sqrt() + 1e-6)).clamp(max=1.0)
+                    for param in params_list:
+                        g = param.grad
+                        if g is not None:
+                            g.mul_(scales.view(n_seeds, *([1] * (g.ndim - 1))))
+                    optimizer.step()
+                    ep_loss_sum_t += loss_s.detach().to(torch.float64) * n_ok_s.to(torch.float64)
+
+        # 每 epoch 仅同步一次统计计数并共享验证集单次融合前向传播。
+        val_preds_map = _predict_batched_on_cache(batched_model, active, val_cache, device=device)
+        scheduler.step()
+
+        non_fin_cpu = ep_non_finite_t.cpu().tolist()
+        valid_cpu = ep_valid_days_t.cpu().tolist()
+        zv_cpu = ep_zv_t.cpu().tolist()
+        zv_y_cpu = ep_zv_y_t.cpu().tolist()
+        zv_p_cpu = ep_zv_p_t.cpu().tolist()
+        insuff_cpu = ep_insuff_t.cpu().tolist()
+        loss_sum_cpu = ep_loss_sum_t.cpu().tolist()
+
+        for i in active:
+            if non_fin_cpu[i]:
+                raise SolverError(f"ResidualMLP seed={seeds[i]} epoch={epoch} 出现非有限预测或损失")
+            ep_valid = int(valid_cpu[i])
+            ep_zv = int(zv_cpu[i])
+            ep_zv_y = int(zv_y_cpu[i])
+            ep_zv_p = int(zv_p_cpu[i])
+            ep_insuff = int(insuff_cpu[i])
+            ep_loss = float(loss_sum_cpu[i]) / ep_valid if ep_valid > 0 else 0.0
+
+            total_tr_zv[i] += ep_zv
+            total_tr_zv_y[i] += ep_zv_y
+            total_tr_zv_p[i] += ep_zv_p
+            total_tr_insuff[i] += ep_insuff
+
+            vm = precomp_val.evaluate(val_preds_map[i], val_target_raw, val_sig_mask)
+            if cfg.checkpoint_metric == "val_rank_ic":
+                score = vm["ic_mean"] if vm["valid_days"] > 0 else -float("inf")
+            elif cfg.checkpoint_metric == "val_pearson_ic":
+                score = vm["pearson_ic_mean"] if vm["valid_days"] > 0 else -float("inf")
+            else:
+                score = (vm["pearson_ic_mean"] - 1.0) if vm["valid_days"] > 0 else -float("inf")
+
+            histories[i].append(
+                {
+                    "epoch": float(epoch),
+                    "train_loss": ep_loss,
+                    "train_valid_days": float(ep_valid),
+                    "train_zero_variance_days": float(ep_zv),
+                    "train_insufficient_sample_days": float(ep_insuff),
+                    "val_rank_ic": vm["ic_mean"],
+                    "val_pearson_ic": vm["pearson_ic_mean"],
+                    "val_valid_days": vm["valid_days"],
+                    "val_zero_variance_days": vm["zero_variance_days"],
+                    "val_insufficient_sample_days": vm["insufficient_sample_days"],
+                }
             )
 
-            ep_zv += stats.zero_variance_days
-            ep_zv_y += stats.zero_variance_target_days
-            ep_zv_p += stats.zero_variance_pred_days
-            ep_insuff += stats.insufficient_sample_days
-            ep_valid_days += stats.valid_days
+            if score > best_scores[i]:
+                best_scores[i] = score
+                best_epochs[i] = epoch
+                best_states[i] = batched_model.snapshot_seed_state_cpu(i)
+                no_improve[i] = 0
+            else:
+                no_improve[i] += 1
+                if no_improve[i] >= cfg.patience:
+                    early_stopped[i] = True
 
-            if stats.valid_days > 0:
-                if not bool(torch.isfinite(loss).item()):
-                    raise SolverError(f"ResidualMLP seed={seed} epoch={epoch} 出现非有限损失")
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=cfg.grad_clip_norm)
-                optimizer.step()
-                ep_loss_sum += float(loss.detach().item()) * stats.valid_days
-
-        scheduler.step()
-        total_tr_zv += ep_zv
-        total_tr_zv_y += ep_zv_y
-        total_tr_zv_p += ep_zv_p
-        total_tr_insuff += ep_insuff
-
-        val_preds_ep = _predict_mlp_days(
-            model,
+    # 恢复各独立种子的最优验证检查点并一次性完成验证与样本外推理。
+    batched_model.load_seed_states(best_states)
+    final_val_map = _predict_batched_on_cache(
+        batched_model, list(range(n_seeds)), val_cache, device=device
+    )
+    test_sig_out: np.ndarray | None = None
+    if predict_test:
+        final_test_list, test_sig_out = _predict_batched_on_provider(
+            batched_model,
             provider,
-            split.val_indices,
+            split.test_indices,
             n_stocks=n_stocks,
             n_features=n_features,
             feat_mean=feat_mean,
@@ -2400,92 +3390,39 @@ def _train_single_mlp_seed(
             non_finite_fill=cfg.non_finite_fill,
             device=device,
         )
-        vm = compute_cross_sectional_metrics(
-            val_preds_ep,
+    else:
+        final_test_list = [np.empty((0, n_stocks), dtype=np.float64) for _ in range(n_seeds)]
+
+    results: list[SeedRunResult] = []
+    for i, seed in enumerate(seeds):
+        final_val_preds = final_val_map[i]
+        final_val_metrics = compute_cross_sectional_metrics(
+            final_val_preds,
             val_target_raw,
             val_sig_mask,
             min_names=cfg.min_names_per_day,
         )
-        if cfg.checkpoint_metric == "val_rank_ic":
-            score = vm["ic_mean"] if vm["valid_days"] > 0 else -float("inf")
-        elif cfg.checkpoint_metric == "val_pearson_ic":
-            score = vm["pearson_ic_mean"] if vm["valid_days"] > 0 else -float("inf")
-        else:
-            score = (vm["pearson_ic_mean"] - 1.0) if vm["valid_days"] > 0 else -float("inf")
-
-        mean_ep_loss = ep_loss_sum / ep_valid_days if ep_valid_days > 0 else 0.0
-        history.append(
-            {
-                "epoch": float(epoch),
-                "train_loss": mean_ep_loss,
-                "train_valid_days": float(ep_valid_days),
-                "train_zero_variance_days": float(ep_zv),
-                "train_insufficient_sample_days": float(ep_insuff),
-                "val_rank_ic": vm["ic_mean"],
-                "val_pearson_ic": vm["pearson_ic_mean"],
-                "val_valid_days": vm["valid_days"],
-                "val_zero_variance_days": vm["zero_variance_days"],
-                "val_insufficient_sample_days": vm["insufficient_sample_days"],
-            }
+        results.append(
+            SeedRunResult(
+                seed=int(seed),
+                best_epoch=best_epochs[i],
+                best_val_score=0.0 if not math.isfinite(best_scores[i]) else float(best_scores[i]),
+                val_predictions=final_val_preds,
+                test_predictions=final_test_list[i],
+                val_metrics=final_val_metrics,
+                test_metrics={},
+                train_zero_variance_days=total_tr_zv[i],
+                train_zero_variance_target_days=total_tr_zv_y[i],
+                train_zero_variance_pred_days=total_tr_zv_p[i],
+                train_insufficient_sample_days=total_tr_insuff[i],
+                val_zero_variance_days=int(final_val_metrics["zero_variance_days"]),
+                val_insufficient_sample_days=int(final_val_metrics["insufficient_sample_days"]),
+                test_zero_variance_days=0,
+                test_insufficient_sample_days=0,
+                history=histories[i],
+            )
         )
-
-        if score > best_score:
-            best_score = score
-            best_epoch = epoch
-            best_state = copy.deepcopy(model.state_dict())
-            no_improve = 0
-        else:
-            no_improve += 1
-            if no_improve >= cfg.patience:
-                break
-
-    model.load_state_dict(best_state)
-    final_val_preds = _predict_mlp_days(
-        model,
-        provider,
-        split.val_indices,
-        n_stocks=n_stocks,
-        n_features=n_features,
-        feat_mean=feat_mean,
-        feat_std=feat_std,
-        non_finite_fill=cfg.non_finite_fill,
-        device=device,
-    )
-    final_test_preds = _predict_mlp_days(
-        model,
-        provider,
-        split.test_indices,
-        n_stocks=n_stocks,
-        n_features=n_features,
-        feat_mean=feat_mean,
-        feat_std=feat_std,
-        non_finite_fill=cfg.non_finite_fill,
-        device=device,
-    )
-    final_val_metrics = compute_cross_sectional_metrics(
-        final_val_preds,
-        val_target_raw,
-        val_sig_mask,
-        min_names=cfg.min_names_per_day,
-    )
-    return SeedRunResult(
-        seed=seed,
-        best_epoch=best_epoch,
-        best_val_score=0.0 if not math.isfinite(best_score) else float(best_score),
-        val_predictions=final_val_preds,
-        test_predictions=final_test_preds,
-        val_metrics=final_val_metrics,
-        test_metrics={},
-        train_zero_variance_days=total_tr_zv,
-        train_zero_variance_target_days=total_tr_zv_y,
-        train_zero_variance_pred_days=total_tr_zv_p,
-        train_insufficient_sample_days=total_tr_insuff,
-        val_zero_variance_days=int(final_val_metrics["zero_variance_days"]),
-        val_insufficient_sample_days=int(final_val_metrics["insufficient_sample_days"]),
-        test_zero_variance_days=0,
-        test_insufficient_sample_days=0,
-        history=history,
-    )
+    return results, test_sig_out
 
 
 def _fuse_seed_predictions(

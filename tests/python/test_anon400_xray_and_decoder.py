@@ -852,3 +852,311 @@ def test_decoder_late_start_stock_subset_and_ts_ema_warmup_parity() -> None:
     assert rep_nc.matches[0].valid_days == len(non_contig_rows)
     assert rep_nc.matches[0].best_canon_expr == "ts_mean(c2c_ret, 20)"
     assert rep_nc.matches[0].raw_mean_corr > 0.999999
+
+
+def test_decoder_batched_spearman_parity_mixed_masks_ties_and_sparse_dense_drops() -> None:
+    """回归: 验证预排序索引批 Spearman 在多掩码、重度并列、稀疏/稠密缺失与常量行下 < 1e-12 一致。"""
+    rng = np.random.default_rng(202605)
+    n_syms = 160
+    mask_day = np.ones(n_syms, dtype=bool)
+    mask_day[:8] = False
+
+    # 16 个匿名因子: 10 个同掩码 (触发 _DayAnonRankIndex), 4 个另一掩码, 1 个常量, 1 个全 NaN
+    anon_day = np.round(rng.uniform(-3.0, 3.0, size=(16, n_syms)), 0)  # 高密度并列
+    anon_day[0, :30] = -0.0
+    anon_day[0, 30:60] = 0.0
+    anon_day[1] = rng.normal(size=n_syms)  # 无并列连续行
+    anon_day[:10, 150:] = np.nan  # 组 A: 10 因子共享相同掩码 (m=142)
+    anon_day[10:14, 8:25] = np.nan  # 组 B: 4 因子共享另一掩码
+    anon_day[14, :] = 7.0  # 常量行
+    anon_day[15, :] = np.nan  # 全空行
+
+    # 14 个候选覆盖全路径: 满匹配、稀疏缺失(d=3,7)、中稠密(d=40,70)、极稠密(k<M/4)、不足 min_names、常量、全空
+    cand_day = np.round(rng.uniform(-2.0, 2.0, size=(14, n_syms)), 0)
+    cand_day[0, 150:] = np.nan  # 与组 A 满匹配 (n_drop=0)
+    cand_day[1, 150:] = np.nan  # 同满匹配
+    cand_day[2, [10, 20, 30]] = np.nan  # 稀疏缺失 d=3
+    cand_day[3, [10, 20, 30]] = np.nan  # 同稀疏缺失组
+    cand_day[4, 15:22] = np.nan  # 稀疏缺失 d=7
+    cand_day[5, 20:60] = np.nan  # 中稠密缺失 d=40 (n_drop*8 >= M, k*4 >= M)
+    cand_day[6, 30:100] = np.nan  # 中稠密缺失 d=70
+    cand_day[7, 25:145] = np.nan  # 极稠密缺失 (k=22 < M/4, >= min_names=5)
+    cand_day[8, 12:] = np.nan  # 有效交集 < min_names
+    cand_day[9, :] = 5.0  # 常量候选
+    cand_day[10, :] = np.nan  # 全空候选
+    cand_day[11] = rng.normal(size=n_syms)  # 连续无并列
+    cand_day[12] = anon_day[0].copy()  # 完全正相关 (+1.0)
+    cand_day[13] = -anon_day[1].copy()  # 完全负相关 (-1.0)
+
+    got = cross_sectional_spearman_batch_day(anon_day, cand_day, mask_day, min_names=5)
+    assert got.shape == (16, 14)
+
+    max_err = 0.0
+    checked = 0
+    for fi in range(anon_day.shape[0]):
+        for ci in range(cand_day.shape[0]):
+            ref = daily_spearman_exact(
+                anon_day[fi : fi + 1], cand_day[ci : ci + 1], mask_day[None, :], min_names=5
+            )[0]
+            val = got[fi, ci]
+            assert math.isfinite(ref) == math.isfinite(val), (
+                f"finite mismatch at ({fi},{ci}): ref={ref}, got={val}"
+            )
+            if math.isfinite(ref):
+                max_err = max(max_err, abs(ref - val))
+                checked += 1
+    assert checked > 100
+    assert max_err < 1e-12
+
+
+def test_decoder_corr_series_stats_batch_parity() -> None:
+    """回归: 验证批量相关序列统计 `_corr_series_stats_batch` 与标量参考 < 1e-12 一致。"""
+    from factorlib.markets.stocks.anon400.decoder import (
+        _corr_series_stats,
+        _corr_series_stats_batch,
+    )
+
+    rng = np.random.default_rng(777)
+    n_t = 48
+    rho = rng.normal(0.15, 0.25, size=(12, n_t))
+    rho = np.clip(rho, -1.0, 1.0)
+    rho[0, :] = np.nan  # n=0
+    rho[1, :] = np.nan
+    rho[1, 10] = 0.42  # n=1
+    rho[2, :] = 1.0  # 常量 +1
+    rho[3, :] = -1.0  # 常量 -1
+    rho[4, :] = 0.0  # 常量 0
+    rho[5, :10] = np.nan  # 部分缺失
+    rho[6, :10] = np.nan  # 与 row 5 共享缺失掩码
+    rho[7, 5::7] = np.nan  # 离散缺失
+
+    for nw_lags in (None, 3):
+        batch = _corr_series_stats_batch(rho, n_time_blocks=4, nw_max_lags=nw_lags)
+        for pi in range(rho.shape[0]):
+            ref = _corr_series_stats(rho[pi], n_time_blocks=4, nw_max_lags=nw_lags)
+            for k in range(len(ref)):
+                r_val = float(ref[k])
+                b_val = float(batch[k][pi])
+                assert math.isfinite(r_val) == math.isfinite(b_val), (
+                    f"stat[{k}] row={pi}: ref={r_val}, batch={b_val}"
+                )
+                if math.isfinite(r_val):
+                    assert abs(r_val - b_val) < 1e-12, (
+                        f"stat[{k}] row={pi}: ref={r_val}, batch={b_val}"
+                    )
+
+
+@pytest.mark.parametrize(
+    ("weight_scheme", "standardize_cs"),
+    [("sqrt_mkt_cap", False), ("equal", True)],
+)
+def test_xray_batched_vs_single_factor_reference_mixed_masks_and_rank_deficiency(
+    weight_scheme: str,
+    standardize_cs: bool,
+) -> None:
+    """回归: 验证批量分组 XRay 与单因子参考 + Rust calc_ic/calc_spanning_test < 1e-10 一致。"""
+    import factorlib_core
+
+    rng = np.random.default_rng(202606)
+    n_f, n_t, n_n = 18, 28, 70
+    dates = _make_dates(n_t, start_year=2023)
+    symbols = _make_symbols(n_n)
+
+    s0 = rng.normal(0.0, 1.0, size=(n_t, n_n))
+    s1 = rng.normal(0.0, 1.0, size=(n_t, n_n))
+    s2 = rng.normal(0.0, 1.0, size=(n_t, n_n))
+    # 在最后 4 日注入严格共线风格列，验证批量 SVD 降级与单因子一致
+    s2[-4:, :] = 2.5 * s0[-4:, :]
+    styles = {"BETA": s0, "SIZE": s1, "MOM": s2}
+    ind_mat = np.tile((np.arange(n_n) % 4 + 1).astype(np.float64), (n_t, 1))
+    caps_mat = np.exp(rng.normal(20.0, 0.8, size=(n_t, n_n)))
+    base_mask = np.ones((n_t, n_n), dtype=bool)
+    base_mask[:, :3] = False
+
+    # 构造 18 个因子: 12 个共享同掩码, 3 个不同掩码+重度并列, 1 个常量, 1 个全 NaN, 1 个样本不足
+    cube = np.empty((n_f, n_t, n_n), dtype=np.float64)
+    for fi in range(12):
+        cube[fi] = (
+            (0.4 * (fi - 5)) * s0 - 0.3 * s1 + 0.2 * s2 + rng.normal(0.0, 0.6, size=(n_t, n_n))
+        )
+        cube[fi, :, 65:] = np.nan  # 12 因子共享同一掩码组
+    for fi in range(12, 15):
+        cube[fi] = np.round(rng.uniform(-2.0, 2.0, size=(n_t, n_n)), 0)  # 高并列
+        cube[fi, :, 3 : 3 + (fi - 10) * 4] = np.nan  # 各自不同掩码
+    cube[15, :, :] = 4.2  # 零方差常量因子
+    cube[16, :, :] = np.nan  # 全 NaN 因子
+    cube[17, :, :] = np.nan
+    cube[17, :, 5:15] = rng.normal(size=(n_t, 10))  # 有效样本 10 < min_obs=20 但 >= min_ic_names=5
+
+    labels = {
+        "y_1": rng.normal(0.0, 0.02, size=(n_t, n_n)),
+        "y_5": rng.normal(0.0, 0.04, size=(n_t, n_n)),
+        "y_idio_1": rng.normal(0.0, 0.015, size=(n_t, n_n)),
+        "y_idio_5": rng.normal(0.0, 0.03, size=(n_t, n_n)),
+    }
+    labels["y_5"][rng.random((n_t, n_n)) < 0.08] = np.nan
+    labels["y_idio_5"][rng.random((n_t, n_n)) < 0.10] = np.nan
+    benches = [rng.normal(0.0, 1.0, size=(n_t, n_n)) for _ in range(3)]
+
+    cfg = BarraXRayConfig(
+        weight_scheme=weight_scheme,  # type: ignore[arg-type]
+        min_obs=20,
+        min_ic_names=5,
+        min_valid_days=5,
+        standardize_factor_cs=standardize_cs,
+        date_chunk_size=10,
+        horizons=(1, 5),
+        max_lag=5,
+        dev_end_date=dates[18],
+        primary_horizon=5,
+    )
+    rep = run_barra_xray(
+        cube,
+        style_exposures=styles,
+        industry=ind_mat,
+        mkt_cap=caps_mat,
+        base_mask=base_mask,
+        labels=labels,
+        benchmark_factors=benches,
+        dates=dates,
+        symbols=symbols,
+        config=cfg,
+    )
+
+    # 同时验证仅实现 iter_factor_chunks（无 read_date_slice）的自定义 Anon400CubeLike 适配器一致性
+    iter_dates = tuple(dates)
+    iter_stocks = tuple(symbols)
+
+    class _IterOnlyCube:
+        @property
+        def dates(self) -> tuple[str, ...]:
+            return iter_dates
+
+        @property
+        def stocks(self) -> tuple[str, ...]:
+            return iter_stocks
+
+        @property
+        def factor_names(self) -> tuple[str, ...]:
+            return tuple(f"anon_{i:03d}" for i in range(n_f))
+
+        @property
+        def shape(self) -> tuple[int, int, int]:
+            return (n_f, n_t, n_n)
+
+        def iter_factor_chunks(self, chunk_size: int | None = None):
+            step = max(1, int(chunk_size or 6))
+            for s in range(0, n_f, step):
+                yield s, min(s + step, n_f), cube[s : min(s + step, n_f)]
+
+    rep_iter = run_barra_xray(
+        _IterOnlyCube(),
+        style_exposures=styles,
+        industry=ind_mat,
+        mkt_cap=caps_mat,
+        base_mask=base_mask,
+        labels=labels,
+        benchmark_factors=benches,
+        config=cfg,
+    )
+
+    style_cube = np.stack([s0, s1, s2], axis=-1)
+    benches_f = [np.asfortranarray(b, dtype=np.float64) for b in benches]
+    mask_f = np.asfortranarray(base_mask, dtype=bool)
+
+    for fi in range(n_f):
+        rec = rep.records[fi]
+        rec_it = rep_iter.records[fi]
+        assert rec.status == rec_it.status
+        assert rec.failure_reasons == rec_it.failure_reasons
+        assert rec.n_valid_reg_days == rec_it.n_valid_reg_days
+        assert rec.n_rank_deficient_days == rec_it.n_rank_deficient_days
+        if math.isfinite(rec.r2_full_mean):
+            assert abs(rec.r2_full_mean - rec_it.r2_full_mean) < 1e-12
+
+        # 逐日单因子参考对账
+        f_mat = cube[fi]
+        resid_mat = np.full((n_t, n_n), np.nan, dtype=np.float64)
+        betas_ref: list[np.ndarray] = []
+        r2s_ref: list[float] = []
+        r2f_ref: list[float] = []
+        n_valid_ref = 0
+        n_rdef_ref = 0
+        for t in range(n_t):
+            r = solve_barra_cross_section(
+                f_mat[t],
+                style_cube[t],
+                ind_mat[t],
+                mkt_cap_row=caps_mat[t],
+                base_mask_row=base_mask[t],
+                weight_scheme=weight_scheme,  # type: ignore[arg-type]
+                min_obs=20,
+                standardize_factor_cs=standardize_cs,
+            )
+            if r.ok:
+                n_valid_ref += 1
+                if r.rank_deficient:
+                    n_rdef_ref += 1
+                betas_ref.append(r.beta_styles)
+                r2s_ref.append(r.r2_style)
+                r2f_ref.append(r.r2_full)
+                resid_mat[t, r.valid_idx] = r.residuals
+
+        assert rec.n_valid_reg_days == n_valid_ref
+        assert rec.n_rank_deficient_days == n_rdef_ref
+        if n_valid_ref > 0:
+            beta_mean_ref = np.mean(betas_ref, axis=0)
+            for si, sn in enumerate(("BETA", "SIZE", "MOM")):
+                assert abs(rec.style_exposures[sn] - float(beta_mean_ref[si])) < 1e-10
+            assert abs(rec.r2_style_mean - float(np.mean(r2s_ref))) < 1e-10
+            assert abs(rec.r2_full_mean - float(np.mean(r2f_ref))) < 1e-10
+            assert abs(rec.r2_full_median - float(np.median(r2f_ref))) < 1e-10
+            assert rec.resid_ortho_max < 1e-10
+
+        # 对账 Rust calc_ic (主残差 IC + 滞后 k=3 IC) 与 Rust calc_spanning_test (含 n_valid_reg==0 回退)
+        ic_res_ref = np.asarray(
+            factorlib_core.calc_ic(
+                np.asfortranarray(resid_mat),
+                np.asfortranarray(labels["y_5"]),
+                mask_f,
+                min_names=5,
+                rank=True,
+                horizon=5,
+            )["daily_ic"],
+            dtype=np.float64,
+        )
+        fin_ic = ic_res_ref[np.isfinite(ic_res_ref)]
+        if fin_ic.size > 0:
+            assert abs(rec.full_resid_ic_mean - float(np.mean(fin_ic))) < 1e-10
+        else:
+            assert not math.isfinite(rec.full_resid_ic_mean)
+
+        lag3_ref = np.asarray(
+            factorlib_core.calc_ic(
+                np.asfortranarray(f_mat[: n_t - 3]),
+                np.asfortranarray(labels["y_1"][3:]),
+                np.asfortranarray(base_mask[: n_t - 3]),
+                min_names=5,
+                rank=True,
+                horizon=1,
+            )["daily_ic"],
+            dtype=np.float64,
+        )
+        fin_l3 = lag3_ref[np.isfinite(lag3_ref)]
+        if fin_l3.size > 0:
+            assert abs(rec.lag_total_ic[3] - float(np.mean(fin_l3))) < 1e-10
+        else:
+            assert not math.isfinite(rec.lag_total_ic[3])
+
+        sp_target = resid_mat if n_valid_ref > 0 else f_mat
+        sp_ref = factorlib_core.calc_spanning_test(
+            np.asfortranarray(sp_target),
+            benches_f,
+            np.asfortranarray(labels["y_idio_5"]),
+            mask_f,
+            min_names=5,
+            horizon=5,
+        )
+        assert rec.spanning_valid_days == int(sp_ref["valid_days"])
+        assert abs(rec.spanning_mean_ic - float(sp_ref["mean_ic"])) < 1e-10
+        assert abs(rec.spanning_t_stat_adj - float(sp_ref["t_stat_adj"])) < 1e-10

@@ -15,9 +15,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
+import os
 from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -26,6 +29,11 @@ import factorlib_core
 import numpy as np
 import polars as pl
 from scipy import stats
+
+try:
+    from threadpoolctl import threadpool_limits as _threadpool_limits
+except ImportError:  # pragma: no cover - optional runtime guard
+    _threadpool_limits = None
 
 from factorlib.core.errors import ConfigError, DataAlignmentError
 from factorlib.core.io import write_parquet_atomic
@@ -36,6 +44,13 @@ from factorlib.markets.stocks.ares_bridge import BARRA_STYLE_FACTORS
 WeightScheme = Literal["sqrt_mkt_cap", "equal"]
 DEFAULT_HOLDING_HORIZONS: tuple[int, ...] = (1, 2, 5, 10, 20)
 _EPS = 1e-12
+
+
+def _limit_blas_threads(limit: int = 1) -> contextlib.AbstractContextManager[Any]:
+    """在 Python 多线程池内限制底层 OpenBLAS/MKL 线程数，避免线程过订阅争用。"""
+    if _threadpool_limits is None:
+        return contextlib.nullcontext()
+    return _threadpool_limits(limits=limit)
 
 
 class Anon400CubeLike(Protocol):
@@ -124,6 +139,10 @@ class _ArrayCubeAdapter:
     @property
     def shape(self) -> tuple[int, int, int]:
         return (int(self._data.shape[0]), int(self._data.shape[1]), int(self._data.shape[2]))
+
+    def read_date_slice(self, start: int, stop: int) -> np.ndarray:
+        """返回 ``[start, stop)`` 日期区间的 ``(F, stop - start, N)`` 切片视图。"""
+        return self._data[:, start:stop, :]
 
     def iter_factor_chunks(
         self, chunk_size: int | None = 16
@@ -800,6 +819,859 @@ def solve_barra_cross_section(
     )
 
 
+# ==============================================================================
+# 向量化精确平均秩 Spearman 与掩码分组批处理核心 (供 XRay 与 Decoder 复用)
+# ==============================================================================
+
+
+def _average_rank_1d_zscore(values: np.ndarray) -> np.ndarray | None:
+    """精确平均秩（与 `scipy.stats.rankdata(method='average')` 一致）并单位化。"""
+    n = int(values.size)
+    if n < 2:
+        return None
+    order = np.argsort(values, kind="quicksort")
+    sorted_vals = values[order]
+    same = sorted_vals[1:] == sorted_vals[:-1]
+    ranks = np.empty(n, dtype=np.float64)
+    if not np.any(same):
+        ranks[order] = np.arange(1, n + 1, dtype=np.float64)
+    else:
+        idx = np.arange(n, dtype=np.int64)
+        is_start = np.ones(n, dtype=bool)
+        is_start[1:] = ~same
+        is_end = np.ones(n, dtype=bool)
+        is_end[:-1] = ~same
+        starts = np.maximum.accumulate(np.where(is_start, idx, 0))
+        ends = np.minimum.accumulate(np.where(is_end, idx, n - 1)[::-1])[::-1]
+        ranks[order] = 0.5 * (starts + ends) + 1.0
+
+    centered = ranks - 0.5 * (float(n) + 1.0)
+    norm = float(np.linalg.norm(centered))
+    if norm <= _EPS:
+        return None
+    return centered / norm
+
+
+def _average_rank_2d_zscore(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """对二维有限浮点矩阵 `(R, M)` 逐行计算精确平均秩并单位化。
+
+    Returns:
+        ``(z_mat, valid_rows)``，其中 ``z_mat`` 形状 ``(R, M)`` (float64)，
+        常量/零方差行在 ``valid_rows`` 中为 ``False`` 且对应行置零。
+    """
+    n_rows, n_cols = arr.shape
+    if n_rows == 0 or n_cols < 2:
+        return np.zeros((n_rows, n_cols), dtype=np.float64), np.zeros(n_rows, dtype=bool)
+
+    idx_dtype = np.int32 if n_cols < 2_147_483_647 else np.int64
+    order = np.argsort(arr, axis=1, kind="quicksort").astype(idx_dtype, copy=False)
+    sorted_vals = np.take_along_axis(arr, order, axis=1)
+    same = sorted_vals[:, 1:] == sorted_vals[:, :-1]
+
+    ranks = np.empty((n_rows, n_cols), dtype=np.float64)
+    if not np.any(same):
+        base = np.broadcast_to(np.arange(1, n_cols + 1, dtype=np.float64), (n_rows, n_cols))
+        np.put_along_axis(ranks, order, base, axis=1)
+        centered = ranks - 0.5 * (float(n_cols) + 1.0)
+        norm = math.sqrt(float(n_cols) * (float(n_cols) * float(n_cols) - 1.0) / 12.0)
+        if norm <= _EPS:
+            return np.zeros((n_rows, n_cols), dtype=np.float64), np.zeros(n_rows, dtype=bool)
+        return centered / norm, np.ones(n_rows, dtype=bool)
+
+    idx_grid = np.broadcast_to(np.arange(n_cols, dtype=idx_dtype), (n_rows, n_cols))
+    is_start = np.ones((n_rows, n_cols), dtype=bool)
+    is_start[:, 1:] = ~same
+    is_end = np.ones((n_rows, n_cols), dtype=bool)
+    is_end[:, :-1] = ~same
+    starts = np.maximum.accumulate(np.where(is_start, idx_grid, 0), axis=1)
+    ends = np.minimum.accumulate(np.where(is_end, idx_grid, n_cols - 1)[:, ::-1], axis=1)[:, ::-1]
+    avg_sorted = 0.5 * (starts + ends) + 1.0
+    np.put_along_axis(ranks, order, avg_sorted, axis=1)
+
+    centered = ranks - 0.5 * (float(n_cols) + 1.0)
+    norms = np.linalg.norm(centered, axis=1)
+    valid = norms > _EPS
+    z_mat = np.zeros_like(centered)
+    if np.any(valid):
+        z_mat[valid] = centered[valid] / norms[valid, None]
+    return z_mat, valid
+
+
+@dataclass(slots=True)
+class _DayAnonRankIndex:
+    """同掩码匿名因子组的单日预排序索引，支持 O(F*M) 单次 gather + 稀疏并列修正精确更新。"""
+
+    n_rows: int
+    n_cols: int
+    val_dtype: Any  # np.int16 (M <= 10900) or np.int32
+    order: np.ndarray  # (F_g, M) int32/int64
+    inv_order: np.ndarray  # (F_g, M) int32/int64
+    flat_starts: np.ndarray  # (F_g, M) into flattened (F_g, M+1)
+    flat_ends: np.ndarray  # (F_g, M) into flattened (F_g, M+1)
+    tie_r: np.ndarray  # (T_ties,) int32/int64
+    tie_c: np.ndarray  # (T_ties,) int32/int64
+    tie_flat_starts: np.ndarray  # (T_ties,)
+    tie_flat_ends: np.ndarray  # (T_ties,)
+    c_base_int: np.ndarray  # (F_g, M) exact 2*(r_base - mean_base) in val_dtype
+    z_base: np.ndarray  # (F_g, M) float64
+    valid_base: np.ndarray  # (F_g,) bool
+    rows_col: np.ndarray  # (F_g, 1) int32/int64
+    work_sorted: np.ndarray  # reusable (F_g, M) val_dtype
+    work_pad: np.ndarray  # reusable (F_g, M+1) val_dtype
+    work_g_s: np.ndarray  # reusable (F_g, M) val_dtype
+    work_c_int: np.ndarray  # reusable (F_g, M) val_dtype
+    work_c_f64: np.ndarray  # reusable (F_g, M) float64
+
+
+def _build_day_anon_rank_index(arr: np.ndarray) -> _DayAnonRankIndex:
+    """对同有效掩码的 `(F_g, M)` 矩阵构建一次排序索引与满集合标准化秩。"""
+    n_rows, n_cols = arr.shape
+    use_i32 = (n_rows * (n_cols + 1)) < 2_147_483_647
+    idx_dtype = np.int32 if use_i32 else np.int64
+    # 3*M < 32767 时所有中间整数精确落入 int16，内存带宽减半
+    val_dtype = np.int16 if n_cols <= 10_900 else np.int32
+
+    order = np.argsort(arr, axis=1, kind="quicksort").astype(idx_dtype, copy=False)
+    sv = np.take_along_axis(arr, order, axis=1)
+    same = sv[:, 1:] == sv[:, :-1]
+
+    idx_grid = np.broadcast_to(np.arange(n_cols, dtype=idx_dtype), (n_rows, n_cols))
+    inv_order = np.empty((n_rows, n_cols), dtype=idx_dtype)
+    np.put_along_axis(inv_order, order, idx_grid, axis=1)
+
+    has_any_tie = bool(np.any(same))
+    if not has_any_tie:
+        orig_starts = inv_order
+        orig_ends = inv_order
+    else:
+        is_start = np.ones((n_rows, n_cols), dtype=bool)
+        is_start[:, 1:] = ~same
+        is_end = np.ones((n_rows, n_cols), dtype=bool)
+        is_end[:, :-1] = ~same
+        starts = np.maximum.accumulate(np.where(is_start, idx_grid, 0), axis=1)
+        ends = np.minimum.accumulate(np.where(is_end, idx_grid, n_cols - 1)[:, ::-1], axis=1)[
+            :, ::-1
+        ]
+        orig_starts = np.empty((n_rows, n_cols), dtype=idx_dtype)
+        orig_ends = np.empty((n_rows, n_cols), dtype=idx_dtype)
+        np.put_along_axis(orig_starts, order, starts, axis=1)
+        np.put_along_axis(orig_ends, order, ends, axis=1)
+
+    c_base_int = (orig_starts + orig_ends + (1 - n_cols)).astype(val_dtype, copy=False)
+    c_base_f = c_base_int.astype(np.float64)
+    norms = np.sqrt(np.einsum("ij,ij->i", c_base_f, c_base_f))
+    valid_base = norms > (2.0 * _EPS)
+    z_base = np.zeros_like(c_base_f)
+    if np.any(valid_base):
+        z_base[valid_base] = c_base_f[valid_base] / norms[valid_base, None]
+
+    row_off = (np.arange(n_rows, dtype=idx_dtype) * (n_cols + 1))[:, None]
+    flat_starts = orig_starts + row_off
+    flat_ends = (orig_ends + 1) + row_off
+    rows_col = np.arange(n_rows, dtype=idx_dtype)[:, None]
+
+    if has_any_tie:
+        tie_r_raw, tie_c_raw = np.nonzero(orig_starts != orig_ends)
+        tie_r = tie_r_raw.astype(idx_dtype, copy=False)
+        tie_c = tie_c_raw.astype(idx_dtype, copy=False)
+        tie_flat_starts = flat_starts[tie_r, tie_c]
+        tie_flat_ends = flat_ends[tie_r, tie_c]
+    else:
+        empty_i = np.empty(0, dtype=idx_dtype)
+        tie_r = empty_i
+        tie_c = empty_i
+        tie_flat_starts = empty_i
+        tie_flat_ends = empty_i
+
+    return _DayAnonRankIndex(
+        n_rows=n_rows,
+        n_cols=n_cols,
+        val_dtype=val_dtype,
+        order=order,
+        inv_order=inv_order,
+        flat_starts=flat_starts,
+        flat_ends=flat_ends,
+        tie_r=tie_r,
+        tie_c=tie_c,
+        tie_flat_starts=tie_flat_starts,
+        tie_flat_ends=tie_flat_ends,
+        c_base_int=c_base_int,
+        z_base=z_base,
+        valid_base=valid_base,
+        rows_col=rows_col,
+        work_sorted=np.zeros((n_rows, n_cols), dtype=val_dtype),
+        work_pad=np.zeros((n_rows, n_cols + 1), dtype=val_dtype),
+        work_g_s=np.empty((n_rows, n_cols), dtype=val_dtype),
+        work_c_int=np.empty((n_rows, n_cols), dtype=val_dtype),
+        work_c_f64=np.empty((n_rows, n_cols), dtype=np.float64),
+    )
+
+
+def _subset_spearman_from_index(
+    idx: _DayAnonRankIndex,
+    keep_local: np.ndarray,
+    z_c_valid: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """利用预排序索引在子集 `keep_local` 上计算精确 Spearman 相关矩阵 `(n_valid_f, n_valid_c)`。
+
+    利用非并列保留元素满足 ``D_pad[e+1] == D_pad[s]``（或 ``P_pad[e+1] == P_pad[s] + 1``）
+    的性质，将全表随机 gather 由两次减半为一次，仅对稀疏并列单元做精确修正，并复用日内工作缓冲。
+    结果与重排 `scipy.stats.rankdata(method='average')` 保持机器精度一致 (`< 1e-12`)。
+    """
+    n_cols = idx.n_cols
+    k_kept = int(np.count_nonzero(keep_local))
+    n_drop = n_cols - k_kept
+    if n_drop == 0:
+        prod = np.clip(idx.z_base[idx.valid_base] @ z_c_valid.T, -1.0, 1.0)
+        return idx.valid_base, prod
+
+    val_dtype = idx.val_dtype
+    drop_idx = np.flatnonzero(~keep_local)
+    has_ties = idx.tie_r.size > 0
+
+    if n_drop * 8 < n_cols:
+        # 稀疏缺失路径：仅对 d 个缺失列落点求前缀和，并就地还原 work_sorted 为全零
+        drop_pos = idx.inv_order[:, drop_idx]
+        idx.work_sorted[idx.rows_col, drop_pos] = 1
+        np.cumsum(idx.work_sorted, axis=1, dtype=val_dtype, out=idx.work_pad[:, 1:])
+        idx.work_sorted[idx.rows_col, drop_pos] = 0
+
+        d_flat = idx.work_pad.ravel()
+        g_s = idx.work_g_s
+        np.take(d_flat, idx.flat_starts, out=g_s)
+        c_int = idx.work_c_int
+        np.subtract(idx.c_base_int, g_s, out=c_int)
+        c_int -= g_s
+        c_int += val_dtype(n_drop)
+        if has_ties:
+            c_int[idx.tie_r, idx.tie_c] -= d_flat[idx.tie_flat_ends] - d_flat[idx.tie_flat_starts]
+        c_int[:, drop_idx] = 0
+        np.copyto(idx.work_c_f64, c_int)
+        c_mat = idx.work_c_f64
+        z_c_use = np.zeros((z_c_valid.shape[0], n_cols), dtype=np.float64)
+        z_c_use[:, keep_local] = z_c_valid
+    else:
+        keep_sorted = keep_local[idx.order]
+        np.cumsum(keep_sorted, axis=1, dtype=val_dtype, out=idx.work_pad[:, 1:])
+        p_flat = idx.work_pad.ravel()
+        if k_kept * 4 >= n_cols:
+            g_s = idx.work_g_s
+            np.take(p_flat, idx.flat_starts, out=g_s)
+            c_int = idx.work_c_int
+            np.add(g_s, g_s, out=c_int)
+            c_int += val_dtype(1 - k_kept)
+            if has_ties:
+                c_int[idx.tie_r, idx.tie_c] += (
+                    p_flat[idx.tie_flat_ends] - p_flat[idx.tie_flat_starts] - val_dtype(1)
+                )
+            c_int[:, drop_idx] = 0
+            np.copyto(idx.work_c_f64, c_int)
+            c_mat = idx.work_c_f64
+            z_c_use = np.zeros((z_c_valid.shape[0], n_cols), dtype=np.float64)
+            z_c_use[:, keep_local] = z_c_valid
+        else:
+            c_sub = p_flat[idx.flat_starts[:, keep_local]]
+            c_sub += p_flat[idx.flat_ends[:, keep_local]]
+            c_sub -= val_dtype(k_kept)
+            c_mat = c_sub.astype(np.float64)
+            z_c_use = z_c_valid
+
+    norms = np.sqrt(np.einsum("ij,ij->i", c_mat, c_mat))
+    valid_f = norms > (2.0 * _EPS)
+    if not np.any(valid_f):
+        return valid_f, np.empty((0, z_c_valid.shape[0]), dtype=np.float64)
+    if bool(np.all(valid_f)):
+        prod = (c_mat @ z_c_use.T) / norms[:, None]
+    else:
+        prod = (c_mat[valid_f] @ z_c_use.T) / norms[valid_f, None]
+    return valid_f, np.clip(prod, -1.0, 1.0)
+
+
+def _cross_sectional_spearman_batch_day(
+    anon_day: np.ndarray,
+    cand_day: np.ndarray,
+    mask_day: np.ndarray,
+    *,
+    min_names: int = 5,
+) -> np.ndarray:
+    """单日批量计算 `(F, N)` 与 `(C, N)` 之间的精确共同有效样本 Spearman 矩阵 `(F, C)`。
+
+    1. 按精确有效掩码签名对 `anon_day` 分组（生产 anon400 同日通常仅 1 组）；
+    2. 在每个 `anon` 组有效集合 `a_ok` 上，按交集掩码 ``inter = a_ok & c_ok`` 聚合候选；
+    3. 当同组 `anon` 行数 > 4 且存在多组交集掩码时，仅对 `anon` 组排序一次构建
+       `_DayAnonRankIndex`，其余交集组通过 O(F*M) 前缀和精确更新平均秩并以 BLAS 矩阵乘求解；
+    4. 与 `scipy.stats.rankdata(method='average')` 逐对计算保持 `< 1e-12` 精确一致。
+    """
+    n_f = int(anon_day.shape[0])
+    n_c = int(cand_day.shape[0])
+    out = np.full((n_f, n_c), np.nan, dtype=np.float64)
+    if n_f == 0 or n_c == 0:
+        return out
+
+    m_day = np.asarray(mask_day, dtype=bool)
+    anon_fin = np.isfinite(anon_day) & m_day[None, :]
+    cand_fin = np.isfinite(cand_day) & m_day[None, :]
+
+    anon_counts = np.count_nonzero(anon_fin, axis=1)
+    cand_counts = np.count_nonzero(cand_fin, axis=1)
+    valid_c_global = np.flatnonzero(cand_counts >= min_names)
+    if valid_c_global.size == 0:
+        return out
+
+    anon_groups: dict[bytes, tuple[np.ndarray, list[int]]] = {}
+    for fi in np.flatnonzero(anon_counts >= min_names).tolist():
+        ok = anon_fin[fi]
+        sig = np.packbits(ok).tobytes()
+        entry = anon_groups.get(sig)
+        if entry is None:
+            anon_groups[sig] = (ok, [fi])
+        else:
+            entry[1].append(fi)
+
+    if not anon_groups:
+        return out
+
+    cand_fin_valid = cand_fin[valid_c_global]
+
+    for a_ok, f_indices in anon_groups.values():
+        a_idx = np.flatnonzero(a_ok)
+        m_a = int(a_idx.size)
+        if m_a < min_names:
+            continue
+
+        # 按与当前 a_ok 的精确交集掩码对候选分组，合并仅在 a_ok 外部差异的候选
+        inter_local_mat = cand_fin_valid[:, a_idx]  # (n_vc_global, m_a)
+        inter_counts = np.count_nonzero(inter_local_mat, axis=1)
+        inter_groups: dict[bytes, tuple[np.ndarray, list[int]]] = {}
+        full_sig = np.packbits(np.ones(m_a, dtype=bool)).tobytes()
+
+        for pos in np.flatnonzero(inter_counts >= min_names).tolist():
+            ci = int(valid_c_global[pos])
+            keep_loc = inter_local_mat[pos]
+            sig = full_sig if int(inter_counts[pos]) == m_a else np.packbits(keep_loc).tobytes()
+            entry = inter_groups.get(sig)
+            if entry is None:
+                inter_groups[sig] = (keep_loc, [ci])
+            else:
+                entry[1].append(ci)
+
+        if not inter_groups:
+            continue
+
+        f_arr_idx = np.asarray(f_indices, dtype=np.intp)
+        use_rank_index = len(f_indices) > 4 and (
+            len(inter_groups) > 1 or full_sig not in inter_groups
+        )
+        rank_index = (
+            _build_day_anon_rank_index(np.asarray(anon_day[f_arr_idx][:, a_idx], dtype=np.float64))
+            if use_rank_index
+            else None
+        )
+
+        for sig, (keep_loc, c_indices) in inter_groups.items():
+            c_arr_idx = np.asarray(c_indices, dtype=np.intp)
+            sub_cols = a_idx if sig == full_sig else a_idx[keep_loc]
+            z_c, valid_c = _average_rank_2d_zscore(
+                np.asarray(cand_day[c_arr_idx][:, sub_cols], dtype=np.float64)
+            )
+            if not np.any(valid_c):
+                continue
+            v_c_idx = c_arr_idx[valid_c]
+            z_c_v = z_c[valid_c]
+
+            if rank_index is not None:
+                valid_f, prod = _subset_spearman_from_index(rank_index, keep_loc, z_c_v)
+                if np.any(valid_f):
+                    out[np.ix_(f_arr_idx[valid_f], v_c_idx)] = prod
+            else:
+                z_a, valid_a = _average_rank_2d_zscore(
+                    np.asarray(anon_day[f_arr_idx][:, sub_cols], dtype=np.float64)
+                )
+                if np.any(valid_a):
+                    prod = np.clip(z_a[valid_a] @ z_c_v.T, -1.0, 1.0)
+                    out[np.ix_(f_arr_idx[valid_a], v_c_idx)] = prod
+
+    return out
+
+
+# ==============================================================================
+# 批量单日 Barra Constrained WLS 与 Spanning 求解器
+# ==============================================================================
+
+
+def _weighted_r2_batch(Y: np.ndarray, resid: np.ndarray, w: np.ndarray) -> np.ndarray:
+    """对 `(m, B)` 矩阵向量化计算加权 R²。"""
+    n_b = int(Y.shape[1])
+    w_sum = float(np.sum(w))
+    if w_sum <= _EPS:
+        return np.full(n_b, np.nan, dtype=np.float64)
+    y_bar = (w @ Y) / w_sum  # (B,)
+    tss = w @ ((Y - y_bar[None, :]) ** 2)
+    rss = w @ (resid**2)
+    safe_tss = np.where(tss > _EPS, tss, 1.0)
+    val = np.where(tss > _EPS, 1.0 - rss / safe_tss, np.nan)
+    val = np.where((val >= -1e-9) & (val < 0.0), 0.0, val)
+    return np.where((val > 1.0) & (val <= 1.0 + 1e-9), 1.0, val)
+
+
+def _max_weighted_ortho_batch(X: np.ndarray, resid: np.ndarray, w: np.ndarray) -> np.ndarray:
+    """对 `(m, B)` 残差矩阵向量化计算对设计矩阵 `X` 的最大加权正交误差。"""
+    n_b = int(resid.shape[1])
+    if X.shape[1] == 0:
+        return np.zeros(n_b, dtype=np.float64)
+    sqrt_w = np.sqrt(w)
+    r_w = resid * sqrt_w[:, None]
+    r_norms = np.linalg.norm(r_w, axis=0)
+    x_w = X * sqrt_w[:, None]
+    col_norms = np.linalg.norm(x_w, axis=0)
+    valid = col_norms > _EPS
+    if not np.any(valid):
+        return np.zeros(n_b, dtype=np.float64)
+    dots = np.abs(x_w[:, valid].T @ r_w)  # (p_valid, B)
+    safe_r = np.where(r_norms > _EPS, r_norms, 1.0)
+    ratios = dots / (col_norms[valid, None] * safe_r[None, :])
+    return np.where(r_norms > _EPS, np.max(ratios, axis=0), 0.0)
+
+
+def _solve_weighted_design_batch(
+    X_w: np.ndarray,
+    Y_w: np.ndarray,
+    *,
+    ridge_eps: float,
+    cond_threshold: float,
+) -> tuple[np.ndarray, int, bool, bool]:
+    """对共享设计矩阵 `X_w (m, p)` 与多因子右端项 `Y_w (m, B)` 执行单次分解批量求解。"""
+    n_free = int(X_w.shape[1])
+    n_b = int(Y_w.shape[1])
+    if n_free == 0:
+        return np.empty((0, n_b), dtype=np.float64), 0, False, False
+
+    s_vals = np.linalg.svd(X_w, compute_uv=False)
+    s_max = float(s_vals[0]) if s_vals.size > 0 else 0.0
+    tol = max(X_w.shape) * np.finfo(np.float64).eps * s_max
+    eff_rank = int(np.sum(s_vals > tol))
+    rank_def = eff_rank < n_free
+    if s_max <= _EPS:
+        return np.zeros((n_free, n_b), dtype=np.float64), 0, True, True
+
+    s_min = float(s_vals[-1]) if s_vals.size > 0 else 0.0
+    cond = (s_max / s_min) if s_min > _EPS else math.inf
+    ill_cond = rank_def or (not math.isfinite(cond)) or (cond > cond_threshold)
+
+    if ill_cond and ridge_eps <= 0.0:
+        theta, *_ = np.linalg.lstsq(X_w, Y_w, rcond=1e-10)
+        return np.asarray(theta, dtype=np.float64), eff_rank, rank_def, True
+
+    gram = X_w.T @ X_w
+    if ridge_eps > 0.0:
+        gram = gram + np.eye(n_free, dtype=np.float64) * float(ridge_eps)
+    rhs = X_w.T @ Y_w
+    try:
+        theta = np.linalg.solve(gram, rhs)
+        return np.asarray(theta, dtype=np.float64), eff_rank, rank_def, False
+    except np.linalg.LinAlgError:
+        theta, *_ = np.linalg.lstsq(X_w, Y_w, rcond=1e-10)
+        return np.asarray(theta, dtype=np.float64), eff_rank, True, True
+
+
+@dataclass(slots=True)
+class _BarraBatchDayResult:
+    """单日多因子批量 Barra Constrained WLS 回归结果。"""
+
+    ok: np.ndarray  # (F_b,) bool
+    rank_deficient: np.ndarray  # (F_b,) bool
+    n_obs: np.ndarray  # (F_b,) int64
+    beta_styles: np.ndarray  # (F_b, K_s) float64
+    r2_style: np.ndarray  # (F_b,) float64
+    r2_full: np.ndarray  # (F_b,) float64
+    ortho_country: np.ndarray  # (F_b,) float64
+    ortho_style: np.ndarray  # (F_b,) float64
+    ortho_industry: np.ndarray  # (F_b,) float64
+    ortho_max: np.ndarray  # (F_b,) float64
+    residuals: np.ndarray  # (F_b, N) float64, invalid positions NaN
+    failure_reasons: list[str | None]
+
+
+def _solve_barra_cross_section_batch_day(
+    factor_day: np.ndarray,
+    style_row: np.ndarray,
+    industry_row: np.ndarray,
+    *,
+    mkt_cap_row: np.ndarray | None,
+    base_mask_row: np.ndarray,
+    weight_scheme: WeightScheme,
+    min_obs: int,
+    ridge_eps: float,
+    cond_threshold: float,
+    standardize_factor_cs: bool,
+) -> _BarraBatchDayResult:
+    """单日对 `(F_b, N)` 因子矩阵按精确有效掩码分组执行批量 Barra Constrained WLS。"""
+    n_f, n_n = factor_day.shape
+    k_styles = int(style_row.shape[1])
+    is_dummies = industry_row.ndim == 2
+
+    ok_out = np.zeros(n_f, dtype=bool)
+    rdef_out = np.zeros(n_f, dtype=bool)
+    n_obs_out = np.zeros(n_f, dtype=np.int64)
+    beta_out = np.full((n_f, k_styles), np.nan, dtype=np.float64)
+    r2_s_out = np.full(n_f, np.nan, dtype=np.float64)
+    r2_f_out = np.full(n_f, np.nan, dtype=np.float64)
+    oc_out = np.full(n_f, np.nan, dtype=np.float64)
+    os_out = np.full(n_f, np.nan, dtype=np.float64)
+    oi_out = np.full(n_f, np.nan, dtype=np.float64)
+    om_out = np.full(n_f, np.nan, dtype=np.float64)
+    resid_out = np.full((n_f, n_n), np.nan, dtype=np.float64)
+    reasons: list[str | None] = [None] * n_f
+
+    f_fin = np.isfinite(factor_day)
+    has_any_fin = np.any(f_fin, axis=1)
+    for fi in np.flatnonzero(~has_any_fin).tolist():
+        reasons[fi] = "all_nan_factor"
+
+    if not np.any(has_any_fin):
+        return _BarraBatchDayResult(
+            ok=ok_out,
+            rank_deficient=rdef_out,
+            n_obs=n_obs_out,
+            beta_styles=beta_out,
+            r2_style=r2_s_out,
+            r2_full=r2_f_out,
+            ortho_country=oc_out,
+            ortho_style=os_out,
+            ortho_industry=oi_out,
+            ortho_max=om_out,
+            residuals=resid_out,
+            failure_reasons=reasons,
+        )
+
+    if weight_scheme == "sqrt_mkt_cap":
+        if mkt_cap_row is None:
+            for fi in np.flatnonzero(has_any_fin).tolist():
+                reasons[fi] = "no_valid_weights"
+            return _BarraBatchDayResult(
+                ok=ok_out,
+                rank_deficient=rdef_out,
+                n_obs=n_obs_out,
+                beta_styles=beta_out,
+                r2_style=r2_s_out,
+                r2_full=r2_f_out,
+                ortho_country=oc_out,
+                ortho_style=os_out,
+                ortho_industry=oi_out,
+                ortho_max=om_out,
+                residuals=resid_out,
+                failure_reasons=reasons,
+            )
+        cap_arr = np.asarray(mkt_cap_row, dtype=np.float64)
+        cap_ok = np.isfinite(cap_arr) & (cap_arr > 0.0)
+    else:
+        cap_arr = np.ones(n_n, dtype=np.float64)
+        cap_ok = np.ones(n_n, dtype=bool)
+
+    base_ok = np.all(np.isfinite(style_row), axis=1) & np.asarray(base_mask_row, dtype=bool)
+    if is_dummies:
+        base_ok &= np.all(np.isfinite(industry_row), axis=1)
+    else:
+        base_ok &= np.isfinite(industry_row)
+    base_ok &= cap_ok
+
+    # 按有效样本掩码签名对所有有值因子分组
+    mask_groups: dict[bytes, tuple[np.ndarray, list[int]]] = {}
+    for fi in np.flatnonzero(has_any_fin).tolist():
+        ok_f = f_fin[fi] & base_ok
+        sig = np.packbits(ok_f).tobytes()
+        entry = mask_groups.get(sig)
+        if entry is None:
+            mask_groups[sig] = (ok_f, [fi])
+        else:
+            entry[1].append(fi)
+
+    for ok_mask, f_indices in mask_groups.values():
+        valid_idx = np.flatnonzero(ok_mask)
+        m = int(valid_idx.size)
+        if m == 0:
+            for fi in f_indices:
+                reasons[fi] = "no_valid_styles"
+            continue
+        if m < min_obs:
+            for fi in f_indices:
+                n_obs_out[fi] = m
+                reasons[fi] = "insufficient_obs"
+            continue
+
+        caps = cap_arr[valid_idx]
+        w = np.sqrt(caps) if weight_scheme == "sqrt_mkt_cap" else np.ones(m, dtype=np.float64)
+        w_mean = float(np.mean(w))
+        if w_mean <= _EPS:
+            for fi in f_indices:
+                n_obs_out[fi] = m
+                reasons[fi] = "no_valid_weights"
+            continue
+        w = w / w_mean
+        sqrt_w = np.sqrt(w)
+
+        f_idx_arr = np.asarray(f_indices, dtype=np.intp)
+        y_raw = np.asarray(factor_day[f_idx_arr][:, valid_idx].T, dtype=np.float64)  # (m, B)
+        stds = np.std(y_raw, axis=0)
+        non_const = stds > _EPS
+        for pos in np.flatnonzero(~non_const).tolist():
+            fi = f_indices[pos]
+            n_obs_out[fi] = m
+            reasons[fi] = "zero_variance_factor"
+        if not np.any(non_const):
+            continue
+
+        active_f = f_idx_arr[non_const]
+        y_mat = y_raw[:, non_const]
+
+        if standardize_factor_cs:
+            w_sum = float(np.sum(w))
+            y_mean = (w @ y_mat) / w_sum
+            y_cent = y_mat - y_mean[None, :]
+            y_var = (w @ (y_cent**2)) / w_sum
+            var_ok = y_var > _EPS
+            for pos in np.flatnonzero(~var_ok).tolist():
+                fi = int(active_f[pos])
+                n_obs_out[fi] = m
+                reasons[fi] = "zero_variance_factor"
+            if not np.any(var_ok):
+                continue
+            active_f = active_f[var_ok]
+            y_mat = y_cent[:, var_ok] / np.sqrt(y_var[var_ok])[None, :]
+
+        S = np.asarray(style_row[valid_idx, :], dtype=np.float64)
+        ind_sub = industry_row[valid_idx, :] if is_dummies else industry_row[valid_idx]
+        D_raw, _n_empty, _n_dup, _ind_map = _extract_industry_dummies_for_day(
+            ind_sub, is_dummies=is_dummies
+        )
+
+        ones = np.ones((m, 1), dtype=np.float64)
+        X_style = np.hstack([S, ones])
+        y_w = y_mat * sqrt_w[:, None]
+
+        theta_s, _rank_s, rdef_s, _svd_s = _solve_weighted_design_batch(
+            X_style * sqrt_w[:, None],
+            y_w,
+            ridge_eps=ridge_eps,
+            cond_threshold=cond_threshold,
+        )
+        resid_style = y_mat - X_style @ theta_s
+        r2_style_vec = _weighted_r2_batch(y_mat, resid_style, w)
+
+        n_active_raw = int(D_raw.shape[1])
+        if n_active_raw > 0:
+            ind_weights = (
+                np.maximum(np.sum(np.abs(D_raw) * caps[:, None], axis=0), 0.0)
+                if weight_scheme == "sqrt_mkt_cap"
+                else np.maximum(np.sum(np.abs(D_raw), axis=0), 0.0)
+            )
+            row_sum_err = float(np.max(np.abs(np.sum(D_raw, axis=1) - 1.0)))
+            if n_active_raw >= 2 and row_sum_err < 1e-9:
+                ref_pos = int(np.argmax(ind_weights))
+                other_idx = [j for j in range(n_active_raw) if j != ref_pos]
+                n_free = k_styles + 1 + len(other_idx)
+                R = np.zeros((k_styles + 1 + n_active_raw, n_free), dtype=np.float64)
+                R[: k_styles + 1, : k_styles + 1] = np.eye(k_styles + 1, dtype=np.float64)
+                ref_w = float(ind_weights[ref_pos])
+                for j_col, ind_j in enumerate(other_idx):
+                    col = k_styles + 1 + j_col
+                    R[k_styles + 1 + ind_j, col] = 1.0
+                    R[k_styles + 1 + ref_pos, col] = -float(ind_weights[ind_j]) / max(ref_w, _EPS)
+            elif n_active_raw == 1 and row_sum_err < 1e-9:
+                n_free = k_styles + 1
+                R = np.zeros((k_styles + 1 + 1, n_free), dtype=np.float64)
+                R[: k_styles + 1, : k_styles + 1] = np.eye(k_styles + 1, dtype=np.float64)
+            else:
+                n_free = k_styles + 1 + n_active_raw
+                R = np.eye(n_free, dtype=np.float64)
+
+            X_full = np.hstack([S, ones, D_raw])
+            XR = X_full @ R
+            theta_f, _eff_rank, rank_def, _used_svd = _solve_weighted_design_batch(
+                XR * sqrt_w[:, None],
+                y_w,
+                ridge_eps=ridge_eps,
+                cond_threshold=cond_threshold,
+            )
+            beta_all = R @ theta_f  # (p_full, B_act)
+            beta_styles_mat = beta_all[:k_styles, :].T  # (B_act, K_s)
+            resid_full = y_mat - X_full @ beta_all  # (m, B_act)
+            ortho_ind_vec = _max_weighted_ortho_batch(D_raw, resid_full, w)
+        else:
+            beta_styles_mat = theta_s[:k_styles, :].T
+            resid_full = resid_style
+            ortho_ind_vec = np.zeros(active_f.size, dtype=np.float64)
+            rank_def = rdef_s
+
+        r2_full_vec = _weighted_r2_batch(y_mat, resid_full, w)
+        ortho_c_vec = _max_weighted_ortho_batch(ones, resid_full, w)
+        ortho_s_vec = _max_weighted_ortho_batch(S, resid_full, w)
+        ortho_m_vec = np.maximum(np.maximum(ortho_c_vec, ortho_s_vec), ortho_ind_vec)
+
+        ok_out[active_f] = True
+        rdef_out[active_f] = rank_def
+        n_obs_out[active_f] = m
+        beta_out[active_f, :] = beta_styles_mat
+        r2_s_out[active_f] = r2_style_vec
+        r2_f_out[active_f] = r2_full_vec
+        oc_out[active_f] = ortho_c_vec
+        os_out[active_f] = ortho_s_vec
+        oi_out[active_f] = ortho_ind_vec
+        om_out[active_f] = ortho_m_vec
+        resid_out[np.ix_(active_f, valid_idx)] = resid_full.T
+        if rank_def:
+            for fi in active_f.tolist():
+                reasons[fi] = "rank_deficient"
+
+    return _BarraBatchDayResult(
+        ok=ok_out,
+        rank_deficient=rdef_out,
+        n_obs=n_obs_out,
+        beta_styles=beta_out,
+        r2_style=r2_s_out,
+        r2_full=r2_f_out,
+        ortho_country=oc_out,
+        ortho_style=os_out,
+        ortho_industry=oi_out,
+        ortho_max=om_out,
+        residuals=resid_out,
+        failure_reasons=reasons,
+    )
+
+
+def _build_mgs2_orthonormal_basis(bench_sub: np.ndarray) -> np.ndarray:
+    """与 Rust `calc_daily_spanning_ic` 严格等价的二次修正 Gram-Schmidt (MGS2) 标准正交基。
+
+    Args:
+        bench_sub: 形状 ``(m, K_b)`` 的有限基准因子切片。
+
+    Returns:
+        形状 ``(m, r)`` 的标准正交基矩阵 ``Q``，首列为截距 ``1 / sqrt(m)``。
+    """
+    m, k_b = bench_sub.shape
+    mf = float(m)
+    inv_sqrt_m = 1.0 / math.sqrt(mf)
+    basis: list[np.ndarray] = [np.full(m, inv_sqrt_m, dtype=np.float64)]
+    col_tol = 1e-10 * math.sqrt(mf)
+
+    for j in range(k_b):
+        col = bench_sub[:, j].astype(np.float64, copy=True)
+        mean_c = float(np.mean(col))
+        col -= mean_c
+        std_c = float(math.sqrt(float(np.dot(col, col)) / mf))
+        if not math.isfinite(std_c) or std_c <= 1e-12:
+            continue
+        col /= std_c
+
+        for _ in range(2):
+            for q in basis:
+                col -= float(np.dot(col, q)) * q
+
+        norm = float(np.linalg.norm(col))
+        if not math.isfinite(norm) or norm <= col_tol:
+            continue
+        col /= norm
+        basis.append(col)
+
+    return np.column_stack(basis)
+
+
+def _calc_spanning_batch_day(
+    target_day: np.ndarray,
+    bench_day: np.ndarray,
+    label_row: np.ndarray,
+    mask_row: np.ndarray,
+    *,
+    min_names: int,
+) -> np.ndarray:
+    """单日批量计算 `(F_b, N)` 对 `bench_day (K_b, N)` 的 MGS2 Spanning 残差 RankIC。"""
+    n_f = int(target_day.shape[0])
+    n_b = int(bench_day.shape[0])
+    out = np.full(n_f, np.nan, dtype=np.float64)
+    if n_f == 0:
+        return out
+
+    req_min = max(int(min_names), 2, n_b + 2)
+    base_ok = np.asarray(mask_row, dtype=bool) & np.isfinite(label_row)
+    if n_b > 0:
+        base_ok &= np.all(np.isfinite(bench_day), axis=0)
+    if int(np.count_nonzero(base_ok)) < req_min:
+        return out
+
+    t_fin = np.isfinite(target_day)
+    groups: dict[bytes, tuple[np.ndarray, list[int]]] = {}
+    for fi in range(n_f):
+        ok_f = t_fin[fi] & base_ok
+        if int(np.count_nonzero(ok_f)) < req_min:
+            continue
+        sig = np.packbits(ok_f).tobytes()
+        entry = groups.get(sig)
+        if entry is None:
+            groups[sig] = (ok_f, [fi])
+        else:
+            entry[1].append(fi)
+
+    for ok_mask, f_indices in groups.values():
+        valid_idx = np.flatnonzero(ok_mask)
+        m = int(valid_idx.size)
+        if m < req_min:
+            continue
+
+        f_arr_idx = np.asarray(f_indices, dtype=np.intp)
+        y_mat = np.asarray(target_day[f_arr_idx][:, valid_idx].T, dtype=np.float64)  # (m, B)
+        orig_var = np.var(y_mat, axis=0)
+        v0 = np.isfinite(orig_var) & (orig_var > 1e-24)
+        if not np.any(v0):
+            continue
+
+        active_f = f_arr_idx[v0]
+        y_act = y_mat[:, v0]
+        orig_var_act = orig_var[v0]
+
+        if n_b > 0:
+            q_mat = _build_mgs2_orthonormal_basis(bench_day[:, valid_idx].T)
+            resid = y_act - q_mat @ (q_mat.T @ y_act)
+        else:
+            resid = y_act
+
+        r_var = np.var(resid, axis=0)
+        v1 = np.isfinite(r_var) & (r_var > 1e-24) & (r_var > 1e-18 * orig_var_act)
+        if not np.any(v1):
+            continue
+
+        z_l, valid_l = _average_rank_2d_zscore(
+            np.asarray(label_row[valid_idx], dtype=np.float64)[None, :]
+        )
+        if not bool(valid_l[0]):
+            continue
+
+        final_f = active_f[v1]
+        z_r, valid_r = _average_rank_2d_zscore(resid[:, v1].T)
+        if np.any(valid_r):
+            corr = np.clip(z_r[valid_r] @ z_l[0], -1.0, 1.0)
+            out[final_f[valid_r]] = corr
+
+    return out
+
+
+def _summarize_spanning_series(
+    daily_ic: np.ndarray, *, horizon: int
+) -> tuple[int, float, float, float, float]:
+    """与 Rust `calc_spanning_metrics` 严格一致的汇总统计。"""
+    valid = daily_ic[np.isfinite(daily_ic)]
+    valid_days = int(valid.size)
+    if valid_days == 0:
+        return 0, 0.0, 0.0, 0.0, 0.0
+    mean_ic = float(np.mean(valid))
+    std_ic = float(np.std(valid, ddof=1)) if valid_days > 1 else 0.0
+    icir = (mean_ic / std_ic) if std_ic > 1e-12 else 0.0
+    h = float(max(1, int(horizon)))
+    eff_n = float(valid_days) / h
+    t_stat = (icir * math.sqrt(float(valid_days))) if (std_ic > 1e-12 and valid_days > 1) else 0.0
+    t_stat_adj = (icir * math.sqrt(eff_n)) if (std_ic > 1e-12 and valid_days > 1) else 0.0
+    return valid_days, mean_ic, icir, t_stat, t_stat_adj
+
+
 def _newey_west_t_stat(series: np.ndarray, *, max_lags: int | None = None) -> float:
     """计算时间序列均值的 Newey-West 自相关稳健 t 统计量。"""
     clean = np.asarray(series, dtype=np.float64)
@@ -1154,99 +2026,380 @@ def run_barra_xray(
 
     all_names = list(cube_if.factor_names)
     k_styles = len(s_names)
-    records: list[FactorXRayRecord] = []
+    pool_total = int(np.sum(mask_arr))
 
-    for raw_chunk in cube_if.iter_factor_chunks(cfg.factor_chunk_size):
-        f_start, f_end, f_chunk = _unpack_factor_chunk(raw_chunk)
-        chunk_arr = np.asarray(f_chunk, dtype=np.float64)
+    # 规划单日原始因子与残差因子的去重标签集合，避免对同一标签重复计算 Spearman RankIC
+    raw_lbl_names: list[str] = []
+    for h in cfg.horizons:
+        for key in (f"y_{h}", f"y_idio_{h}"):
+            if key in label_map and key not in raw_lbl_names:
+                raw_lbl_names.append(key)
+    for key in (primary_total_lbl, sign_lbl, "y_1", "y_idio_1"):
+        if key is not None and key in label_map and key not in raw_lbl_names:
+            raw_lbl_names.append(key)
+    raw_lbl_to_pos = {name: i for i, name in enumerate(raw_lbl_names)}
+
+    res_lbl_names: list[str] = []
+    for key in (primary_total_lbl, primary_idio_lbl, sign_lbl):
+        if key is not None and key in label_map and key not in res_lbl_names:
+            res_lbl_names.append(key)
+    res_lbl_to_pos = {name: i for i, name in enumerate(res_lbl_names)}
+
+    has_y1 = "y_1" in label_map
+    has_y1_idio = "y_idio_1" in label_map
+    y1_mat = label_map.get("y_1")
+    y1_idio_mat = label_map.get("y_idio_1")
+    do_spanning = span_lbl is not None and bool(bench_list)
+    span_lbl_mat = label_map[span_lbl] if (do_spanning and span_lbl is not None) else None
+
+    # 为每个因子块创建流式累加器（总内存 ~110 MB @ 400f x 1943d，永不缓存全历史残差立方体）
+    def _process_factor_slice(
+        f_start: int,
+        f_end: int,
+        read_chunk_fn: Any,
+        date_step: int,
+    ) -> list[FactorXRayRecord]:
         c_count = int(f_end - f_start)
+        n_raw_lbls = len(raw_lbl_names)
+        n_res_lbls = len(res_lbl_names)
+        n_lags = cfg.max_lag + 1
+
+        beta_sum = np.zeros((c_count, k_styles), dtype=np.float64)
+        beta_cnt = np.zeros((c_count, k_styles), dtype=np.int64)
+        r2_styles_all = np.full((c_count, n_t), np.nan, dtype=np.float64)
+        r2_fulls_all = np.full((c_count, n_t), np.nan, dtype=np.float64)
+        ortho_c_max = np.full(c_count, -math.inf, dtype=np.float64)
+        ortho_s_max = np.full(c_count, -math.inf, dtype=np.float64)
+        ortho_i_max = np.full(c_count, -math.inf, dtype=np.float64)
+        ortho_m_max = np.full(c_count, -math.inf, dtype=np.float64)
+
+        valid_samples_total = np.zeros(c_count, dtype=np.int64)
+        n_valid_reg_arr = np.zeros(c_count, dtype=np.int64)
+        n_all_nan_arr = np.zeros(c_count, dtype=np.int64)
+        n_zero_var_arr = np.zeros(c_count, dtype=np.int64)
+        n_insuff_arr = np.zeros(c_count, dtype=np.int64)
+        n_rank_def_arr = np.zeros(c_count, dtype=np.int64)
+        reason_sets: list[set[str]] = [set() for _ in range(c_count)]
+
+        raw_ic_all = (
+            np.full((c_count, n_raw_lbls, n_t), np.nan, dtype=np.float64)
+            if n_raw_lbls > 0
+            else None
+        )
+        res_ic_all = (
+            np.full((c_count, n_res_lbls, n_t), np.nan, dtype=np.float64)
+            if n_res_lbls > 0
+            else None
+        )
+        lag_tot_sum = np.zeros((c_count, n_lags), dtype=np.float64)
+        lag_tot_cnt = np.zeros((c_count, n_lags), dtype=np.int64)
+        lag_idio_sum = np.zeros((c_count, n_lags), dtype=np.float64)
+        lag_idio_cnt = np.zeros((c_count, n_lags), dtype=np.int64)
+        span_daily_all = np.full((c_count, n_t), np.nan, dtype=np.float64) if do_spanning else None
+
+        max_workers = max(1, min(16, os.cpu_count() or 1))
+
+        def _compute_single_day(
+            t: int, f_day_raw: np.ndarray
+        ) -> tuple[
+            int,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            list[str | None],
+            np.ndarray | None,
+            list[int],
+            list[int],
+            np.ndarray | None,
+            np.ndarray | None,
+        ]:
+            f_day = np.asarray(f_day_raw, dtype=np.float64)
+            cap_row = cap_arr[t] if cap_arr is not None else None
+            wls = _solve_barra_cross_section_batch_day(
+                f_day,
+                style_cube[t],
+                ind_arr[t],
+                mkt_cap_row=cap_row,
+                base_mask_row=mask_arr[t],
+                weight_scheme=cfg.weight_scheme,
+                min_obs=cfg.min_obs,
+                ridge_eps=cfg.ridge_eps,
+                cond_threshold=cfg.cond_threshold,
+                standardize_factor_cs=cfg.standardize_factor_cs,
+            )
+
+            # 1) 原始因子单日全量目标 Spearman（持有期标签 + 滞后谱 k>=1）
+            raw_target_rows: list[np.ndarray] = [label_map[name][t] for name in raw_lbl_names]
+            lag_tot_ks: list[int] = []
+            lag_idio_ks: list[int] = []
+            if y1_mat is not None:
+                for k in range(1, cfg.max_lag + 1):
+                    if t + k < n_t:
+                        raw_target_rows.append(y1_mat[t + k])
+                        lag_tot_ks.append(k)
+            if y1_idio_mat is not None:
+                for k in range(1, cfg.max_lag + 1):
+                    if t + k < n_t:
+                        raw_target_rows.append(y1_idio_mat[t + k])
+                        lag_idio_ks.append(k)
+
+            raw_ic_day: np.ndarray | None = None
+            if raw_target_rows:
+                raw_ic_day = _cross_sectional_spearman_batch_day(
+                    f_day,
+                    np.vstack(raw_target_rows),
+                    mask_arr[t],
+                    min_names=cfg.min_ic_names,
+                )
+
+            # 2) 残差因子单日 Spearman（主总收益 / 主特质收益 / 方向冻结标签）
+            res_ic_day: np.ndarray | None = None
+            if n_res_lbls > 0:
+                res_target_mat = np.vstack([label_map[name][t] for name in res_lbl_names])
+                res_ic_day = _cross_sectional_spearman_batch_day(
+                    wls.residuals,
+                    res_target_mat,
+                    mask_arr[t],
+                    min_names=cfg.min_ic_names,
+                )
+
+            # 3) Spanning 增量检验（批量 MGS2 正交基复用）
+            span_day: np.ndarray | None = None
+            if do_spanning and span_lbl_mat is not None:
+                bench_day = np.vstack([b[t] for b in bench_list])
+                span_day = _calc_spanning_batch_day(
+                    wls.residuals,
+                    bench_day,
+                    span_lbl_mat[t],
+                    mask_arr[t],
+                    min_names=cfg.min_ic_names,
+                )
+
+            # 立即释放 wls.residuals（仅返回紧凑标量/向量统计）
+            return (
+                t,
+                wls.ok,
+                wls.rank_deficient,
+                wls.n_obs,
+                wls.beta_styles,
+                wls.r2_style,
+                wls.r2_full,
+                wls.ortho_country,
+                wls.ortho_style,
+                wls.ortho_industry,
+                wls.ortho_max,
+                wls.failure_reasons,
+                raw_ic_day,
+                lag_tot_ks,
+                lag_idio_ks,
+                res_ic_day,
+                span_day,
+            )
+
+        use_pool = c_count >= 16 and n_t >= 2 and max_workers > 1
+        with (
+            _limit_blas_threads(1) if use_pool else contextlib.nullcontext(),
+            ThreadPoolExecutor(max_workers=min(max_workers, n_t))
+            if use_pool
+            else contextlib.nullcontext() as pool,
+        ):
+            for t_start in range(0, n_t, date_step):
+                t_end = min(t_start + date_step, n_t)
+                blk_t = t_end - t_start
+                f_blk = read_chunk_fn(t_start, t_end)  # (c_count, blk_t, N)
+
+                if pool is not None and blk_t >= 2:
+                    day_results = list(
+                        pool.map(
+                            lambda lt, ts=t_start, fb=f_blk: _compute_single_day(
+                                ts + lt, fb[:, lt, :]
+                            ),
+                            range(blk_t),
+                        )
+                    )
+                else:
+                    day_results = [
+                        _compute_single_day(t_start + lt, f_blk[:, lt, :]) for lt in range(blk_t)
+                    ]
+
+                for (
+                    t,
+                    ok_d,
+                    rdef_d,
+                    n_obs_d,
+                    beta_d,
+                    r2_s_d,
+                    r2_f_d,
+                    oc_d,
+                    os_d,
+                    oi_d,
+                    om_d,
+                    reasons_d,
+                    raw_ic_day,
+                    lag_tot_ks,
+                    lag_idio_ks,
+                    res_ic_day,
+                    span_day,
+                ) in day_results:
+                    n_valid_reg_arr += ok_d.astype(np.int64)
+                    valid_samples_total += np.where(ok_d, n_obs_d, 0)
+                    if np.any(ok_d):
+                        ok_idx = np.flatnonzero(ok_d)
+                        r2_styles_all[ok_idx, t] = r2_s_d[ok_idx]
+                        r2_fulls_all[ok_idx, t] = r2_f_d[ok_idx]
+                        b_sub = beta_d[ok_idx]
+                        b_fin = np.isfinite(b_sub)
+                        beta_sum[ok_idx] += np.where(b_fin, b_sub, 0.0)
+                        beta_cnt[ok_idx] += b_fin.astype(np.int64)
+                        oc_v = oc_d[ok_idx]
+                        os_v = os_d[ok_idx]
+                        oi_v = oi_d[ok_idx]
+                        om_v = om_d[ok_idx]
+                        ortho_c_max[ok_idx] = np.where(
+                            np.isfinite(oc_v),
+                            np.maximum(ortho_c_max[ok_idx], oc_v),
+                            ortho_c_max[ok_idx],
+                        )
+                        ortho_s_max[ok_idx] = np.where(
+                            np.isfinite(os_v),
+                            np.maximum(ortho_s_max[ok_idx], os_v),
+                            ortho_s_max[ok_idx],
+                        )
+                        ortho_i_max[ok_idx] = np.where(
+                            np.isfinite(oi_v),
+                            np.maximum(ortho_i_max[ok_idx], oi_v),
+                            ortho_i_max[ok_idx],
+                        )
+                        ortho_m_max[ok_idx] = np.where(
+                            np.isfinite(om_v),
+                            np.maximum(ortho_m_max[ok_idx], om_v),
+                            ortho_m_max[ok_idx],
+                        )
+                        if np.any(rdef_d[ok_idx]):
+                            for fi in ok_idx[rdef_d[ok_idx]].tolist():
+                                n_rank_def_arr[fi] += 1
+                                reason_sets[fi].add("rank_deficient")
+
+                    if not np.all(ok_d):
+                        for fi in np.flatnonzero(~ok_d).tolist():
+                            reason = reasons_d[fi]
+                            if reason == "all_nan_factor":
+                                n_all_nan_arr[fi] += 1
+                            elif reason == "zero_variance_factor":
+                                n_zero_var_arr[fi] += 1
+                            elif reason == "insufficient_obs":
+                                n_insuff_arr[fi] += 1
+                            elif reason == "rank_deficient":
+                                n_rank_def_arr[fi] += 1
+                            if reason:
+                                reason_sets[fi].add(reason)
+
+                    if raw_ic_day is not None and raw_ic_all is not None:
+                        if n_raw_lbls > 0:
+                            raw_ic_all[:, :, t] = raw_ic_day[:, :n_raw_lbls]
+                        col_cursor = n_raw_lbls
+                        if has_y1:
+                            y1_col = raw_ic_day[:, raw_lbl_to_pos["y_1"]]
+                            fin0 = np.isfinite(y1_col)
+                            lag_tot_sum[:, 0] += np.where(fin0, y1_col, 0.0)
+                            lag_tot_cnt[:, 0] += fin0.astype(np.int64)
+                            if lag_tot_ks:
+                                sub_mat = raw_ic_day[:, col_cursor : col_cursor + len(lag_tot_ks)]
+                                fin_sub = np.isfinite(sub_mat)
+                                k_idx = np.asarray(lag_tot_ks, dtype=np.intp)
+                                lag_tot_sum[:, k_idx] += np.where(fin_sub, sub_mat, 0.0)
+                                lag_tot_cnt[:, k_idx] += fin_sub.astype(np.int64)
+                                col_cursor += len(lag_tot_ks)
+                        if has_y1_idio:
+                            y1i_col = raw_ic_day[:, raw_lbl_to_pos["y_idio_1"]]
+                            fin0_i = np.isfinite(y1i_col)
+                            lag_idio_sum[:, 0] += np.where(fin0_i, y1i_col, 0.0)
+                            lag_idio_cnt[:, 0] += fin0_i.astype(np.int64)
+                            if lag_idio_ks:
+                                sub_mat_i = raw_ic_day[
+                                    :, col_cursor : col_cursor + len(lag_idio_ks)
+                                ]
+                                fin_sub_i = np.isfinite(sub_mat_i)
+                                k_idx_i = np.asarray(lag_idio_ks, dtype=np.intp)
+                                lag_idio_sum[:, k_idx_i] += np.where(fin_sub_i, sub_mat_i, 0.0)
+                                lag_idio_cnt[:, k_idx_i] += fin_sub_i.astype(np.int64)
+
+                    if res_ic_day is not None and res_ic_all is not None:
+                        res_ic_all[:, :, t] = res_ic_day
+
+                    if span_day is not None and span_daily_all is not None:
+                        span_daily_all[:, t] = span_day
+
+        # 罕见边界兼容：若某因子全部日期 Barra 回归均失败 (n_valid_reg == 0) 且启用 Spanning，
+        # 按原契约退化到原始因子矩阵计算 Spanning Test
+        zero_reg_spanning_fallback: dict[int, tuple[int, float, float, float, float]] = {}
+        if do_spanning and span_lbl is not None and np.any(n_valid_reg_arr == 0):
+            sp_h = parse_label_horizon(span_lbl)
+            mask_f = np.asfortranarray(mask_arr, dtype=bool)
+            lbl_f = np.asfortranarray(label_map[span_lbl], dtype=np.float64)
+            zero_indices = np.flatnonzero(n_valid_reg_arr == 0).tolist()
+            # 仅在极少数因子失败时按块拼出该因子的 (T, N) 原始矩阵
+            raw_fallback = np.empty((len(zero_indices), n_t, n_n), dtype=np.float64)
+            for t_s in range(0, n_t, date_step):
+                t_e = min(t_s + date_step, n_t)
+                blk = read_chunk_fn(t_s, t_e)
+                for pos, local_fi in enumerate(zero_indices):
+                    raw_fallback[pos, t_s:t_e, :] = blk[local_fi]
+            for pos, local_fi in enumerate(zero_indices):
+                sp_res = factorlib_core.calc_spanning_test(
+                    np.asfortranarray(raw_fallback[pos], dtype=np.float64),
+                    bench_list,
+                    lbl_f,
+                    mask_f,
+                    min_names=cfg.min_ic_names,
+                    horizon=sp_h,
+                )
+                zero_reg_spanning_fallback[local_fi] = (
+                    int(sp_res["valid_days"]),
+                    float(sp_res["mean_ic"]),
+                    float(sp_res["icir"]),
+                    float(sp_res["t_stat"]),
+                    float(sp_res["t_stat_adj"]),
+                )
+
+        def _nanstat(arr: np.ndarray, mode: str) -> float:
+            fin = arr[np.isfinite(arr)]
+            if fin.size == 0:
+                return float("nan")
+            if mode == "mean":
+                return float(np.mean(fin))
+            if mode == "median":
+                return float(np.median(fin))
+            return float(np.max(fin))
+
+        slice_records: list[FactorXRayRecord] = []
+        span_h = parse_label_horizon(span_lbl) if (do_spanning and span_lbl is not None) else 1
 
         for local_i in range(c_count):
             f_idx = f_start + local_i
             f_name = all_names[f_idx]
-            f_mat = chunk_arr[local_i]  # (T, N)
+            n_valid_reg = int(n_valid_reg_arr[local_i])
+            n_all_nan = int(n_all_nan_arr[local_i])
+            n_zero_var = int(n_zero_var_arr[local_i])
+            n_insuff = int(n_insuff_arr[local_i])
+            n_rank_def = int(n_rank_def_arr[local_i])
+            reason_set = reason_sets[local_i]
 
-            # 逐日期块执行 Barra Constrained WLS 回归并构造残差矩阵
-            resid_mat = np.full((n_t, n_n), np.nan, dtype=np.float64, order="F")
-            betas = np.full((n_t, k_styles), np.nan, dtype=np.float64)
-            r2_styles = np.full(n_t, np.nan, dtype=np.float64)
-            r2_fulls = np.full(n_t, np.nan, dtype=np.float64)
-            ortho_c = np.full(n_t, np.nan, dtype=np.float64)
-            ortho_s = np.full(n_t, np.nan, dtype=np.float64)
-            ortho_i = np.full(n_t, np.nan, dtype=np.float64)
-            ortho_m = np.full(n_t, np.nan, dtype=np.float64)
-            valid_counts = np.zeros(n_t, dtype=np.int64)
-
-            n_valid_reg = 0
-            n_all_nan = 0
-            n_zero_var = 0
-            n_insuff = 0
-            n_rank_def = 0
-            reason_set: set[str] = set()
-
-            for t_start in range(0, n_t, cfg.date_chunk_size):
-                t_end = min(t_start + cfg.date_chunk_size, n_t)
-                for t in range(t_start, t_end):
-                    cap_row = cap_arr[t] if cap_arr is not None else None
-                    ind_row = ind_arr[t]
-                    res = solve_barra_cross_section(
-                        f_mat[t],
-                        style_cube[t],
-                        ind_row,
-                        mkt_cap_row=cap_row,
-                        base_mask_row=mask_arr[t],
-                        weight_scheme=cfg.weight_scheme,
-                        min_obs=cfg.min_obs,
-                        ridge_eps=cfg.ridge_eps,
-                        cond_threshold=cfg.cond_threshold,
-                        standardize_factor_cs=cfg.standardize_factor_cs,
-                    )
-                    if not res.ok:
-                        if res.failure_reason == "all_nan_factor":
-                            n_all_nan += 1
-                        elif res.failure_reason == "zero_variance_factor":
-                            n_zero_var += 1
-                        elif res.failure_reason == "insufficient_obs":
-                            n_insuff += 1
-                        elif res.failure_reason == "rank_deficient":
-                            n_rank_def += 1
-                        if res.failure_reason:
-                            reason_set.add(res.failure_reason)
-                        continue
-
-                    n_valid_reg += 1
-                    if res.rank_deficient:
-                        n_rank_def += 1
-                        reason_set.add("rank_deficient")
-                    valid_counts[t] = res.n_obs
-                    betas[t] = res.beta_styles
-                    r2_styles[t] = res.r2_style
-                    r2_fulls[t] = res.r2_full
-                    ortho_c[t] = res.ortho_country
-                    ortho_s[t] = res.ortho_style_max
-                    ortho_i[t] = res.ortho_industry_max
-                    ortho_m[t] = res.ortho_max
-                    resid_mat[t, res.valid_idx] = res.residuals
-
-            total_samples = int(np.sum(valid_counts))
+            total_samples = int(valid_samples_total[local_i])
             mean_samples = float(total_samples / n_valid_reg) if n_valid_reg > 0 else 0.0
-            pool_total = int(np.sum(mask_arr))
             cov_ratio = float(total_samples / pool_total) if pool_total > 0 else 0.0
 
-            def _nanstat(arr: np.ndarray, mode: str) -> float:
-                fin = arr[np.isfinite(arr)]
-                if fin.size == 0:
-                    return float("nan")
-                if mode == "mean":
-                    return float(np.mean(fin))
-                if mode == "median":
-                    return float(np.median(fin))
-                return float(np.max(fin))
-
-            r2_style_mean = _nanstat(r2_styles, "mean")
-            r2_style_med = _nanstat(r2_styles, "median")
-            r2_full_mean = _nanstat(r2_fulls, "mean")
-            r2_full_med = _nanstat(r2_fulls, "median")
+            r2_style_mean = _nanstat(r2_styles_all[local_i], "mean")
+            r2_style_med = _nanstat(r2_styles_all[local_i], "median")
+            r2_full_mean = _nanstat(r2_fulls_all[local_i], "mean")
+            r2_full_med = _nanstat(r2_fulls_all[local_i], "median")
             r2_ind_inc = (
                 r2_full_mean - r2_style_mean
                 if math.isfinite(r2_full_mean) and math.isfinite(r2_style_mean)
@@ -1257,7 +2410,8 @@ def run_barra_xray(
             max_abs_exp = float("nan")
             max_abs_name = ""
             for s_i, s_name in enumerate(s_names):
-                val = _nanstat(betas[:, s_i], "mean")
+                cnt = int(beta_cnt[local_i, s_i])
+                val = float(beta_sum[local_i, s_i] / cnt) if cnt > 0 else float("nan")
                 style_exp_map[s_name] = val
                 if math.isfinite(val) and (
                     not math.isfinite(max_abs_exp) or abs(val) > max_abs_exp
@@ -1265,29 +2419,20 @@ def run_barra_xray(
                     max_abs_exp = abs(val)
                     max_abs_name = s_name
 
-            # 1) Dev-period 方向冻结（严禁触碰 dev_end_date 之后或未成熟标签）
+            # 1) Dev-period 方向冻结（仅取 [:dev_end_idx] 已成熟前缀）
             frozen_sign = 0
             frozen_sign_status = dev_status_base
             dev_raw_ic_mean = float("nan")
             dev_resid_ic_mean = float("nan")
             if sign_lbl is not None and dev_end_idx > 0:
-                sign_h = parse_label_horizon(sign_lbl)
-                dev_raw_daily = _calc_rust_daily_ic(
-                    f_mat[:dev_end_idx],
-                    label_map[sign_lbl][:dev_end_idx],
-                    mask_arr[:dev_end_idx],
-                    min_names=cfg.min_ic_names,
-                    horizon=sign_h,
-                )
-                dev_res_daily = _calc_rust_daily_ic(
-                    resid_mat[:dev_end_idx],
-                    label_map[sign_lbl][:dev_end_idx],
-                    mask_arr[:dev_end_idx],
-                    min_names=cfg.min_ic_names,
-                    horizon=sign_h,
-                )
-                dev_raw_ic_mean, _, _ = _summarize_ic_array(dev_raw_daily)
-                dev_resid_ic_mean, _, _ = _summarize_ic_array(dev_res_daily)
+                if raw_ic_all is not None and sign_lbl in raw_lbl_to_pos:
+                    dev_raw_ic_mean, _, _ = _summarize_ic_array(
+                        raw_ic_all[local_i, raw_lbl_to_pos[sign_lbl], :dev_end_idx]
+                    )
+                if res_ic_all is not None and sign_lbl in res_lbl_to_pos:
+                    dev_resid_ic_mean, _, _ = _summarize_ic_array(
+                        res_ic_all[local_i, res_lbl_to_pos[sign_lbl], :dev_end_idx]
+                    )
                 if math.isfinite(dev_resid_ic_mean) and abs(dev_resid_ic_mean) > _EPS:
                     frozen_sign = 1 if dev_resid_ic_mean > 0.0 else -1
                     frozen_sign_status = "frozen"
@@ -1309,22 +2454,9 @@ def run_barra_xray(
             full_resid_idio_ic_mean = float("nan")
             full_resid_idio_ic_ir = float("nan")
 
-            if primary_total_lbl is not None:
-                p_h = parse_label_horizon(primary_total_lbl)
-                raw_ic_arr = _calc_rust_daily_ic(
-                    f_mat,
-                    label_map[primary_total_lbl],
-                    mask_arr,
-                    min_names=cfg.min_ic_names,
-                    horizon=p_h,
-                )
-                res_ic_arr = _calc_rust_daily_ic(
-                    resid_mat,
-                    label_map[primary_total_lbl],
-                    mask_arr,
-                    min_names=cfg.min_ic_names,
-                    horizon=p_h,
-                )
+            if primary_total_lbl is not None and raw_ic_all is not None and res_ic_all is not None:
+                raw_ic_arr = raw_ic_all[local_i, raw_lbl_to_pos[primary_total_lbl]]
+                res_ic_arr = res_ic_all[local_i, res_lbl_to_pos[primary_total_lbl]]
                 full_raw_ic_mean, full_raw_ic_ir, _ = _summarize_ic_array(
                     raw_ic_arr, nw_max_lags=cfg.newey_west_max_lags
                 )
@@ -1334,20 +2466,13 @@ def run_barra_xray(
                 dsr_res = compute_dsr(res_ic_arr, n_trials=max(n_f, 1), annualization_factor=252.0)
                 full_resid_ic_dsr = float(dsr_res.dsr)
 
-            if primary_idio_lbl is not None:
-                pi_h = parse_label_horizon(primary_idio_lbl)
-                res_idio_arr = _calc_rust_daily_ic(
-                    resid_mat,
-                    label_map[primary_idio_lbl],
-                    mask_arr,
-                    min_names=cfg.min_ic_names,
-                    horizon=pi_h,
-                )
+            if primary_idio_lbl is not None and res_ic_all is not None:
+                res_idio_arr = res_ic_all[local_i, res_lbl_to_pos[primary_idio_lbl]]
                 full_resid_idio_ic_mean, full_resid_idio_ic_ir, _ = _summarize_ic_array(
                     res_idio_arr, nw_max_lags=cfg.newey_west_max_lags
                 )
 
-            # 3) 持有期谱 (h=1,2,5,10,20) — 总收益与特质收益，含自相关稳健 NW t 值
+            # 3) 持有期谱 (h=1,2,5,10,20)
             hp_tot_ic: dict[int, float] = {}
             hp_tot_ir: dict[int, float] = {}
             hp_tot_nwt: dict[int, float] = {}
@@ -1357,16 +2482,10 @@ def run_barra_xray(
 
             for h in cfg.horizons:
                 t_key = f"y_{h}"
-                if t_key in label_map:
-                    d_ic = _calc_rust_daily_ic(
-                        f_mat,
-                        label_map[t_key],
-                        mask_arr,
-                        min_names=cfg.min_ic_names,
-                        horizon=h,
-                    )
+                if raw_ic_all is not None and t_key in raw_lbl_to_pos:
                     m_ic, m_ir, m_nwt = _summarize_ic_array(
-                        d_ic, nw_max_lags=cfg.newey_west_max_lags
+                        raw_ic_all[local_i, raw_lbl_to_pos[t_key]],
+                        nw_max_lags=cfg.newey_west_max_lags,
                     )
                     hp_tot_ic[h] = m_ic
                     hp_tot_ir[h] = m_ir
@@ -1377,16 +2496,10 @@ def run_barra_xray(
                     hp_tot_nwt[h] = float("nan")
 
                 i_key = f"y_idio_{h}"
-                if i_key in label_map:
-                    d_ic_i = _calc_rust_daily_ic(
-                        f_mat,
-                        label_map[i_key],
-                        mask_arr,
-                        min_names=cfg.min_ic_names,
-                        horizon=h,
-                    )
+                if raw_ic_all is not None and i_key in raw_lbl_to_pos:
                     m_ic_i, m_ir_i, m_nwt_i = _summarize_ic_array(
-                        d_ic_i, nw_max_lags=cfg.newey_west_max_lags
+                        raw_ic_all[local_i, raw_lbl_to_pos[i_key]],
+                        nw_max_lags=cfg.newey_west_max_lags,
                     )
                     hp_idio_ic[h] = m_ic_i
                     hp_idio_ir[h] = m_ir_i
@@ -1396,40 +2509,16 @@ def run_barra_xray(
                     hp_idio_ir[h] = float("nan")
                     hp_idio_nwt[h] = float("nan")
 
-            # 4) 单日滞后衰减谱 (k=0..max_lag): f[T] vs y_1[T+k] / y_idio_1[T+k]
+            # 4) 单日滞后衰减谱 (k=0..max_lag)
             lag_tot_ic: dict[int, float] = {}
             lag_idio_ic: dict[int, float] = {}
-            y1_mat = label_map.get("y_1")
-            y1_idio_mat = label_map.get("y_idio_1")
             for k in range(cfg.max_lag + 1):
-                if k >= n_t:
-                    lag_tot_ic[k] = float("nan")
-                    lag_idio_ic[k] = float("nan")
-                    continue
-                f_slice = f_mat[: n_t - k]
-                m_slice = mask_arr[: n_t - k]
-                if y1_mat is not None:
-                    d_lag = _calc_rust_daily_ic(
-                        f_slice,
-                        y1_mat[k:],
-                        m_slice,
-                        min_names=cfg.min_ic_names,
-                        horizon=1,
-                    )
-                    lag_tot_ic[k], _, _ = _summarize_ic_array(d_lag)
-                else:
-                    lag_tot_ic[k] = float("nan")
-                if y1_idio_mat is not None:
-                    d_lag_i = _calc_rust_daily_ic(
-                        f_slice,
-                        y1_idio_mat[k:],
-                        m_slice,
-                        min_names=cfg.min_ic_names,
-                        horizon=1,
-                    )
-                    lag_idio_ic[k], _, _ = _summarize_ic_array(d_lag_i)
-                else:
-                    lag_idio_ic[k] = float("nan")
+                ct = int(lag_tot_cnt[local_i, k])
+                lag_tot_ic[k] = float(lag_tot_sum[local_i, k] / ct) if ct > 0 else float("nan")
+                ci_cnt = int(lag_idio_cnt[local_i, k])
+                lag_idio_ic[k] = (
+                    float(lag_idio_sum[local_i, k] / ci_cnt) if ci_cnt > 0 else float("nan")
+                )
 
             hl_tot = estimate_lag_decay_half_life(
                 lag_tot_ic,
@@ -1450,27 +2539,19 @@ def run_barra_xray(
                 max_half_life_ratio=cfg.half_life_max_ratio,
             )
 
-            # 5) 相对白盒池的 Spanning 增量检验（复用 Rust calc_spanning_test）
+            # 5) 相对白盒池的 Spanning 增量检验汇总
             sp_valid = 0
             sp_mean = float("nan")
             sp_icir = float("nan")
             sp_t = float("nan")
             sp_t_adj = float("nan")
-            if span_lbl is not None and bench_list:
-                sp_h = parse_label_horizon(span_lbl)
-                sp_res = factorlib_core.calc_spanning_test(
-                    np.asfortranarray(resid_mat if n_valid_reg > 0 else f_mat, dtype=np.float64),
-                    bench_list,
-                    np.asfortranarray(label_map[span_lbl], dtype=np.float64),
-                    np.asfortranarray(mask_arr, dtype=bool),
-                    min_names=cfg.min_ic_names,
-                    horizon=sp_h,
-                )
-                sp_valid = int(sp_res["valid_days"])
-                sp_mean = float(sp_res["mean_ic"])
-                sp_icir = float(sp_res["icir"])
-                sp_t = float(sp_res["t_stat"])
-                sp_t_adj = float(sp_res["t_stat_adj"])
+            if do_spanning and span_daily_all is not None:
+                if local_i in zero_reg_spanning_fallback:
+                    sp_valid, sp_mean, sp_icir, sp_t, sp_t_adj = zero_reg_spanning_fallback[local_i]
+                else:
+                    sp_valid, sp_mean, sp_icir, sp_t, sp_t_adj = _summarize_spanning_series(
+                        span_daily_all[local_i], horizon=span_h
+                    )
             elif bench_list and span_lbl is None:
                 reason_set.add("missing_spanning_label")
 
@@ -1485,7 +2566,20 @@ def run_barra_xray(
             else:
                 status = "ok"
 
-            records.append(
+            oc_final = (
+                float(ortho_c_max[local_i]) if math.isfinite(ortho_c_max[local_i]) else float("nan")
+            )
+            os_final = (
+                float(ortho_s_max[local_i]) if math.isfinite(ortho_s_max[local_i]) else float("nan")
+            )
+            oi_final = (
+                float(ortho_i_max[local_i]) if math.isfinite(ortho_i_max[local_i]) else float("nan")
+            )
+            om_final = (
+                float(ortho_m_max[local_i]) if math.isfinite(ortho_m_max[local_i]) else float("nan")
+            )
+
+            slice_records.append(
                 FactorXRayRecord(
                     factor_index=f_idx,
                     factor_name=f_name,
@@ -1509,10 +2603,10 @@ def run_barra_xray(
                     style_exposures=style_exp_map,
                     max_abs_style_exposure=max_abs_exp,
                     max_abs_style_name=max_abs_name,
-                    resid_ortho_country_max=_nanstat(ortho_c, "max"),
-                    resid_ortho_style_max=_nanstat(ortho_s, "max"),
-                    resid_ortho_industry_max=_nanstat(ortho_i, "max"),
-                    resid_ortho_max=_nanstat(ortho_m, "max"),
+                    resid_ortho_country_max=oc_final,
+                    resid_ortho_style_max=os_final,
+                    resid_ortho_industry_max=oi_final,
+                    resid_ortho_max=om_final,
                     dev_end_date=cfg.dev_end_date,
                     dev_matured_days=dev_end_idx,
                     frozen_sign=frozen_sign,
@@ -1548,6 +2642,32 @@ def run_barra_xray(
                     spanning_t_stat=sp_t,
                     spanning_t_stat_adj=sp_t_adj,
                     descriptive_only_full_history=True,
+                )
+            )
+        return slice_records
+
+    records: list[FactorXRayRecord] = []
+    read_date_slice = getattr(cube_if, "read_date_slice", None)
+    if callable(read_date_slice):
+        # 优先按日期分块一次处理全部因子，使同日 Barra 设计矩阵分解与排序跨全部 400 因子共享
+        day_bytes = max(1, n_f * n_n * 4)
+        eff_date_step = min(cfg.date_chunk_size, max(1, 320_000_000 // day_bytes))
+        records = _process_factor_slice(
+            0,
+            n_f,
+            lambda ts, te: np.asarray(read_date_slice(ts, te)),
+            eff_date_step,
+        )
+    else:
+        for raw_chunk in cube_if.iter_factor_chunks(cfg.factor_chunk_size):
+            f_start, f_end, f_chunk = _unpack_factor_chunk(raw_chunk)
+            chunk_view = np.asarray(f_chunk)
+            records.extend(
+                _process_factor_slice(
+                    f_start,
+                    f_end,
+                    lambda ts, te, cv=chunk_view: cv[:, ts:te, :],
+                    cfg.date_chunk_size,
                 )
             )
 

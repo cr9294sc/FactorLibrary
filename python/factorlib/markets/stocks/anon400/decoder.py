@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import re
 from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -38,8 +40,11 @@ from factorlib.core.variable_aliases import RQ_VARIABLE_ALIASES, resolve_express
 from factorlib.markets.profile import PanelSpec
 from factorlib.markets.stocks.anon400.xray import (
     Anon400CubeLike,
+    _average_rank_1d_zscore,
+    _cross_sectional_spearman_batch_day,
     _ensure_cube_interface,
     _get_cube_stocks,
+    _limit_blas_threads,
     _unpack_factor_chunk,
 )
 from factorlib.markets.stocks.profile import StocksProfile
@@ -735,8 +740,8 @@ def deduplicate_numerical_near_duplicates(
     end_t = n_t
 
     cands = list(dictionary.candidates)
-    mats: list[np.ndarray] = []
-    for _c_start, _c_end, batch_cands, batch_mats in _iter_evaluated_candidate_batches(
+    mats: list[np.ndarray | None] = [None] * len(cands)
+    for orig_indices, _batch_cands, batch_mats in _iter_evaluated_candidate_batches(
         panel=panel,
         candidates=cands,
         chunk_start=start_t,
@@ -744,15 +749,16 @@ def deduplicate_numerical_near_duplicates(
         batch_size=candidate_batch_size,
         cache_mb=cache_mb,
     ):
-        for _cand, mat in zip(batch_cands, batch_mats, strict=True):
+        for orig_i, mat in zip(orig_indices, batch_mats, strict=True):
             # 紧凑保存采样窗口用于近似去重比较
-            mats.append(np.asarray(mat, dtype=np.float32))
+            mats[orig_i] = np.asarray(mat, dtype=np.float32)
 
     keep: list[CandidateExpr] = []
     keep_mats: list[np.ndarray] = []
     mask_sub = np.asarray(panel.mask[start_t:end_t], dtype=bool)
     near_dup = 0
     for cand, mat in zip(cands, mats, strict=True):
+        assert mat is not None
         is_dup = False
         mat64 = np.asarray(mat, dtype=np.float64)
         for prev_mat in keep_mats:
@@ -826,12 +832,32 @@ def _iter_evaluated_candidate_batches(
     batch_size: int,
     cache_mb: int,
     extra_warmup: int = 0,
-) -> Iterator[tuple[int, int, Sequence[CandidateExpr], list[np.ndarray]]]:
-    """按候选批次调用 Rust `Engine.eval_batch`，严格前置回看预热并批次清缓存。"""
+) -> Iterator[tuple[list[int], list[CandidateExpr], list[np.ndarray]]]:
+    """按候选批次调用 Rust `Engine.eval_batch`，严格前置回看预热并批次清缓存。
+
+    将有限回看期候选与全历史/递推 IIR 候选分桶批处理，避免少量 `ts_ema` 候选迫使
+    整个批次从第 0 日重算；同时仅加载本批次所需纯 `rq` 字段并在 `finally` 中清空缓存。
+    """
     step = max(1, int(batch_size))
-    for c_start in range(0, len(candidates), step):
-        c_end = min(c_start + step, len(candidates))
-        batch_cands = candidates[c_start:c_end]
+    finite_idx: list[int] = []
+    full_idx: list[int] = []
+    for i, cand in enumerate(candidates):
+        if _requires_full_warmup(cand):
+            full_idx.append(i)
+        else:
+            finite_idx.append(i)
+
+    # 有限回看候选按 lookback 升序分桶，最小化每批切片预热长度
+    finite_idx.sort(key=lambda i: (candidates[i].lookback, i))
+
+    batches: list[list[int]] = []
+    for start in range(0, len(finite_idx), step):
+        batches.append(finite_idx[start : start + step])
+    for start in range(0, len(full_idx), step):
+        batches.append(full_idx[start : start + step])
+
+    for orig_indices in batches:
+        batch_cands = [candidates[i] for i in orig_indices]
         if any(_requires_full_warmup(c) for c in batch_cands):
             warmup_start = 0
         else:
@@ -873,35 +899,7 @@ def _iter_evaluated_candidate_batches(
         finally:
             engine.clear_cache()
 
-        yield c_start, c_end, batch_cands, sliced
-
-
-def _average_rank_1d_zscore(values: np.ndarray) -> np.ndarray | None:
-    """精确平均秩（与 `scipy.stats.rankdata(method='average')` 一致）并单位化。"""
-    n = int(values.size)
-    if n < 2:
-        return None
-    order = np.argsort(values, kind="mergesort")
-    sorted_vals = values[order]
-    ranks_sorted = np.empty(n, dtype=np.float64)
-
-    i = 0
-    while i < n:
-        j = i + 1
-        val = sorted_vals[i]
-        while j < n and sorted_vals[j] == val:
-            j += 1
-        avg_rank = 0.5 * (float(i) + float(j - 1)) + 1.0
-        ranks_sorted[i:j] = avg_rank
-        i = j
-
-    ranks = np.empty(n, dtype=np.float64)
-    ranks[order] = ranks_sorted
-    centered = ranks - float(np.mean(ranks))
-    norm = float(np.linalg.norm(centered))
-    if norm <= _EPS:
-        return None
-    return centered / norm
+        yield orig_indices, batch_cands, sliced
 
 
 def _exact_spearman_1d(x: np.ndarray, y: np.ndarray, min_names: int) -> float:
@@ -978,104 +976,11 @@ def cross_sectional_spearman_batch_day(
 ) -> np.ndarray:
     """单日批量计算 `(F, N)` 与 `(C, N)` 之间的精确共同有效样本 Spearman 矩阵 `(F, C)`。
 
-    对具有完全相同有效掩码签名的匿名因子与候选分别聚合为矩阵，执行 BLAS 矩阵乘
-    ``Z_f @ Z_c.T``；不同掩码签名配对则严格在两者交集上重算精确平均秩，保证零近似误差。
+    对具有完全相同有效掩码签名的匿名因子与候选分别聚合为矩阵，对同掩码组执行 BLAS
+    矩阵乘 ``Z_f @ Z_c.T``；不同掩码签名配对通过预排序索引上的 O(F*M) 精确前缀和
+    更新并列平均秩后再行 BLAS 矩阵乘，保证与 `scipy.stats.rankdata` 保持 `< 1e-12` 一致。
     """
-    n_f = int(anon_day.shape[0])
-    n_c = int(cand_day.shape[0])
-    out = np.full((n_f, n_c), np.nan, dtype=np.float64)
-    m_day = np.asarray(mask_day, dtype=bool)
-
-    anon_fin = np.isfinite(anon_day) & m_day[None, :]
-    cand_fin = np.isfinite(cand_day) & m_day[None, :]
-
-    # 按精确有效掩码签名分组（同掩码组走 BLAS 批矩阵乘，跨组按精确交集计算）
-    anon_groups: dict[bytes, tuple[np.ndarray, list[int]]] = {}
-    for fi in range(n_f):
-        ok = anon_fin[fi]
-        if int(np.count_nonzero(ok)) < min_names:
-            continue
-        sig = np.packbits(ok).tobytes()
-        entry = anon_groups.get(sig)
-        if entry is None:
-            anon_groups[sig] = (ok, [fi])
-        else:
-            entry[1].append(fi)
-
-    cand_groups: dict[bytes, tuple[np.ndarray, list[int]]] = {}
-    for ci in range(n_c):
-        ok = cand_fin[ci]
-        if int(np.count_nonzero(ok)) < min_names:
-            continue
-        sig = np.packbits(ok).tobytes()
-        entry = cand_groups.get(sig)
-        if entry is None:
-            cand_groups[sig] = (ok, [ci])
-        else:
-            entry[1].append(ci)
-
-    # 缓存同掩码组内的标准化平均秩矩阵，避免跨组重复排序
-    anon_z_cache: dict[bytes, tuple[list[int], np.ndarray]] = {}
-    cand_z_cache: dict[bytes, tuple[list[int], np.ndarray]] = {}
-
-    for a_sig, (a_ok, f_indices) in anon_groups.items():
-        for c_sig, (c_ok, c_indices) in cand_groups.items():
-            if a_sig == c_sig:
-                if a_sig not in anon_z_cache:
-                    valid_fi: list[int] = []
-                    rows_a: list[np.ndarray] = []
-                    for fi in f_indices:
-                        z = _average_rank_1d_zscore(anon_day[fi, a_ok])
-                        if z is not None:
-                            valid_fi.append(fi)
-                            rows_a.append(z)
-                    anon_z_cache[a_sig] = (
-                        valid_fi,
-                        np.vstack(rows_a) if rows_a else np.empty((0, 0), dtype=np.float64),
-                    )
-                if c_sig not in cand_z_cache:
-                    valid_ci: list[int] = []
-                    rows_c: list[np.ndarray] = []
-                    for ci in c_indices:
-                        z = _average_rank_1d_zscore(cand_day[ci, c_ok])
-                        if z is not None:
-                            valid_ci.append(ci)
-                            rows_c.append(z)
-                    cand_z_cache[c_sig] = (
-                        valid_ci,
-                        np.vstack(rows_c) if rows_c else np.empty((0, 0), dtype=np.float64),
-                    )
-                v_fi, z_a = anon_z_cache[a_sig]
-                v_ci, z_c = cand_z_cache[c_sig]
-                if v_fi and v_ci:
-                    prod = np.clip(z_a @ z_c.T, -1.0, 1.0)
-                    out[np.ix_(v_fi, v_ci)] = prod
-            else:
-                inter = a_ok & c_ok
-                if int(np.count_nonzero(inter)) < min_names:
-                    continue
-                valid_fi = []
-                rows_a = []
-                for fi in f_indices:
-                    z = _average_rank_1d_zscore(anon_day[fi, inter])
-                    if z is not None:
-                        valid_fi.append(fi)
-                        rows_a.append(z)
-                if not valid_fi:
-                    continue
-                valid_ci = []
-                rows_c = []
-                for ci in c_indices:
-                    z = _average_rank_1d_zscore(cand_day[ci, inter])
-                    if z is not None:
-                        valid_ci.append(ci)
-                        rows_c.append(z)
-                if not valid_ci:
-                    continue
-                prod = np.clip(np.vstack(rows_a) @ np.vstack(rows_c).T, -1.0, 1.0)
-                out[np.ix_(valid_fi, valid_ci)] = prod
-
-    return out
+    return _cross_sectional_spearman_batch_day(anon_day, cand_day, mask_day, min_names=min_names)
 
 
 def bh_fdr_adjust(p_values: np.ndarray, *, family_size: int | None = None) -> np.ndarray:
@@ -1187,6 +1092,190 @@ def _corr_series_stats(
         b_std = float("nan")
 
     return mean, std, t_adj, p_val, n_eff, n, sign_cons, b_min, b_max, b_std
+
+
+def _corr_series_stats_batch(
+    rho_2d: np.ndarray,
+    *,
+    n_time_blocks: int = 4,
+    nw_max_lags: int | None = None,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """按有效日期掩码分组向量化计算 `(P, T)` 相关序列统计量，与 `_corr_series_stats` 精确等价。"""
+    n_pairs, _n_t = rho_2d.shape
+    mean_out = np.full(n_pairs, np.nan, dtype=np.float64)
+    std_out = np.full(n_pairs, np.nan, dtype=np.float64)
+    t_out = np.full(n_pairs, np.nan, dtype=np.float64)
+    p_out = np.full(n_pairs, np.nan, dtype=np.float64)
+    neff_out = np.full(n_pairs, np.nan, dtype=np.float64)
+    ndays_out = np.zeros(n_pairs, dtype=np.int64)
+    scons_out = np.full(n_pairs, np.nan, dtype=np.float64)
+    bmin_out = np.full(n_pairs, np.nan, dtype=np.float64)
+    bmax_out = np.full(n_pairs, np.nan, dtype=np.float64)
+    bstd_out = np.full(n_pairs, np.nan, dtype=np.float64)
+
+    if n_pairs == 0:
+        return (
+            mean_out,
+            std_out,
+            t_out,
+            p_out,
+            neff_out,
+            ndays_out,
+            scons_out,
+            bmin_out,
+            bmax_out,
+            bstd_out,
+        )
+
+    fin_mask = np.isfinite(rho_2d)
+    counts = np.count_nonzero(fin_mask, axis=1)
+
+    # n == 1 边界快速处理
+    one_idx = np.flatnonzero(counts == 1)
+    if one_idx.size > 0:
+        for pi in one_idx.tolist():
+            val = float(rho_2d[pi, fin_mask[pi]][0])
+            mean_out[pi] = val
+            neff_out[pi] = 1.0
+            ndays_out[pi] = 1
+            scons_out[pi] = 1.0 if val != 0.0 else 0.0
+            bmin_out[pi] = val
+            bmax_out[pi] = val
+            bstd_out[pi] = 0.0
+
+    # n >= 2 按精确有效日掩码签名分组，通常所有 F*C 对仅聚合为少数掩码组
+    ge2_idx = np.flatnonzero(counts >= 2)
+    if ge2_idx.size == 0:
+        return (
+            mean_out,
+            std_out,
+            t_out,
+            p_out,
+            neff_out,
+            ndays_out,
+            scons_out,
+            bmin_out,
+            bmax_out,
+            bstd_out,
+        )
+
+    packed = np.packbits(fin_mask[ge2_idx], axis=1)
+    groups: dict[bytes, tuple[np.ndarray, list[int]]] = {}
+    for pos, pi in enumerate(ge2_idx.tolist()):
+        sig = packed[pos].tobytes()
+        entry = groups.get(sig)
+        if entry is None:
+            groups[sig] = (fin_mask[pi], [pi])
+        else:
+            entry[1].append(pi)
+
+    for v_mask, p_indices in groups.values():
+        idx_arr = np.asarray(p_indices, dtype=np.intp)
+        x_mat = np.asarray(rho_2d[idx_arr][:, v_mask], dtype=np.float64)  # (G, n)
+        n = int(x_mat.shape[1])
+        ndays_out[idx_arr] = n
+
+        means = np.mean(x_mat, axis=1)
+        stds = np.std(x_mat, axis=1, ddof=1)
+        mean_out[idx_arr] = means
+        std_out[idx_arr] = stds
+
+        const_mask = stds <= _EPS
+        if np.any(const_mask):
+            c_idx = idx_arr[const_mask]
+            c_means = means[const_mask]
+            nz = np.abs(c_means) > _EPS
+            t_out[c_idx] = np.where(nz, np.copysign(1e6, c_means), 0.0)
+            p_out[c_idx] = np.where(nz, 0.0, 1.0)
+            neff_out[c_idx] = float(n)
+            scons_out[c_idx] = np.where(nz, 1.0, 0.0)
+            bmin_out[c_idx] = c_means
+            bmax_out[c_idx] = c_means
+            bstd_out[c_idx] = 0.0
+
+        var_mask = ~const_mask
+        if not np.any(var_mask):
+            continue
+
+        v_idx = idx_arr[var_mask]
+        x_var = x_mat[var_mask]
+        v_means = means[var_mask]
+        centered = x_var - v_means[:, None]
+        gamma0 = np.sum(centered * centered, axis=1) / float(n)
+
+        if nw_max_lags is None:
+            lags = max(1, min(math.floor(4.0 * ((n / 100.0) ** (2.0 / 9.0))), n - 1))
+        else:
+            lags = max(0, min(int(nw_max_lags), n - 1))
+
+        lrv = gamma0.copy()
+        for lag in range(1, lags + 1):
+            weight = 1.0 - float(lag) / float(lags + 1)
+            cov = np.sum(centered[:, lag:] * centered[:, :-lag], axis=1) / float(n)
+            lrv += 2.0 * weight * cov
+
+        lrv = np.maximum(lrv, 0.25 * gamma0)
+        n_eff = np.clip(float(n) * (gamma0 / lrv), 1.0, float(n))
+        se = np.sqrt(lrv / float(n))
+        t_adj = np.where(se > _EPS, v_means / np.where(se > _EPS, se, 1.0), np.nan)
+        df = np.maximum(n_eff - 1.0, 1.0)
+        p_vals = np.where(
+            np.isfinite(t_adj),
+            2.0 * stats.t.sf(np.abs(np.where(np.isfinite(t_adj), t_adj, 0.0)), df=df),
+            np.nan,
+        )
+
+        k_blocks = max(1, min(int(n_time_blocks), n))
+        split_indices = np.array_split(np.arange(n, dtype=np.intp), k_blocks)
+        blk_means_list = [np.mean(x_var[:, blk], axis=1) for blk in split_indices if blk.size > 0]
+        if blk_means_list:
+            blk_mat = np.column_stack(blk_means_list)  # (G_v, K_b)
+            overall_sign = np.where(v_means >= 0.0, 1.0, -1.0)[:, None]
+            sign_cons = np.mean((blk_mat * overall_sign) > 0.0, axis=1)
+            b_min = np.min(blk_mat, axis=1)
+            b_max = np.max(blk_mat, axis=1)
+            b_std = (
+                np.std(blk_mat, axis=1, ddof=1)
+                if blk_mat.shape[1] > 1
+                else np.zeros(blk_mat.shape[0], dtype=np.float64)
+            )
+        else:
+            sign_cons = np.zeros(v_idx.size, dtype=np.float64)
+            b_min = np.full(v_idx.size, np.nan, dtype=np.float64)
+            b_max = np.full(v_idx.size, np.nan, dtype=np.float64)
+            b_std = np.full(v_idx.size, np.nan, dtype=np.float64)
+
+        t_out[v_idx] = t_adj
+        p_out[v_idx] = p_vals
+        neff_out[v_idx] = n_eff
+        scons_out[v_idx] = sign_cons
+        bmin_out[v_idx] = b_min
+        bmax_out[v_idx] = b_max
+        bstd_out[v_idx] = b_std
+
+    return (
+        mean_out,
+        std_out,
+        t_out,
+        p_out,
+        neff_out,
+        ndays_out,
+        scons_out,
+        bmin_out,
+        bmax_out,
+        bstd_out,
+    )
 
 
 @dataclass(frozen=True)
@@ -1439,31 +1528,60 @@ def run_whitebox_decoder(
     p_s_arr = np.asarray(p_s_idx, dtype=np.int64)
     c_s_arr = np.asarray(c_s_idx, dtype=np.int64)
 
-    # 保存 (F, C, T_eval) 的逐日 Spearman 矩阵；若规模巨大则按因子块运行控制内存
+    # 反转外层循环为「日期块 -> 全候选批次求值一次 -> 全因子单日批秩相关」：
+    # 1) 避免按因子分块重复调用 Engine.eval_batch；
+    # 2) 按预算上限自动切分因子与日期工作集（400x497x1943x4B = 1.54 GiB <= 2 GiB，单轮完成）；
+    # 3) 日内所有候选聚合至同次 cross_sectional_spearman_batch_day，使匿名因子每日仅排序一次。
     matches: list[DecodeMatchRecord] = []
     family_size = n_f * n_c
-    # 第一轮：按因子分块 × 日期分块 × 候选批次流式计算每个 (f, c) 的统计量
-    raw_pair_rows: list[dict[str, Any]] = []
-    p_vals_all: list[float] = []
+    n_sym = len(c_s_idx)
 
-    for raw_chunk in cube_if.iter_factor_chunks(cfg.factor_chunk_size):
-        f_start, f_end, f_chunk = _unpack_factor_chunk(raw_chunk)
+    # 控制单轮 rho_buf <= 2 GiB，单块候选矩阵 cand_blk <= 1.2 GiB
+    max_rho_bytes = 2_000_000_000
+    bytes_per_factor_rho = max(1, n_c * n_eval_t * 4)
+    eff_factor_pass = min(n_f, max(1, max_rho_bytes // bytes_per_factor_rho))
+    if not callable(getattr(cube_if, "read_date_slice", None)):
+        # 仅实现 iter_factor_chunks 的自定义适配器，仍尽可能合并至单轮或遵守内存预算
+        eff_factor_pass = min(eff_factor_pass, max(1, cfg.factor_chunk_size))
+
+    bytes_per_day_cand = max(1, n_c * n_sym * 8)
+    eff_date_chunk = min(cfg.date_chunk_size, max(1, 1_400_000_000 // bytes_per_day_cand))
+    max_workers = max(1, min(16, os.cpu_count() or 1))
+    read_date_slice = getattr(cube_if, "read_date_slice", None)
+
+    mean_all = np.full((n_f, n_c), np.nan, dtype=np.float64)
+    std_all = np.full((n_f, n_c), np.nan, dtype=np.float64)
+    t_all = np.full((n_f, n_c), np.nan, dtype=np.float64)
+    p_all = np.full((n_f, n_c), np.nan, dtype=np.float64)
+    neff_all = np.full((n_f, n_c), np.nan, dtype=np.float64)
+    ndays_all = np.zeros((n_f, n_c), dtype=np.int64)
+    scons_all = np.full((n_f, n_c), np.nan, dtype=np.float64)
+    bmin_all = np.full((n_f, n_c), np.nan, dtype=np.float64)
+    bmax_all = np.full((n_f, n_c), np.nan, dtype=np.float64)
+    bstd_all = np.full((n_f, n_c), np.nan, dtype=np.float64)
+
+    def _run_factor_pass(
+        f_start: int,
+        f_end: int,
+        read_anon_blk: Any,
+    ) -> None:
         f_sub_count = int(f_end - f_start)
-        # 仅保留当前因子块 (f_sub_count, n_c, n_eval_t) 的轻量 float32 相关序列
         rho_buf = np.full((f_sub_count, n_c, n_eval_t), np.nan, dtype=np.float32)
-        f_chunk_arr = np.asarray(f_chunk, dtype=np.float64)
 
-        for t_blk_start in range(0, n_eval_t, cfg.date_chunk_size):
-            t_blk_end = min(t_blk_start + cfg.date_chunk_size, n_eval_t)
+        for t_blk_start in range(0, n_eval_t, eff_date_chunk):
+            t_blk_end = min(t_blk_start + eff_date_chunk, n_eval_t)
+            blk_t = t_blk_end - t_blk_start
             p_rows_blk = p_d_arr[t_blk_start:t_blk_end]
             c_rows_blk = c_d_arr[t_blk_start:t_blk_end]
             p_chunk_start = int(p_rows_blk[0])
             p_chunk_end = int(p_rows_blk[-1]) + 1
             local_row_offsets = p_rows_blk - p_chunk_start
-            anon_blk = f_chunk_arr[:, c_rows_blk, :][:, :, c_s_arr]  # (f_sub, blk_T, n_sym)
-            mask_blk = np.asarray(panel.mask[p_rows_blk, :][:, p_s_arr], dtype=bool)
 
-            for c_start, c_end, _batch_cands, cand_mats in _iter_evaluated_candidate_batches(
+            anon_blk = read_anon_blk(c_rows_blk)  # (f_sub, blk_t, n_sym)
+            mask_blk = np.asarray(panel.mask[p_rows_blk, :][:, p_s_arr], dtype=bool)
+            cand_blk = np.empty((n_c, blk_t, n_sym), dtype=np.float64)
+
+            for orig_indices, _batch_cands, cand_mats in _iter_evaluated_candidate_batches(
                 panel=panel,
                 candidates=cands,
                 chunk_start=p_chunk_start,
@@ -1471,70 +1589,96 @@ def run_whitebox_decoder(
                 batch_size=cfg.candidate_batch_size,
                 cache_mb=cfg.cache_mb,
             ):
-                blk_t = t_blk_end - t_blk_start
-                n_bc = c_end - c_start
-                for local_t in range(blk_t):
-                    src_r = int(local_row_offsets[local_t])
-                    cand_day = np.empty((n_bc, len(c_s_idx)), dtype=np.float64)
-                    for bc_i in range(n_bc):
-                        cand_day[bc_i, :] = cand_mats[bc_i][src_r, p_s_arr]
-                    day_mat = cross_sectional_spearman_batch_day(
-                        anon_blk[:, local_t, :],
-                        cand_day,
-                        mask_blk[local_t],
-                        min_names=cfg.min_names,
-                    )
-                    rho_buf[:, c_start:c_end, t_blk_start + local_t] = day_mat.astype(np.float32)
+                for orig_ci, mat in zip(orig_indices, cand_mats, strict=True):
+                    cand_blk[orig_ci] = mat[local_row_offsets, :][:, p_s_arr]
 
-        for local_f in range(f_sub_count):
-            fi = f_start + local_f
-            for ci in range(n_c):
-                series = np.asarray(rho_buf[local_f, ci, :], dtype=np.float64)
-                (
-                    mean_r,
-                    std_r,
-                    t_adj,
-                    p_val,
-                    n_eff,
-                    n_days,
-                    sign_cons,
-                    b_min,
-                    b_max,
-                    b_std,
-                ) = _corr_series_stats(
-                    series,
-                    n_time_blocks=cfg.n_time_blocks,
-                    nw_max_lags=cfg.newey_west_max_lags,
+            def _eval_day(
+                local_t: int,
+                ab: np.ndarray = anon_blk,
+                cb: np.ndarray = cand_blk,
+                mb: np.ndarray = mask_blk,
+            ) -> tuple[int, np.ndarray]:
+                a_day = np.asarray(ab[:, local_t, :], dtype=np.float64)
+                c_day = cb[:, local_t, :]
+                day_mat = cross_sectional_spearman_batch_day(
+                    a_day,
+                    c_day,
+                    mb[local_t],
+                    min_names=cfg.min_names,
                 )
-                raw_pair_rows.append(
-                    {
-                        "fi": fi,
-                        "ci": ci,
-                        "mean": mean_r,
-                        "std": std_r,
-                        "t_adj": t_adj,
-                        "p": p_val,
-                        "n_eff": n_eff,
-                        "valid_days": n_days,
-                        "sign_cons": sign_cons,
-                        "b_min": b_min,
-                        "b_max": b_max,
-                        "b_std": b_std,
-                    }
-                )
-                p_vals_all.append(p_val)
+                return local_t, day_mat.astype(np.float32)
+
+            use_threads = (f_sub_count * n_c >= 1024) and blk_t >= 2 and max_workers > 1
+            if use_threads:
+                with (
+                    _limit_blas_threads(1),
+                    ThreadPoolExecutor(max_workers=min(max_workers, blk_t)) as pool,
+                ):
+                    for local_t, day_res in pool.map(_eval_day, range(blk_t)):
+                        rho_buf[:, :, t_blk_start + local_t] = day_res
+            else:
+                for local_t in range(blk_t):
+                    _, day_res = _eval_day(local_t)
+                    rho_buf[:, :, t_blk_start + local_t] = day_res
+
+            del cand_blk, anon_blk
+
+        flat_rho = rho_buf.reshape(f_sub_count * n_c, n_eval_t)
+        (
+            m_v,
+            s_v,
+            t_v,
+            p_v,
+            ne_v,
+            nd_v,
+            sc_v,
+            bmn_v,
+            bmx_v,
+            bst_v,
+        ) = _corr_series_stats_batch(
+            flat_rho,
+            n_time_blocks=cfg.n_time_blocks,
+            nw_max_lags=cfg.newey_west_max_lags,
+        )
+        mean_all[f_start:f_end] = m_v.reshape(f_sub_count, n_c)
+        std_all[f_start:f_end] = s_v.reshape(f_sub_count, n_c)
+        t_all[f_start:f_end] = t_v.reshape(f_sub_count, n_c)
+        p_all[f_start:f_end] = p_v.reshape(f_sub_count, n_c)
+        neff_all[f_start:f_end] = ne_v.reshape(f_sub_count, n_c)
+        ndays_all[f_start:f_end] = nd_v.reshape(f_sub_count, n_c)
+        scons_all[f_start:f_end] = sc_v.reshape(f_sub_count, n_c)
+        bmin_all[f_start:f_end] = bmn_v.reshape(f_sub_count, n_c)
+        bmax_all[f_start:f_end] = bmx_v.reshape(f_sub_count, n_c)
+        bstd_all[f_start:f_end] = bst_v.reshape(f_sub_count, n_c)
+
+    if callable(read_date_slice):
+        for f_start in range(0, n_f, eff_factor_pass):
+            f_end = min(f_start + eff_factor_pass, n_f)
+
+            def _read_slice(
+                c_rows_blk: np.ndarray, fs: int = f_start, fe: int = f_end
+            ) -> np.ndarray:
+                c0 = int(c_rows_blk[0])
+                c1 = int(c_rows_blk[-1]) + 1
+                sub_view = np.asarray(read_date_slice(c0, c1))
+                rel_rows = c_rows_blk - c0
+                return sub_view[fs:fe, :, :][:, rel_rows, :][:, :, c_s_arr]
+
+            _run_factor_pass(f_start, f_end, _read_slice)
+    else:
+        for raw_chunk in cube_if.iter_factor_chunks(eff_factor_pass):
+            f_start, f_end, f_chunk = _unpack_factor_chunk(raw_chunk)
+            chunk_view = np.asarray(f_chunk)
+
+            def _read_chunk(c_rows_blk: np.ndarray, cv: np.ndarray = chunk_view) -> np.ndarray:
+                return cv[:, c_rows_blk, :][:, :, c_s_arr]
+
+            _run_factor_pass(f_start, f_end, _read_chunk)
 
     # 在完整 F * C 匹配检验族上执行 BH-FDR 与 Bonferroni 校正
-    q_vals_all = bh_fdr_adjust(np.asarray(p_vals_all, dtype=np.float64), family_size=family_size)
-
-    # 按因子聚合最优与 Top-K 匹配
-    per_factor: list[list[dict[str, Any]]] = [[] for _ in range(n_f)]
-    for row, q_val in zip(raw_pair_rows, q_vals_all.tolist(), strict=True):
-        row["q"] = float(q_val)
-        p_val = float(row["p"])
-        row["bonf"] = min(1.0, p_val * float(family_size)) if math.isfinite(p_val) else float("nan")
-        row["fdr_sig"] = bool(math.isfinite(row["q"]) and row["q"] <= cfg.fdr_alpha)
-        per_factor[int(row["fi"])].append(row)
+    q_all = bh_fdr_adjust(p_all.ravel(), family_size=family_size).reshape(n_f, n_c)
+    bonf_all = np.where(np.isfinite(p_all), np.minimum(1.0, p_all * float(family_size)), np.nan)
+    fdr_sig_all = np.isfinite(q_all) & (q_all <= cfg.fdr_alpha)
 
     high_list: list[DecodeMatchRecord] = []
     partial_list: list[DecodeMatchRecord] = []
@@ -1543,11 +1687,8 @@ def run_whitebox_decoder(
 
     for fi in range(n_f):
         f_name = all_factor_names[fi]
-        rows = per_factor[fi]
-        valid_rows = [
-            r for r in rows if math.isfinite(float(r["mean"])) and int(r["valid_days"]) > 0
-        ]
-        if not valid_rows:
+        valid_cis = np.flatnonzero(np.isfinite(mean_all[fi]) & (ndays_all[fi] > 0))
+        if valid_cis.size == 0:
             rec = DecodeMatchRecord(
                 factor_index=fi,
                 factor_name=f_name,
@@ -1582,7 +1723,25 @@ def run_whitebox_decoder(
             continue
 
         rows_sorted = sorted(
-            valid_rows,
+            (
+                {
+                    "ci": int(ci),
+                    "mean": float(mean_all[fi, ci]),
+                    "std": float(std_all[fi, ci]),
+                    "t_adj": float(t_all[fi, ci]),
+                    "p": float(p_all[fi, ci]),
+                    "q": float(q_all[fi, ci]),
+                    "bonf": float(bonf_all[fi, ci]),
+                    "fdr_sig": bool(fdr_sig_all[fi, ci]),
+                    "n_eff": float(neff_all[fi, ci]),
+                    "valid_days": int(ndays_all[fi, ci]),
+                    "sign_cons": float(scons_all[fi, ci]),
+                    "b_min": float(bmin_all[fi, ci]),
+                    "b_max": float(bmax_all[fi, ci]),
+                    "b_std": float(bstd_all[fi, ci]),
+                }
+                for ci in valid_cis.tolist()
+            ),
             key=lambda r: (
                 int(r["valid_days"]) >= cfg.min_valid_days,
                 bool(r["fdr_sig"]),

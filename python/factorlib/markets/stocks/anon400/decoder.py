@@ -38,9 +38,11 @@ from factorlib.core.labels import validate_trading_dates
 from factorlib.core.panel import Panel
 from factorlib.core.variable_aliases import RQ_VARIABLE_ALIASES, resolve_expression_aliases
 from factorlib.markets.profile import PanelSpec
+from factorlib.markets.stocks.anon400.cube import DEFAULT_MAX_CHUNK_BYTES
 from factorlib.markets.stocks.anon400.xray import (
     Anon400CubeLike,
     _average_rank_1d_zscore,
+    _clamp_chunk_size,
     _cross_sectional_spearman_batch_day,
     _ensure_cube_interface,
     _get_cube_stocks,
@@ -1480,6 +1482,7 @@ def run_whitebox_decoder(
     factor_names: Sequence[str] | None = None,
     config: DecoderConfig | None = None,
     output_dir: str | Path | None = None,
+    max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
 ) -> WhiteboxDecodeReport:
     """运行一级纯 `rq` 白盒字典匹配解码器。
 
@@ -1536,18 +1539,36 @@ def run_whitebox_decoder(
     family_size = n_f * n_c
     n_sym = len(c_s_idx)
 
-    # 控制单轮 rho_buf <= 2 GiB，单块候选矩阵 cand_blk <= 1.2 GiB
+    # 控制单轮 rho_buf <= 2 GiB，单块候选矩阵 cand_blk <= 1.2 GiB，
+    # 同时保证单次 anon_cube 分块工作集不超过 max_chunk_bytes（默认 512 MiB）
     max_rho_bytes = 2_000_000_000
     bytes_per_factor_rho = max(1, n_c * n_eval_t * 4)
     eff_factor_pass = min(n_f, max(1, max_rho_bytes // bytes_per_factor_rho))
-    if not callable(getattr(cube_if, "read_date_slice", None)):
-        # 仅实现 iter_factor_chunks 的自定义适配器，仍尽可能合并至单轮或遵守内存预算
-        eff_factor_pass = min(eff_factor_pass, max(1, cfg.factor_chunk_size))
+    read_date_slice = getattr(cube_if, "read_date_slice", None)
+    if not callable(read_date_slice):
+        # 仅实现 iter_factor_chunks 的自定义适配器，仍须严格遵守 max_chunk_bytes 工作集上限
+        factor_slice_bytes = max(1, _n_t_cube * _n_n_cube * 4)
+        eff_factor_pass = min(
+            eff_factor_pass,
+            _clamp_chunk_size(
+                cfg.factor_chunk_size,
+                slice_bytes=factor_slice_bytes,
+                max_chunk_bytes=max_chunk_bytes,
+            ),
+        )
 
     bytes_per_day_cand = max(1, n_c * n_sym * 8)
     eff_date_chunk = min(cfg.date_chunk_size, max(1, 1_400_000_000 // bytes_per_day_cand))
+    day_slice_bytes = max(1, n_f * _n_n_cube * 4)
+    eff_date_chunk = min(
+        eff_date_chunk,
+        _clamp_chunk_size(
+            cfg.date_chunk_size,
+            slice_bytes=day_slice_bytes,
+            max_chunk_bytes=max_chunk_bytes,
+        ),
+    )
     max_workers = max(1, min(16, os.cpu_count() or 1))
-    read_date_slice = getattr(cube_if, "read_date_slice", None)
 
     mean_all = np.full((n_f, n_c), np.nan, dtype=np.float64)
     std_all = np.full((n_f, n_c), np.nan, dtype=np.float64)

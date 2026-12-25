@@ -1160,3 +1160,177 @@ def test_xray_batched_vs_single_factor_reference_mixed_masks_and_rank_deficiency
         assert rec.spanning_valid_days == int(sp_ref["valid_days"])
         assert abs(rec.spanning_mean_ic - float(sp_ref["mean_ic"])) < 1e-10
         assert abs(rec.spanning_t_stat_adj - float(sp_ref["t_stat_adj"])) < 1e-10
+
+
+def test_chunk_size_auto_clamp_real_dimensions_and_xray_decoder() -> None:
+    """回归测试: 真实 (400, 1943, 5642) float32 维度及紧凑预算下 XRay/Decoder 自动夹紧分块上限。"""
+    from factorlib.markets.stocks.anon400.cube import DEFAULT_MAX_CHUNK_BYTES
+    from factorlib.markets.stocks.anon400.xray import _clamp_chunk_size
+
+    # 1) 真实 anon400 立方体维度数值校验 (400, 1943, 5642) float32
+    real_f, real_t, real_n = 400, 1943, 5642
+    factor_slice_bytes = real_t * real_n * 4
+    date_slice_bytes = real_f * real_n * 4
+    assert factor_slice_bytes == 43_849_624
+    assert _clamp_chunk_size(16, slice_bytes=factor_slice_bytes) == 12
+    assert _clamp_chunk_size(32, slice_bytes=factor_slice_bytes) == 12
+    assert _clamp_chunk_size(None, slice_bytes=factor_slice_bytes) == 12
+    assert _clamp_chunk_size(8, slice_bytes=factor_slice_bytes) == 8
+    assert _clamp_chunk_size(12, slice_bytes=factor_slice_bytes) * factor_slice_bytes <= (
+        DEFAULT_MAX_CHUNK_BYTES
+    )
+    assert _clamp_chunk_size(128, slice_bytes=date_slice_bytes) == 59
+    assert _clamp_chunk_size(None, slice_bytes=date_slice_bytes) == 59
+    assert _clamp_chunk_size(32, slice_bytes=date_slice_bytes) == 32
+
+    # 2) run_barra_xray: iter_factor_chunks 回退路径 & read_date_slice 快路径均严格遵守 max_chunk_bytes
+    rng = np.random.default_rng(77)
+    n_f, n_t, n_n = 10, 18, 24
+    dates = _make_dates(n_t)
+    symbols = [f"{i + 1:06d}" for i in range(n_n)]
+    arr = rng.normal(size=(n_f, n_t, n_n)).astype(np.float32)
+    styles = {"BETA": rng.normal(size=(n_t, n_n)), "SIZE": rng.normal(size=(n_t, n_n))}
+    ind_mat = np.tile((np.arange(n_n) % 3 + 1).astype(np.float64), (n_t, 1))
+    labels = {"y_1": rng.normal(0.0, 0.02, size=(n_t, n_n))}
+
+    # 紧凑预算: 仅允许 <= 2 个 factor 切片或 <= 3 个 date 切片
+    tight_factor_budget = 2 * n_t * n_n * 4
+    tight_date_budget = 3 * n_f * n_n * 4
+    seen_factor_chunks: list[int] = []
+    seen_date_spans: list[int] = []
+
+    class _StrictIterCube:
+        @property
+        def dates(self) -> tuple[str, ...]:
+            return tuple(dates)
+
+        @property
+        def stocks(self) -> tuple[str, ...]:
+            return tuple(symbols)
+
+        @property
+        def factor_names(self) -> tuple[str, ...]:
+            return tuple(f"anon_{i:03d}" for i in range(n_f))
+
+        @property
+        def shape(self) -> tuple[int, int, int]:
+            return (n_f, n_t, n_n)
+
+        def iter_factor_chunks(self, chunk_size: int | None = None):
+            assert chunk_size is not None
+            if chunk_size * n_t * n_n * 4 > tight_factor_budget:
+                raise ValueError(f"factor chunk_size={chunk_size} exceeded budget")
+            seen_factor_chunks.append(chunk_size)
+            for s in range(0, n_f, chunk_size):
+                yield s, min(s + chunk_size, n_f), arr[s : min(s + chunk_size, n_f)]
+
+    class _StrictDateCube(_StrictIterCube):
+        def read_date_slice(self, start: int, stop: int) -> np.ndarray:
+            seen_date_spans.append(stop - start)
+            if (stop - start) * n_f * n_n * 4 > tight_date_budget:
+                raise ValueError(f"date slice span={stop - start} exceeded budget")
+            return arr[:, start:stop, :]
+
+    cfg_x = BarraXRayConfig(
+        weight_scheme="equal",
+        min_obs=8,
+        min_ic_names=5,
+        min_valid_days=5,
+        factor_chunk_size=16,
+        date_chunk_size=128,
+        horizons=(1,),
+        max_lag=2,
+        primary_horizon=1,
+    )
+    run_barra_xray(
+        _StrictIterCube(),
+        style_exposures=styles,
+        industry=ind_mat,
+        labels=labels,
+        config=cfg_x,
+        max_chunk_bytes=tight_factor_budget,
+    )
+    assert seen_factor_chunks
+    assert all(c <= 2 for c in seen_factor_chunks)
+
+    seen_factor_chunks.clear()
+    run_barra_xray(
+        _StrictDateCube(),
+        style_exposures=styles,
+        industry=ind_mat,
+        labels=labels,
+        config=cfg_x,
+        max_chunk_bytes=tight_date_budget,
+    )
+    assert seen_factor_chunks == []  # 优先走 read_date_slice 快路径
+    assert seen_date_spans
+    assert all(span <= 3 for span in seen_date_spans)
+
+    # 3) run_whitebox_decoder: iter_factor_chunks 回退路径 & read_date_slice 快路径均严格遵守 max_chunk_bytes
+    panel = _make_synthetic_pure_rq_panel(n_days=n_t, n_syms=n_n, seed=19)
+    panel_dates = tuple(str(d)[:10] for d in panel.dates)
+    panel_syms = tuple(panel.symbols)
+
+    class _StrictDecodeIterCube:
+        @property
+        def dates(self) -> tuple[str, ...]:
+            return panel_dates
+
+        @property
+        def stocks(self) -> tuple[str, ...]:
+            return panel_syms
+
+        @property
+        def factor_names(self) -> tuple[str, ...]:
+            return tuple(f"anon_{i:03d}" for i in range(n_f))
+
+        @property
+        def shape(self) -> tuple[int, int, int]:
+            return (n_f, n_t, n_n)
+
+        def iter_factor_chunks(self, chunk_size: int | None = None):
+            assert chunk_size is not None
+            if chunk_size * n_t * n_n * 4 > tight_factor_budget:
+                raise ValueError(f"decoder factor chunk_size={chunk_size} exceeded budget")
+            seen_factor_chunks.append(chunk_size)
+            for s in range(0, n_f, chunk_size):
+                yield s, min(s + chunk_size, n_f), arr[s : min(s + chunk_size, n_f)]
+
+    class _StrictDecodeDateCube(_StrictDecodeIterCube):
+        def read_date_slice(self, start: int, stop: int) -> np.ndarray:
+            seen_date_spans.append(stop - start)
+            if (stop - start) * n_f * n_n * 4 > tight_date_budget:
+                raise ValueError(f"decoder date slice span={stop - start} exceeded budget")
+            return arr[:, start:stop, :]
+
+    mini_dict = build_whitebox_dictionary(allowed_fields=["close_hfq", "volume"], min_candidates=4)
+    dec_cfg = DecoderConfig(
+        min_names=5,
+        min_valid_days=5,
+        date_chunk_size=128,
+        candidate_batch_size=8,
+        factor_chunk_size=32,
+    )
+    seen_factor_chunks.clear()
+    run_whitebox_decoder(
+        _StrictDecodeIterCube(),
+        panel,
+        dictionary=mini_dict,
+        config=dec_cfg,
+        max_chunk_bytes=tight_factor_budget,
+    )
+    assert seen_factor_chunks
+    assert all(c <= 2 for c in seen_factor_chunks)
+
+    seen_factor_chunks.clear()
+    seen_date_spans.clear()
+    run_whitebox_decoder(
+        _StrictDecodeDateCube(),
+        panel,
+        dictionary=mini_dict,
+        config=dec_cfg,
+        max_chunk_bytes=tight_date_budget,
+    )
+    assert seen_factor_chunks == []
+    assert seen_date_spans
+    assert all(span <= 3 for span in seen_date_spans)

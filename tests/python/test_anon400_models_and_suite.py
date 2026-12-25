@@ -1491,3 +1491,185 @@ def test_mlp_chunk_shared_5seed_determinism_isolation_and_disk_cache(
     )
     for sr_mem, sr_dsk in zip(r_multi_1.seed_results, r_disk.seed_results, strict=True):
         assert np.array_equal(sr_mem.test_predictions, sr_dsk.test_predictions, equal_nan=True)
+
+
+def test_key_aligned_cube_adapter_and_suite_chunk_cap_clamping() -> None:
+    """回归测试: _KeyAlignedCubeAdapter / _build_ex_ante_composite_signal / provider 按源维度夹紧分块上限。"""
+    from factorlib.markets.stocks.anon400.xray import run_barra_xray
+    from factorlib.research.anon400_suite import (
+        _build_ex_ante_composite_signal,
+        _KeyAlignedCubeAdapter,
+        _make_streaming_group_provider,
+    )
+
+    rng = np.random.default_rng(123)
+    # 模拟源 cube 显著大于对齐子集（类似真实 (400, 1943, 5642) vs 对齐子集）
+    n_f, src_t, src_n = 12, 24, 30
+    sub_d = np.arange(4, 18, dtype=np.int64)
+    sub_s = np.arange(2, 20, dtype=np.int64)
+    arr = rng.normal(size=(n_f, src_t, src_n)).astype(np.float32)
+    src_dates = tuple(f"2020-01-{i + 1:02d}" for i in range(src_t))
+    src_stocks = tuple(f"{i + 1:06d}" for i in range(src_n))
+    fnames = tuple(f"factor{i + 1:03d}" for i in range(n_f))
+
+    # 仅允许源 cube <= 2 个 factor 切片（对齐子集本身更小，验证未误用子集维度！）
+    tight_factor_budget = 2 * src_t * src_n * 4
+    seen_factor_chunks: list[int] = []
+    seen_date_spans: list[int] = []
+
+    class _StrictSrcCube:
+        n_factors = n_f
+        n_dates = src_t
+        n_stocks = src_n
+
+        @property
+        def dates(self) -> tuple[str, ...]:
+            return src_dates
+
+        @property
+        def stocks(self) -> tuple[str, ...]:
+            return src_stocks
+
+        @property
+        def factor_names(self) -> tuple[str, ...]:
+            return fnames
+
+        @property
+        def shape(self) -> tuple[int, int, int]:
+            return (n_f, src_t, src_n)
+
+        def read_date_slice(self, start: int, stop: int) -> np.ndarray:
+            seen_date_spans.append(stop - start)
+            return arr[:, start:stop, :]
+
+        def read_date(self, idx: int) -> np.ndarray:
+            seen_date_spans.append(1)
+            return arr[:, idx, :]
+
+        def iter_factor_chunks(self, chunk_size: int | None = None):
+            assert chunk_size is not None
+            if chunk_size * src_t * src_n * 4 > tight_factor_budget:
+                raise ValueError(f"source factor chunk_size={chunk_size} exceeded budget")
+            seen_factor_chunks.append(chunk_size)
+            for s in range(0, n_f, chunk_size):
+                yield s, min(s + chunk_size, n_f), arr[s : min(s + chunk_size, n_f)]
+
+    src_cube = _StrictSrcCube()
+    adapter = _KeyAlignedCubeAdapter(
+        src_cube,
+        date_indices=sub_d,
+        stock_indices=sub_s,
+        dates=[src_dates[int(i)] for i in sub_d],
+        stocks=[src_stocks[int(j)] for j in sub_s],
+        factor_names=fnames,
+        max_chunk_bytes=tight_factor_budget,
+    )
+
+    # 1) _build_ex_ante_composite_signal 请求 chunk_size=16，必须自动夹紧到 <= 2 且数值精确一致
+    ex_ante_mask = np.ones((sub_d.size, sub_s.size), dtype=bool)
+    sig_clamped, meta = _build_ex_ante_composite_signal(
+        adapter, ex_ante_mask, chunk_size=16, max_chunk_bytes=tight_factor_budget
+    )
+    assert seen_factor_chunks
+    assert all(c <= 2 for c in seen_factor_chunks)
+    assert meta["n_factors_composited"] == n_f
+
+    # 与内存完整子数组（不触发上限）逐元素对齐
+    sub_arr = arr[:, sub_d, :][:, :, sub_s]
+    ref_adapter = _KeyAlignedCubeAdapter(
+        sub_arr,
+        date_indices=np.arange(sub_d.size, dtype=np.int64),
+        stock_indices=np.arange(sub_s.size, dtype=np.int64),
+        dates=[src_dates[int(i)] for i in sub_d],
+        stocks=[src_stocks[int(j)] for j in sub_s],
+        factor_names=fnames,
+    )
+    sig_ref, _ = _build_ex_ante_composite_signal(ref_adapter, ex_ante_mask, chunk_size=16)
+    assert np.allclose(sig_clamped, sig_ref, atol=1e-12, rtol=1e-12, equal_nan=True)
+
+    # 2) run_barra_xray 对 _KeyAlignedCubeAdapter 必须走 fast read_date_slice 路径
+    seen_factor_chunks.clear()
+    seen_date_spans.clear()
+    n_t_sub, n_n_sub = sub_d.size, sub_s.size
+    run_barra_xray(
+        adapter,
+        style_exposures={
+            "BETA": rng.normal(size=(n_t_sub, n_n_sub)),
+            "SIZE": rng.normal(size=(n_t_sub, n_n_sub)),
+        },
+        industry=np.tile((np.arange(n_n_sub) % 3 + 1).astype(np.float64), (n_t_sub, 1)),
+        labels={"y_1": rng.normal(0.0, 0.02, size=(n_t_sub, n_n_sub))},
+        config=BarraXRayConfig(
+            weight_scheme="equal",
+            min_obs=8,
+            min_ic_names=5,
+            min_valid_days=5,
+            factor_chunk_size=16,
+            date_chunk_size=128,
+            horizons=(1,),
+            max_lag=2,
+            primary_horizon=1,
+        ),
+    )
+    assert seen_factor_chunks == []
+    assert seen_date_spans
+
+    # 3) _make_streaming_group_provider 夹紧 chunk_days 不超过 max_chunk_bytes
+    seen_date_spans.clear()
+    tight_date_budget = 3 * n_f * src_n * 4
+    provider = _make_streaming_group_provider(
+        group_name="anon",
+        whitebox=np.zeros((n_t_sub, n_n_sub, 2), dtype=np.float32),
+        anon_array=None,
+        anon_cube=src_cube,  # type: ignore[arg-type]
+        cube_date_indices=sub_d,
+        cube_stock_indices=sub_s,
+        signal_mask=ex_ante_mask,
+        chunk_days=128,
+        max_chunk_bytes=tight_date_budget,
+    )
+    chunks = list(provider(np.arange(n_t_sub, dtype=np.int64)))
+    assert seen_date_spans
+    assert all(span <= 3 for span in seen_date_spans)
+    assert sum(ch.X.shape[0] for ch in chunks) == n_t_sub
+
+    # 4) 仅实现 iter_factor_chunks 的源 cube 经 _KeyAlignedCubeAdapter.read_date_slice 回退时仍遵守预算
+    class _IterOnlyStrictSrcCube:
+        @property
+        def dates(self) -> tuple[str, ...]:
+            return src_dates
+
+        @property
+        def stocks(self) -> tuple[str, ...]:
+            return src_stocks
+
+        @property
+        def factor_names(self) -> tuple[str, ...]:
+            return fnames
+
+        @property
+        def shape(self) -> tuple[int, int, int]:
+            return (n_f, src_t, src_n)
+
+        def iter_factor_chunks(self, chunk_size: int | None = None):
+            assert chunk_size is not None
+            if chunk_size * src_t * src_n * 4 > tight_factor_budget:
+                raise ValueError(f"fallback factor chunk_size={chunk_size} exceeded budget")
+            seen_factor_chunks.append(chunk_size)
+            for s in range(0, n_f, chunk_size):
+                yield s, min(s + chunk_size, n_f), arr[s : min(s + chunk_size, n_f)]
+
+    seen_factor_chunks.clear()
+    iter_only_adapter = _KeyAlignedCubeAdapter(
+        _IterOnlyStrictSrcCube(),
+        date_indices=sub_d,
+        stock_indices=sub_s,
+        dates=[src_dates[int(i)] for i in sub_d],
+        stocks=[src_stocks[int(j)] for j in sub_s],
+        factor_names=fnames,
+        max_chunk_bytes=tight_factor_budget,
+    )
+    sl = iter_only_adapter.read_date_slice(0, 2)
+    assert sl.shape == (n_f, 2, sub_s.size)
+    assert seen_factor_chunks
+    assert all(c <= 2 for c in seen_factor_chunks)

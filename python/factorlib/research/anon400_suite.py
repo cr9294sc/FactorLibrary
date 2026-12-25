@@ -56,7 +56,11 @@ from factorlib.core.preprocess import quantile_members
 from factorlib.core.probe import PostprocessStep, apply_postprocess_pipeline
 from factorlib.core.registry import FactorMetricsRecord, FactorRecord, FactorRegistry
 from factorlib.markets.profile import PanelSpec
-from factorlib.markets.stocks.anon400.cube import Anon400Cube, open_anon400_cube
+from factorlib.markets.stocks.anon400.cube import (
+    DEFAULT_MAX_CHUNK_BYTES,
+    Anon400Cube,
+    open_anon400_cube,
+)
 from factorlib.markets.stocks.anon400.decoder import (
     PURE_RQ_CAUSAL_FIELDS,
     DecoderConfig,
@@ -70,6 +74,7 @@ from factorlib.markets.stocks.anon400.decoder import (
 from factorlib.markets.stocks.anon400.xray import (
     Anon400CubeLike,
     BarraXRayConfig,
+    _clamp_chunk_size,
     run_barra_xray,
 )
 from factorlib.markets.stocks.ares_bridge import BARRA_FACTOR_ORDER, BARRA_STYLE_FACTORS
@@ -656,22 +661,31 @@ def _build_ex_ante_composite_signal(
     ex_ante_mask: np.ndarray,
     *,
     clip: float = 4.0,
-    chunk_size: int = 16,
+    chunk_size: int | None = 16,
+    max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """流式构造严格因果（仅用 T 日截面）的 anon400 等权截面 Z-score 复合信号。"""
     n_f, n_t, n_n = cube.shape
+    src = getattr(cube, "_source", None)
+    src_shape = getattr(src, "shape", None)
+    if src_shape is not None and len(src_shape) == 3:
+        slice_bytes = max(1, int(src_shape[1]) * int(src_shape[2]) * 4)
+    else:
+        slice_bytes = max(1, n_t * n_n * 4)
+    eff_chunk_size = _clamp_chunk_size(
+        chunk_size,
+        slice_bytes=slice_bytes,
+        max_chunk_bytes=max_chunk_bytes,
+    )
     mask = np.asarray(ex_ante_mask, dtype=bool)
     sum_z = np.zeros((n_t, n_n), dtype=np.float64)
     cnt_z = np.zeros((n_t, n_n), dtype=np.int32)
     n_used = 0
 
-    for raw_chunk in cube.iter_factor_chunks(chunk_size):
-        if hasattr(raw_chunk, "values"):
-            vals = np.asarray(raw_chunk.values, dtype=np.float64)
-        else:
-            vals = np.asarray(raw_chunk[2], dtype=np.float64)
-        for li in range(vals.shape[0]):
-            mat = vals[li]
+    for raw_chunk in cube.iter_factor_chunks(eff_chunk_size):
+        raw_vals = raw_chunk.values if hasattr(raw_chunk, "values") else raw_chunk[2]
+        for li in range(int(raw_vals.shape[0])):
+            mat = np.asarray(raw_vals[li], dtype=np.float64)
             valid = mask & np.isfinite(mat)
             cnt_row = np.sum(valid, axis=1, keepdims=True)
             safe_mat = np.where(valid, mat, 0.0)
@@ -728,6 +742,7 @@ class _KeyAlignedCubeAdapter:
         dates: Sequence[str],
         stocks: Sequence[str],
         factor_names: Sequence[str],
+        max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
     ) -> None:
         self._source = source
         self._d_idx = np.asarray(date_indices, dtype=np.int64)
@@ -735,6 +750,18 @@ class _KeyAlignedCubeAdapter:
         self._dates = tuple(str(d)[:10] for d in dates)
         self._stocks = tuple(str(s) for s in stocks)
         self._factor_names = tuple(str(n) for n in factor_names)
+        self._max_chunk_bytes = int(max_chunk_bytes)
+
+    def _source_factor_slice_bytes(self) -> int:
+        if isinstance(self._source, np.ndarray):
+            return max(
+                1,
+                int(self._source.shape[1])
+                * int(self._source.shape[2])
+                * int(self._source.dtype.itemsize),
+            )
+        src_shape = self._source.shape
+        return max(1, int(src_shape[1]) * int(src_shape[2]) * 4)
 
     @property
     def dates(self) -> tuple[str, ...]:
@@ -768,7 +795,12 @@ class _KeyAlignedCubeAdapter:
             ]
             return np.stack(parts, axis=1)
         out = np.empty((len(self._factor_names), sub_d.size, len(self._stocks)), dtype=np.float32)
-        for raw_chunk in self._source.iter_factor_chunks(16):
+        fallback_step = _clamp_chunk_size(
+            16,
+            slice_bytes=self._source_factor_slice_bytes(),
+            max_chunk_bytes=self._max_chunk_bytes,
+        )
+        for raw_chunk in self._source.iter_factor_chunks(fallback_step):
             if hasattr(raw_chunk, "values"):
                 c_start, c_stop, vals = int(raw_chunk.start), int(raw_chunk.stop), raw_chunk.values
             else:
@@ -777,7 +809,11 @@ class _KeyAlignedCubeAdapter:
         return out
 
     def iter_factor_chunks(self, chunk_size: int | None = None) -> Any:
-        step = max(1, int(chunk_size or 16))
+        step = _clamp_chunk_size(
+            16 if chunk_size is None else chunk_size,
+            slice_bytes=self._source_factor_slice_bytes(),
+            max_chunk_bytes=self._max_chunk_bytes,
+        )
         if isinstance(self._source, np.ndarray):
             n_f = int(self._source.shape[0])
             for start in range(0, n_f, step):
@@ -1938,6 +1974,7 @@ def _make_streaming_group_provider(
     cube_stock_indices: np.ndarray | None,
     signal_mask: np.ndarray,
     chunk_days: int,
+    max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
 ) -> Any:
     """按交易日分块惰性生成 `DateFeatureChunk`，绝不一次性物化完整 `(T, N, F)` 或 `fused` 数组。"""
     from factorlib.markets.stocks.anon400.models import DateFeatureChunk, array_chunk_provider
@@ -1958,14 +1995,19 @@ def _make_streaming_group_provider(
         )
         n_syms = int(c_si.size)
         n_anon = anon_cube.n_factors
+        eff_chunk_days = _clamp_chunk_size(
+            chunk_days,
+            slice_bytes=max(1, n_anon * int(anon_cube.n_stocks) * 4),
+            max_chunk_bytes=max_chunk_bytes,
+        )
 
         def _cube_provider(day_indices: np.ndarray) -> Any:
             days = np.asarray(day_indices, dtype=np.int64)
             is_full_stocks = bool(
                 n_syms == anon_cube.n_stocks and np.array_equal(c_si, np.arange(n_syms))
             )
-            for start in range(0, days.size, chunk_days):
-                sub = days[start : start + chunk_days]
+            for start in range(0, days.size, eff_chunk_days):
+                sub = days[start : start + eff_chunk_days]
                 raw_dates = c_di[sub]
                 if raw_dates.size > 0 and int(raw_dates[-1] - raw_dates[0]) == raw_dates.size - 1:
                     raw_slice = anon_cube.read_date_slice(int(raw_dates[0]), int(raw_dates[-1]) + 1)

@@ -39,6 +39,10 @@ from factorlib.core.errors import ConfigError, DataAlignmentError
 from factorlib.core.io import write_parquet_atomic
 from factorlib.core.labels import parse_label_horizon, validate_trading_dates
 from factorlib.core.overfitting_audit import compute_dsr
+from factorlib.markets.stocks.anon400.cube import (
+    DEFAULT_MAX_CHUNK_BYTES,
+    HARD_MAX_CHUNK_BYTES,
+)
 from factorlib.markets.stocks.ares_bridge import BARRA_STYLE_FACTORS
 
 WeightScheme = Literal["sqrt_mkt_cap", "equal"]
@@ -87,6 +91,23 @@ def _unpack_factor_chunk(chunk: Any) -> tuple[int, int, np.ndarray]:
         return int(chunk.start), int(chunk.stop), np.asarray(chunk.values)
     start, stop, values = chunk
     return int(start), int(stop), np.asarray(values)
+
+
+def _clamp_chunk_size(
+    requested: int | None,
+    *,
+    slice_bytes: int,
+    max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
+) -> int:
+    """将请求的分块大小夹紧至 ``max_chunk_bytes``（且不超过 ``HARD_MAX_CHUNK_BYTES``）安全预算内。"""
+    budget = min(int(max_chunk_bytes), HARD_MAX_CHUNK_BYTES)
+    if isinstance(max_chunk_bytes, bool) or budget <= 0:
+        raise ConfigError(f"max_chunk_bytes 必须为正整数，实际 {max_chunk_bytes}")
+    safe_slice = max(1, int(slice_bytes))
+    cap = max(1, budget // safe_slice)
+    if requested is None:
+        return cap
+    return min(max(1, int(requested)), cap)
 
 
 class _ArrayCubeAdapter:
@@ -1935,6 +1956,7 @@ def run_barra_xray(
     style_names: Sequence[str] | None = None,
     config: BarraXRayConfig | None = None,
     output_path: str | Path | None = None,
+    max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
 ) -> BarraXRayReport:
     """对匿名因子立方体运行分块 Barra CNE5 XRay 诊断剖析。
 
@@ -2647,11 +2669,16 @@ def run_barra_xray(
         return slice_records
 
     records: list[FactorXRayRecord] = []
+    date_budget = min(320_000_000, int(max_chunk_bytes), HARD_MAX_CHUNK_BYTES)
     read_date_slice = getattr(cube_if, "read_date_slice", None)
     if callable(read_date_slice):
         # 优先按日期分块一次处理全部因子，使同日 Barra 设计矩阵分解与排序跨全部 400 因子共享
         day_bytes = max(1, n_f * n_n * 4)
-        eff_date_step = min(cfg.date_chunk_size, max(1, 320_000_000 // day_bytes))
+        eff_date_step = _clamp_chunk_size(
+            cfg.date_chunk_size,
+            slice_bytes=day_bytes,
+            max_chunk_bytes=date_budget,
+        )
         records = _process_factor_slice(
             0,
             n_f,
@@ -2659,15 +2686,27 @@ def run_barra_xray(
             eff_date_step,
         )
     else:
-        for raw_chunk in cube_if.iter_factor_chunks(cfg.factor_chunk_size):
+        factor_slice_bytes = max(1, n_t * n_n * 4)
+        eff_factor_step = _clamp_chunk_size(
+            cfg.factor_chunk_size,
+            slice_bytes=factor_slice_bytes,
+            max_chunk_bytes=max_chunk_bytes,
+        )
+        for raw_chunk in cube_if.iter_factor_chunks(eff_factor_step):
             f_start, f_end, f_chunk = _unpack_factor_chunk(raw_chunk)
             chunk_view = np.asarray(f_chunk)
+            chunk_day_bytes = max(1, (f_end - f_start) * n_n * 4)
+            eff_date_step = _clamp_chunk_size(
+                cfg.date_chunk_size,
+                slice_bytes=chunk_day_bytes,
+                max_chunk_bytes=date_budget,
+            )
             records.extend(
                 _process_factor_slice(
                     f_start,
                     f_end,
                     lambda ts, te, cv=chunk_view: cv[:, ts:te, :],
-                    cfg.date_chunk_size,
+                    eff_date_step,
                 )
             )
 

@@ -230,18 +230,18 @@ check_cli_domain() {
 check_scripts() {
     log_info "Gate 7: 校验 factorlib 顶层、各域及叶子命令..."
     factorlib --help > /dev/null
-    check_cli_domain data build-futures build-stocks-rq build-stocks-barra build-member-ext download-rq audit validate
-    check_cli_domain factor catalog probe init-seeds register-pool
-    check_cli_domain train gp ml dl pipeline
+    check_cli_domain data build-futures build-stocks-rq build-stocks-barra build-member-ext download-rq audit validate build-anon400
+    check_cli_domain factor catalog probe init-seeds register-pool xray decode
+    check_cli_domain train gp ml dl pipeline ridge-highdim
     check_cli_domain backtest futures stocks
     check_cli_domain audit overfitting
-    check_cli_domain research stocks futures
+    check_cli_domain research stocks futures anon400
     if factorlib unknown-domain >/dev/null 2>&1; then
         log_fail "factorlib 非法子命令意外返回成功"
     fi
     factorlib factor probe --list-fixtures >/dev/null
     factorlib factor probe --fixture Volume_Price_2_H5_2 --synthetic >/dev/null
-    log_pass "顶层、6 域、20 个叶子命令、非法命令退出及合成探针检查通过"
+    log_pass "顶层、6 域、25 个叶子命令、非法命令退出及合成探针检查通过"
 }
 
 # ------------------------------------------------------------------------------

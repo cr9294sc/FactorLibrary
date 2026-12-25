@@ -24,12 +24,13 @@ DOMAINS = {
         "download-rq",
         "audit",
         "validate",
+        "build-anon400",
     ),
-    "factor": ("catalog", "probe", "init-seeds", "register-pool"),
-    "train": ("gp", "ml", "dl", "pipeline"),
+    "factor": ("catalog", "probe", "init-seeds", "register-pool", "xray", "decode"),
+    "train": ("gp", "ml", "dl", "pipeline", "ridge-highdim"),
     "backtest": ("futures", "stocks"),
     "audit": ("overfitting",),
-    "research": ("stocks", "futures"),
+    "research": ("stocks", "futures", "anon400"),
 }
 
 
@@ -49,7 +50,9 @@ def test_help(path: str, capsys: pytest.CaptureFixture[str]) -> None:
     assert f"factorlib {path}".strip() in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("argv", [("unknown",), ("data", "unknown"), ("audit", "overfitting")])
+@pytest.mark.parametrize(
+    "argv", [("unknown",), ("data", "unknown"), ("audit", "overfitting"), ("research", "anon400")]
+)
 def test_invalid_arguments(argv: tuple[str, ...], capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as exc:
         cli_main(argv)
@@ -194,3 +197,155 @@ def test_research_forwarding(
     expected, other = (stocks, futures) if market == "stocks" else (futures, stocks)
     expected.assert_called_once_with(options, root=tmp_path.resolve())
     other.assert_not_called()
+
+
+def test_anon400_cli_synthetic_end_to_end(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root_args = ["--root", str(tmp_path)]
+
+    # 1. data build-anon400
+    assert (
+        cli_main([*root_args, "data", "build-anon400", "--synthetic", "--output-dir", "cube_out"])
+        == 0
+    )
+    cube_out = json.loads(capsys.readouterr().out)
+    assert cube_out["exit_status"] == "completed"
+    assert cube_out["shape"] == [4, 6, 12]
+    assert (tmp_path / "cube_out/meta.json").is_file()
+
+    # 2. factor xray
+    assert (
+        cli_main(
+            [
+                *root_args,
+                "factor",
+                "xray",
+                "--synthetic",
+                "--output",
+                "xray_out/anon400_xray.parquet",
+            ]
+        )
+        == 0
+    )
+    xray_out = json.loads(capsys.readouterr().out)
+    assert xray_out["exit_status"] == "completed"
+    assert xray_out["wrote_formal_registry"] is False
+    assert (tmp_path / "xray_out/anon400_xray.parquet").is_file()
+    assert (tmp_path / "xray_out/manifest.json").is_file()
+
+    # 3. factor decode
+    assert (
+        cli_main(
+            [
+                *root_args,
+                "factor",
+                "decode",
+                "--synthetic",
+                "--min-candidates",
+                "250",
+                "--output-dir",
+                "decode_out",
+            ]
+        )
+        == 0
+    )
+    decode_out = json.loads(capsys.readouterr().out)
+    assert decode_out["exit_status"] == "completed"
+    assert decode_out["wrote_formal_registry"] is False
+    assert decode_out["params"]["dictionary_effective_count"] >= 250
+    assert (tmp_path / "decode_out/anon400_decode.parquet").is_file()
+    assert (tmp_path / "decode_out/manifest.json").is_file()
+
+    # 4. train ridge-highdim
+    assert (
+        cli_main(
+            [
+                *root_args,
+                "train",
+                "ridge-highdim",
+                "--synthetic",
+                "--target-label",
+                "y_5",
+                "--alphas",
+                "1.0,10.0",
+                "--output-dir",
+                "ridge_out",
+            ]
+        )
+        == 0
+    )
+    ridge_out = json.loads(capsys.readouterr().out)
+    assert ridge_out["exit_status"] == "completed"
+    assert ridge_out["wrote_formal_registry"] is False
+    assert (tmp_path / "ridge_out/metadata.json").is_file()
+    assert (tmp_path / "ridge_out/ridge_weights.npz").is_file()
+
+    # 5. research anon400 --exp 1|2|3|4
+    for exp_id in ("1", "2", "3", "4"):
+        assert (
+            cli_main(
+                [
+                    *root_args,
+                    "research",
+                    "anon400",
+                    "--exp",
+                    exp_id,
+                    "--synthetic",
+                    "--device",
+                    "cpu",
+                    "--out-dir",
+                    "research_out",
+                ]
+            )
+            == 0
+        )
+        res_out = json.loads(capsys.readouterr().out)
+        assert res_out["experiment"] == f"exp{exp_id}"
+        assert Path(res_out["manifest_path"]).is_file()
+        if exp_id == "3":
+            assert res_out["subtasks"]["3c_capacity"]["status"] == "paused_insufficient_data"
+
+    # 默认诊断模式绝不创建或写入正式注册库
+    assert not (tmp_path / "data/registry/factors.sqlite").exists()
+
+
+@pytest.mark.parametrize("feature_group", ["whitebox", "fused"])
+def test_ridge_highdim_rejects_whitebox_or_fused_without_rq_panel(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], feature_group: str
+) -> None:
+    rc = cli_main(
+        [
+            "--root",
+            str(tmp_path),
+            "train",
+            "ridge-highdim",
+            "--feature-group",
+            feature_group,
+            "--output-dir",
+            "ridge_err",
+        ]
+    )
+    assert rc == 1
+    assert "--rq-panel" in capsys.readouterr().err
+
+
+def test_pure_cpu_anon400_cli_commands_do_not_import_torch(tmp_path: Path) -> None:
+    import sys
+
+    script = (
+        "import sys; from pathlib import Path; from factorlib.cli import main; "
+        f"root = Path({str(tmp_path)!r}); "
+        "assert main(['--root', str(root), 'data', 'build-anon400', '--synthetic', '--output-dir', 'c']) == 0; "
+        "assert main(['--root', str(root), 'factor', 'xray', '--synthetic', '--output', 'x/xray.parquet']) == 0; "
+        "assert main(['--root', str(root), 'factor', 'decode', '--synthetic', '--min-candidates', '250', '--output-dir', 'd']) == 0; "
+        "assert 'torch' not in sys.modules, 'torch should not be imported by pure-CPU commands'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

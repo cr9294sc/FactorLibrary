@@ -65,6 +65,7 @@ def register_train_subparser(commands: argparse._SubParsersAction) -> None:
         ("ml", _ml_parser(), run_ml_cli),
         ("dl", _dl_parser(), run_dl_cli),
         ("pipeline", pipeline.build_pipeline_parser(), _run_pipeline),
+        ("ridge-highdim", _ridge_highdim_parser(), run_ridge_highdim_cli),
     ):
         leaf = leaves.add_parser(name, parents=[parser], add_help=False, help=parser.description)
         if name == "pipeline":
@@ -1172,3 +1173,290 @@ def run_dl_cli(args: argparse.Namespace, root_dir: Path | None = None) -> int:
         tracker.update_heartbeat(log_tail="\n".join(log_lines[-30:]))
         tracker.finish(status="failed")
         return 1
+
+
+def _ridge_highdim_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="anon400 高维流式 float64 Ridge 训练入口（默认仅诊断不写正式注册库）"
+    )
+    parser.add_argument("--cube-dir", type=Path, default=Path("data/derived/stocks/anon400"))
+    parser.add_argument("--panel", type=Path, default=Path("data/derived/stocks/barra"))
+    parser.add_argument(
+        "--rq-panel",
+        type=Path,
+        default=None,
+        help="纯 rq 面板目录（非合成模式下 --feature-group 为 whitebox 或 fused 时必填）",
+    )
+    parser.add_argument("--target-label", type=str, default="y_5")
+    parser.add_argument("--feature-group", choices=["anon", "whitebox", "fused"], default="anon")
+    parser.add_argument("--train-end", type=str, default="2021-12-31")
+    parser.add_argument("--val-start", type=str, default="2022-01-01")
+    parser.add_argument("--val-end", type=str, default="2022-12-31")
+    parser.add_argument("--test-start", type=str, default="2023-01-01")
+    parser.add_argument("--test-end", type=str, default="2024-12-31")
+    parser.add_argument("--alphas", type=str, default=None, help="逗号分隔正则化网格")
+    parser.add_argument("--target-transform", choices=["rank_gauss", "none"], default="rank_gauss")
+    parser.add_argument("--fit-intercept", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--standardize-features", action="store_true")
+    parser.add_argument("--chunk-days", type=int, default=32)
+    parser.add_argument("--min-names", type=int, default=5)
+    parser.add_argument("--output-dir", type=Path, default=Path("runs/anon400_ridge"))
+    parser.add_argument("--synthetic", action="store_true", help="使用小型合成网格执行流式 Ridge")
+    parser.add_argument(
+        "--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"]
+    )
+    return parser
+
+
+def run_ridge_highdim_cli(args: argparse.Namespace, root_dir: Path | None = None) -> int:
+    import numpy as np
+
+    from factorlib.markets.stocks.anon400.cube import open_anon400_cube
+    from factorlib.markets.stocks.anon400.models import (
+        DEFAULT_RIDGE_ALPHAS,
+        StreamingRidgeConfig,
+        array_chunk_provider,
+        build_calendar_split,
+        fit_predict_streaming_ridge,
+    )
+    from factorlib.markets.stocks.profile import StocksProfile
+    from factorlib.research.anon400_suite import build_synthetic_anon400_workspace
+
+    root = (root_dir or Path.cwd()).resolve()
+    out_dir = args.output_dir if args.output_dir.is_absolute() else (root / args.output_dir)
+    alphas = (
+        tuple(float(x.strip()) for x in args.alphas.split(",") if x.strip())
+        if args.alphas
+        else DEFAULT_RIDGE_ALPHAS
+    )
+    horizon = parse_label_horizon(args.target_label)
+
+    if args.synthetic:
+        ws = build_synthetic_anon400_workspace(n_days=70, n_stocks=36, n_anon_factors=6)
+        if args.target_label not in ws.labels:
+            raise KeyError(f"合成工作空间缺少标签 {args.target_label!r}")
+        if args.feature_group == "whitebox":
+            x_tnf = ws.whitebox_features
+            feat_names = ws.whitebox_feature_names
+        elif args.feature_group == "fused":
+            x_tnf = np.concatenate(
+                [ws.whitebox_features, np.transpose(ws.anon_cube, (1, 2, 0))], axis=-1
+            )
+            feat_names = ws.whitebox_feature_names + ws.factor_names
+        else:
+            x_tnf = np.transpose(ws.anon_cube, (1, 2, 0))
+            feat_names = ws.factor_names
+        cfg = StreamingRidgeConfig(
+            alphas=alphas,
+            fit_intercept=args.fit_intercept,
+            target_transform=args.target_transform,
+            standardize_features=args.standardize_features,
+            min_names_per_day=args.min_names,
+            chunk_days=args.chunk_days,
+            feature_group=args.feature_group,
+            target_label=args.target_label,
+            data_fingerprint=ws.data_fingerprint,
+        )
+        split = build_calendar_split(
+            ws.dates,
+            train_end=ws.dates[int(len(ws.dates) * 0.45)],
+            val_start=ws.dates[int(len(ws.dates) * 0.45) + horizon + 2],
+            val_end=ws.dates[int(len(ws.dates) * 0.68)],
+            test_start=ws.dates[int(len(ws.dates) * 0.68) + horizon + 2],
+            test_end=ws.dates[-1],
+            horizon=horizon,
+        )
+        provider = array_chunk_provider(x_tnf, ws.barra_panel.mask, chunk_days=cfg.chunk_days)
+        res = fit_predict_streaming_ridge(
+            provider,
+            ws.labels[args.target_label],
+            ws.dates,
+            split,
+            config=cfg,
+            feature_names=feat_names,
+        )
+    else:
+        from collections.abc import Iterator
+
+        from factorlib.core.errors import ConfigError
+        from factorlib.markets.stocks.anon400.decoder import load_pure_rq_panel
+        from factorlib.markets.stocks.anon400.models import DateFeatureChunk
+
+        if args.feature_group in ("whitebox", "fused") and args.rq_panel is None:
+            raise ConfigError(
+                f"非合成模式下 --feature-group={args.feature_group!r} 必须显式提供 --rq-panel，"
+                "严禁静默以 anon 特征替代"
+            )
+
+        panel_dir = args.panel if args.panel.is_absolute() else (root / args.panel)
+        barra_panel = StocksProfile(root=root).load_panel(
+            PanelSpec(version="barra", panel_dir=panel_dir)
+        )
+        if args.target_label not in barra_panel.labels:
+            raise KeyError(f"面板 {panel_dir} 缺少目标标签 {args.target_label!r}")
+
+        b_dmap = {str(d)[:10]: i for i, d in enumerate(barra_panel.dates)}
+        b_smap = {str(s).split(".", 1)[0].zfill(6): j for j, s in enumerate(barra_panel.symbols)}
+        wb_field_candidates = (
+            "c2c_ret",
+            "daily_derived_returns_intra",
+            "log_amount",
+            "turnover_rate",
+        )
+
+        cube = None
+        try:
+            if args.feature_group in ("anon", "fused"):
+                cube_dir = args.cube_dir if args.cube_dir.is_absolute() else (root / args.cube_dir)
+                cube = open_anon400_cube(cube_dir)
+                c_dmap = {d: i for i, d in enumerate(cube.dates)}
+                c_smap = {s: j for j, s in enumerate(cube.stocks)}
+            else:
+                c_dmap = {}
+                c_smap = {}
+
+            rq_panel = None
+            if args.feature_group in ("whitebox", "fused"):
+                assert args.rq_panel is not None
+                rq_dir = args.rq_panel if args.rq_panel.is_absolute() else (root / args.rq_panel)
+                rq_panel = load_pure_rq_panel(
+                    root=root, panel_dir=rq_dir, fields_subset=wb_field_candidates
+                )
+                r_dmap = {str(d)[:10]: i for i, d in enumerate(rq_panel.dates)}
+                r_smap = {
+                    str(s).split(".", 1)[0].zfill(6): j for j, s in enumerate(rq_panel.symbols)
+                }
+            else:
+                r_dmap = {}
+                r_smap = {}
+
+            date_sets = [set(b_dmap)]
+            sym_sets = [set(b_smap)]
+            if cube is not None:
+                date_sets.append(set(c_dmap))
+                sym_sets.append(set(c_smap))
+            if rq_panel is not None:
+                date_sets.append(set(r_dmap))
+                sym_sets.append(set(r_smap))
+
+            common_dates = sorted(set.intersection(*date_sets))
+            common_syms = sorted(set.intersection(*sym_sets))
+            b_di = np.array([b_dmap[d] for d in common_dates], dtype=np.int64)
+            b_si = np.array([b_smap[s] for s in common_syms], dtype=np.int64)
+            target_mat = np.asarray(
+                barra_panel.labels[args.target_label][np.ix_(b_di, b_si)], dtype=np.float64
+            )
+            sig_mask = barra_panel.mask[np.ix_(b_di, b_si)].copy()
+
+            wb_names: tuple[str, ...] = ()
+            wb_arr: np.ndarray | None = None
+            if rq_panel is not None:
+                r_di = np.array([r_dmap[d] for d in common_dates], dtype=np.int64)
+                r_si = np.array([r_smap[s] for s in common_syms], dtype=np.int64)
+                wb_names = tuple(f for f in wb_field_candidates if f in rq_panel.fields)
+                wb_arr = np.stack(
+                    [rq_panel.fields[f][np.ix_(r_di, r_si)].astype(np.float32) for f in wb_names],
+                    axis=-1,
+                )
+                wb_cnt = np.sum(np.isfinite(wb_arr), axis=-1)
+                sig_mask &= (wb_cnt > 0) & ((wb_cnt / max(1, len(wb_names))) >= 0.5)
+
+            c_di = np.empty(0, dtype=np.int64)
+            c_si = np.empty(0, dtype=np.int64)
+            if cube is not None:
+                c_di = np.array([c_dmap[d] for d in common_dates], dtype=np.int64)
+                c_si = np.array([c_smap[s] for s in common_syms], dtype=np.int64)
+                sig_mask &= cube.build_signal_mask()[np.ix_(c_di, c_si)]
+
+            fingerprint = (
+                cube.manifest_fingerprint
+                if cube is not None
+                else str(rq_panel.meta.get("config_hash", "rq"))
+                if rq_panel is not None
+                else "unspecified"
+            )
+            cfg = StreamingRidgeConfig(
+                alphas=alphas,
+                fit_intercept=args.fit_intercept,
+                target_transform=args.target_transform,
+                standardize_features=args.standardize_features,
+                min_names_per_day=args.min_names,
+                chunk_days=args.chunk_days,
+                feature_group=args.feature_group,
+                target_label=args.target_label,
+                data_fingerprint=fingerprint,
+            )
+            split = build_calendar_split(
+                common_dates,
+                train_end=args.train_end,
+                val_start=args.val_start,
+                val_end=args.val_end,
+                test_start=args.test_start,
+                test_end=args.test_end,
+                horizon=horizon,
+            )
+
+            common_syms_len = len(common_syms)
+            if args.feature_group == "whitebox":
+                assert wb_arr is not None
+                provider: Any = array_chunk_provider(wb_arr, sig_mask, chunk_days=cfg.chunk_days)
+                feat_names_out: tuple[str, ...] = wb_names
+            else:
+                assert cube is not None
+                active_cube = cube
+
+                def _stream_provider(day_indices: np.ndarray) -> Iterator[DateFeatureChunk]:
+                    for start in range(0, day_indices.size, cfg.chunk_days):
+                        sub = day_indices[start : start + cfg.chunk_days]
+                        raw_dates = c_di[sub]
+                        anon_blk = np.empty(
+                            (sub.size, common_syms_len, active_cube.n_factors), dtype=np.float32
+                        )
+                        for loc_i, raw_t in enumerate(raw_dates.tolist()):
+                            anon_blk[loc_i] = active_cube.read_date(raw_t)[:, c_si].T
+                        if args.feature_group == "fused":
+                            assert wb_arr is not None
+                            x_blk = np.concatenate([wb_arr[sub], anon_blk], axis=-1)
+                        else:
+                            x_blk = anon_blk
+                        yield DateFeatureChunk(
+                            day_indices=sub,
+                            X=x_blk,
+                            signal_mask=sig_mask[sub],
+                        )
+
+                provider = _stream_provider
+                feat_names_out = (
+                    wb_names + active_cube.factor_names
+                    if args.feature_group == "fused"
+                    else active_cube.factor_names
+                )
+
+            res = fit_predict_streaming_ridge(
+                provider,
+                target_mat,
+                common_dates,
+                split,
+                config=cfg,
+                feature_names=feat_names_out,
+            )
+        finally:
+            if cube is not None:
+                cube.close()
+
+    artifacts = res.save_artifacts(out_dir)
+    _print_result(
+        {
+            "exit_status": res.metadata.exit_status,
+            "best_alpha": res.best_alpha,
+            "solver_used": res.solver_used,
+            "condition_number": res.condition_number,
+            "relative_residual": res.relative_residual,
+            "val_metrics": res.val_metrics,
+            "test_metrics": res.test_metrics,
+            "wrote_formal_registry": False,
+            "artifacts": {k: str(v) for k, v in artifacts.items()},
+            "metadata": res.metadata.to_dict(),
+        }
+    )
+    return 0

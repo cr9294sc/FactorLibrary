@@ -96,6 +96,23 @@ def register_data_subparser(subparsers: argparse._SubParsersAction) -> None:
     validate.add_argument("--panel-dir", type=Path)
     validate.add_argument("--json", action="store_true")
 
+    anon = commands.add_parser("build-anon400", help="构建 anon400 独立 float32 memmap 立方体")
+    anon.set_defaults(handler=_build_anon400)
+    anon.add_argument("--raw-dir", type=Path, default=Path("data/raw/stocks/anon400"))
+    anon.add_argument("--output-dir", type=Path, default=None, help="立方体派生目录")
+    anon.add_argument("--rq-panel", type=Path, default=None, help="可选 rq 参考面板目录")
+    anon.add_argument("--barra-panel", type=Path, default=None, help="可选 barra 参考面板目录")
+    anon.add_argument("--min-feature-coverage", type=float, default=0.5)
+    anon.add_argument("--verify-sha256", action=argparse.BooleanOptionalAction, default=True)
+    anon.add_argument("--strict-order", action=argparse.BooleanOptionalAction, default=True)
+    anon.add_argument("--batch-size", type=int, default=500_000)
+    anon.add_argument("--force", action="store_true")
+    anon.add_argument("--keep-previous", action="store_true")
+    anon.add_argument(
+        "--synthetic", action="store_true", help="使用小型合成原始分列 Parquet 构建立方体"
+    )
+    anon.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
+
 
 def _download(args: argparse.Namespace, root: Path) -> int:
     from factorlib.markets.stocks.download_rq import run_download_rq
@@ -450,3 +467,166 @@ def _validate(args: argparse.Namespace, root: Path) -> int:
         for report in reports:
             print(report["status"], report.get("panel_dir", ""), report.get("error", ""))
     return int(not ok)
+
+
+def _create_synthetic_anon400_raw(raw_dir: Path) -> None:
+    import hashlib
+
+    import numpy as np
+    import polars as pl
+
+    rng = np.random.default_rng(42)
+    dates_int = [20240102, 20240103, 20240104, 20240105, 20240108, 20240109]
+    stocks = [f"{i + 1:06d}" for i in range(12)]
+    n_t, n_n, n_f = len(dates_int), len(stocks), 4
+    rows = n_t * n_n
+    date_col = np.repeat(np.array(dates_int, dtype=np.int32), n_n)
+    stock_col = stocks * n_t
+
+    train_dir = raw_dir / "train"
+    label_dir = raw_dir / "label"
+    train_dir.mkdir(parents=True, exist_ok=True)
+    label_dir.mkdir(parents=True, exist_ok=True)
+
+    files_meta: list[dict[str, Any]] = []
+    for fi in range(n_f):
+        col = f"factor{fi + 1:03d}"
+        vals = rng.normal(0.0, 1.0, rows).astype(np.float64)
+        vals[::17] = np.nan
+        rel = f"train/{col}.parquet"
+        full = raw_dir / rel
+        pl.DataFrame({"date": date_col, "stock": stock_col, col: vals}).write_parquet(full)
+        sha = hashlib.sha256(full.read_bytes()).hexdigest()
+        fin = int(np.count_nonzero(np.isfinite(vals)))
+        files_meta.append(
+            {
+                "file": rel,
+                "column": col,
+                "rows": rows,
+                "bytes": full.stat().st_size,
+                "sha256": sha,
+                "finite_values": fin,
+                "nan_values": rows - fin,
+                "positive_infinity": 0,
+                "negative_infinity": 0,
+            }
+        )
+
+    lbl_vals = rng.normal(0.0, 0.01, rows).astype(np.float64)
+    lbl_vals[-n_n:] = np.nan
+    lbl_rel = "label/label.parquet"
+    lbl_full = raw_dir / lbl_rel
+    pl.DataFrame({"date": date_col, "stock": stock_col, "label": lbl_vals}).write_parquet(lbl_full)
+    lbl_fin = int(np.count_nonzero(np.isfinite(lbl_vals)))
+    files_meta.append(
+        {
+            "file": lbl_rel,
+            "column": "label",
+            "rows": rows,
+            "bytes": lbl_full.stat().st_size,
+            "sha256": hashlib.sha256(lbl_full.read_bytes()).hexdigest(),
+            "finite_values": lbl_fin,
+            "nan_values": rows - lbl_fin,
+            "positive_infinity": 0,
+            "negative_infinity": 0,
+        }
+    )
+
+    manifest = {
+        "dataset": "anon400_synthetic",
+        "start_date": dates_int[0],
+        "end_date": dates_int[-1],
+        "trading_days": n_t,
+        "stocks": n_n,
+        "factors": n_f,
+        "rows_per_file": rows,
+        "files": files_meta,
+    }
+    write_json_atomic(raw_dir / "manifest.json", manifest, indent=2)
+
+
+def _build_anon400(args: argparse.Namespace, root: Path) -> int:
+    from factorlib.markets.stocks.anon400.cube import build_anon400_cube
+    from factorlib.ml.dataset import peak_rss_mb
+    from factorlib.research.anon400_suite import get_git_sha_lightweight
+
+    rq_ref = (root / args.rq_panel) if args.rq_panel is not None else None
+    barra_ref = (root / args.barra_panel) if args.barra_panel is not None else None
+
+    if args.synthetic:
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            raw_dir = tmp_path / "raw_anon400"
+            _create_synthetic_anon400_raw(raw_dir)
+            out_dir = (
+                (root / args.output_dir)
+                if args.output_dir is not None
+                else (tmp_path / "derived_anon400")
+            )
+            cube = build_anon400_cube(
+                raw_dir=raw_dir,
+                output_dir=out_dir,
+                rq_panel=rq_ref,
+                barra_panel=barra_ref,
+                min_feature_coverage=args.min_feature_coverage,
+                verify_sha256=args.verify_sha256,
+                strict_order=args.strict_order,
+                batch_size=args.batch_size,
+                force=args.force,
+                keep_previous=args.keep_previous,
+            )
+            try:
+                payload = {
+                    "exit_status": "completed",
+                    "synthetic": True,
+                    "cube_dir": str(out_dir),
+                    "version": cube.version,
+                    "shape": list(cube.shape),
+                    "dtype": str(cube.dtype),
+                    "layout": cube.layout,
+                    "manifest_fingerprint": cube.manifest_fingerprint,
+                    "code_version": get_git_sha_lightweight(),
+                    "peak_ram_mb": peak_rss_mb(),
+                    "alignment_summary": cube.alignment_summary,
+                }
+            finally:
+                cube.close()
+        print(json.dumps(payload, ensure_ascii=False, allow_nan=False))
+        return 0
+
+    raw_dir = args.raw_dir if args.raw_dir.is_absolute() else (root / args.raw_dir)
+    out_dir = (
+        (args.output_dir if args.output_dir.is_absolute() else (root / args.output_dir))
+        if args.output_dir is not None
+        else (root / "data/derived/stocks/anon400")
+    )
+    cube = build_anon400_cube(
+        raw_dir=raw_dir,
+        output_dir=out_dir,
+        rq_panel=rq_ref,
+        barra_panel=barra_ref,
+        min_feature_coverage=args.min_feature_coverage,
+        verify_sha256=args.verify_sha256,
+        strict_order=args.strict_order,
+        batch_size=args.batch_size,
+        force=args.force,
+        keep_previous=args.keep_previous,
+    )
+    try:
+        payload = {
+            "exit_status": "completed",
+            "synthetic": False,
+            "cube_dir": str(out_dir),
+            "version": cube.version,
+            "shape": list(cube.shape),
+            "dtype": str(cube.dtype),
+            "layout": cube.layout,
+            "manifest_fingerprint": cube.manifest_fingerprint,
+            "code_version": get_git_sha_lightweight(),
+            "peak_ram_mb": peak_rss_mb(),
+            "alignment_summary": cube.alignment_summary,
+        }
+    finally:
+        cube.close()
+    print(json.dumps(payload, ensure_ascii=False, allow_nan=False))
+    return 0

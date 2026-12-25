@@ -72,6 +72,43 @@ def register_factor_subparser(subparsers: argparse._SubParsersAction) -> None:
     pool.add_argument("--probe-only", action="store_true")
     pool.add_argument("--no-register", action="store_true")
 
+    xray = commands.add_parser("xray", help="anon400 匿名因子 Barra CNE5 XRay 剖析（仅诊断不入库）")
+    xray.set_defaults(handler=_xray)
+    xray.add_argument("--cube-dir", type=Path, default=Path("data/derived/stocks/anon400"))
+    xray.add_argument("--barra-panel", type=Path, default=Path("data/derived/stocks/barra"))
+    xray.add_argument("--output", type=Path, default=Path("runs/anon400_xray/anon400_xray.parquet"))
+    xray.add_argument("--weight-scheme", choices=["sqrt_mkt_cap", "equal"], default="sqrt_mkt_cap")
+    xray.add_argument("--dev-end-date", type=str, default=None)
+    xray.add_argument("--primary-horizon", type=int, default=5)
+    xray.add_argument("--max-lag", type=int, default=20)
+    xray.add_argument("--factor-chunk-size", type=int, default=16)
+    xray.add_argument("--date-chunk-size", type=int, default=128)
+    xray.add_argument("--min-obs", type=int, default=40)
+    xray.add_argument("--synthetic", action="store_true", help="使用小型合成网格执行 XRay")
+    xray.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
+
+    decode = commands.add_parser(
+        "decode", help="anon400 纯 rq 一级白盒字典匹配解码（禁用 RiskView，仅诊断不入库）"
+    )
+    decode.set_defaults(handler=_decode)
+    decode.add_argument("--cube-dir", type=Path, default=Path("data/derived/stocks/anon400"))
+    decode.add_argument("--rq-panel", type=Path, default=Path("data/derived/stocks/rq"))
+    decode.add_argument("--output-dir", type=Path, default=Path("runs/anon400_decode"))
+    decode.add_argument("--dev-end-date", type=str, default=None)
+    decode.add_argument("--min-candidates", type=int, default=250)
+    decode.add_argument("--fdr-alpha", type=float, default=0.05)
+    decode.add_argument("--high-fidelity-threshold", type=float, default=0.70)
+    decode.add_argument("--partial-threshold", type=float, default=0.30)
+    decode.add_argument("--date-chunk-size", type=int, default=128)
+    decode.add_argument("--candidate-batch-size", type=int, default=32)
+    decode.add_argument("--factor-chunk-size", type=int, default=32)
+    decode.add_argument("--cache-mb", type=int, default=256)
+    decode.add_argument("--dedup-near-duplicates", action="store_true")
+    decode.add_argument("--synthetic", action="store_true", help="使用小型合成纯 rq 网格执行解码")
+    decode.add_argument(
+        "--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"]
+    )
+
 
 def _pool(args: argparse.Namespace, root: Path) -> int:
     from factorlib.markets.stocks.alpha_pool import run_register_alpha_pool
@@ -305,4 +342,254 @@ def _init_seeds(args: argparse.Namespace, root: Path) -> int:
         status = "completed"
     finally:
         registry.finish_run(args.run_id, status=status, n_evaluated=count)
+    return 0
+
+
+def _xray(args: argparse.Namespace, root: Path) -> int:
+    from factorlib.core.io import write_json_atomic
+    from factorlib.core.panel_utils import to_json_safe
+    from factorlib.markets.profile import PanelSpec
+    from factorlib.markets.stocks.anon400.cube import open_anon400_cube
+    from factorlib.markets.stocks.anon400.xray import BarraXRayConfig, run_barra_xray
+    from factorlib.markets.stocks.ares_bridge import BARRA_STYLE_FACTORS
+    from factorlib.markets.stocks.profile import StocksProfile
+    from factorlib.ml.dataset import peak_rss_mb
+    from factorlib.research.anon400_suite import (
+        align_cube_and_barra_panel,
+        build_synthetic_anon400_workspace,
+        get_git_sha_lightweight,
+    )
+
+    out_pq = args.output if args.output.is_absolute() else (root / args.output)
+    manifest_path = out_pq.parent / "manifest.json"
+
+    if args.synthetic:
+        ws = build_synthetic_anon400_workspace(n_days=60, n_stocks=36, n_anon_factors=4)
+        cfg = BarraXRayConfig(
+            weight_scheme=args.weight_scheme,
+            min_obs=min(args.min_obs, 12),
+            min_ic_names=5,
+            min_valid_days=5,
+            max_lag=min(args.max_lag, 8),
+            primary_horizon=args.primary_horizon,
+            factor_chunk_size=args.factor_chunk_size,
+            date_chunk_size=args.date_chunk_size,
+            dev_end_date=args.dev_end_date or ws.dev_end_date,
+        )
+        report = run_barra_xray(
+            cube=ws.anon_cube,
+            style_exposures=ws.style_exposures,
+            industry=ws.industry,
+            mkt_cap=ws.mkt_cap,
+            base_mask=ws.barra_panel.mask,
+            labels=ws.labels,
+            dates=ws.dates,
+            symbols=ws.symbols,
+            factor_names=ws.factor_names,
+            config=cfg,
+            output_path=out_pq,
+        )
+        fingerprint = ws.data_fingerprint
+    else:
+        cube_dir = args.cube_dir if args.cube_dir.is_absolute() else (root / args.cube_dir)
+        barra_dir = (
+            args.barra_panel if args.barra_panel.is_absolute() else (root / args.barra_panel)
+        )
+        cube = open_anon400_cube(cube_dir)
+        try:
+            barra_panel = StocksProfile(root=root).load_panel(
+                PanelSpec(version="barra", panel_dir=barra_dir)
+            )
+            aligned_cube, aligned_barra, *_ = align_cube_and_barra_panel(cube, barra_panel)
+            styles = {
+                s: aligned_barra.fields[f"barra_{s.lower()}"]
+                for s in BARRA_STYLE_FACTORS
+                if f"barra_{s.lower()}" in aligned_barra.fields
+            }
+            cfg = BarraXRayConfig(
+                weight_scheme=args.weight_scheme,
+                min_obs=args.min_obs,
+                primary_horizon=args.primary_horizon,
+                max_lag=args.max_lag,
+                factor_chunk_size=args.factor_chunk_size,
+                date_chunk_size=args.date_chunk_size,
+                dev_end_date=args.dev_end_date,
+            )
+            report = run_barra_xray(
+                cube=aligned_cube,
+                style_exposures=styles,
+                industry=aligned_barra.fields["barra_industry"],
+                mkt_cap=aligned_barra.fields.get("mkt_cap"),
+                base_mask=aligned_barra.mask,
+                labels=aligned_barra.labels,
+                config=cfg,
+                output_path=out_pq,
+            )
+            fingerprint = cube.manifest_fingerprint
+        finally:
+            cube.close()
+
+    manifest = to_json_safe(
+        {
+            "command": "factor xray",
+            "exit_status": "completed",
+            "code_version": get_git_sha_lightweight(),
+            "data_fingerprint": fingerprint,
+            "calendar": {
+                "start": report.dates[0] if report.dates else None,
+                "end": report.dates[-1] if report.dates else None,
+                "n_days": len(report.dates),
+                "dev_end_date": cfg.dev_end_date,
+            },
+            "seeds": [],
+            "params": {
+                "weight_scheme": cfg.weight_scheme,
+                "primary_horizon": cfg.primary_horizon,
+                "max_lag": cfg.max_lag,
+                "min_obs": cfg.min_obs,
+            },
+            "actual_device": "cpu",
+            "peak_ram_mb": peak_rss_mb(),
+            "peak_vram_mb": 0.0,
+            "wrote_formal_registry": False,
+            "output_parquet": str(out_pq),
+            "summary": report.summary,
+        }
+    )
+    write_json_atomic(manifest_path, manifest, indent=2)
+    print(json.dumps(manifest, ensure_ascii=False, allow_nan=False))
+    return 0
+
+
+def _decode(args: argparse.Namespace, root: Path) -> int:
+    from factorlib.core.io import write_json_atomic
+    from factorlib.core.panel_utils import to_json_safe
+    from factorlib.markets.stocks.anon400.cube import open_anon400_cube
+    from factorlib.markets.stocks.anon400.decoder import (
+        PURE_RQ_CAUSAL_FIELDS,
+        DecoderConfig,
+        assert_pure_rq_fields,
+        build_whitebox_dictionary,
+        deduplicate_numerical_near_duplicates,
+        load_pure_rq_panel,
+        run_whitebox_decoder,
+    )
+    from factorlib.ml.dataset import peak_rss_mb
+    from factorlib.research.anon400_suite import (
+        build_synthetic_anon400_workspace,
+        get_git_sha_lightweight,
+    )
+
+    out_dir = args.output_dir if args.output_dir.is_absolute() else (root / args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = out_dir / "manifest.json"
+    dict_manifest_path = out_dir / "dictionary_manifest.json"
+
+    if args.synthetic:
+        ws = build_synthetic_anon400_workspace(n_days=60, n_stocks=36, n_anon_factors=4)
+        assert_pure_rq_fields(list(ws.rq_panel.fields.keys()))
+        dictionary = build_whitebox_dictionary(
+            allowed_fields=[f for f in PURE_RQ_CAUSAL_FIELDS if f in ws.rq_panel.fields],
+            min_candidates=args.min_candidates,
+        )
+        if args.dedup_near_duplicates:
+            dictionary = deduplicate_numerical_near_duplicates(
+                dictionary, ws.rq_panel, sample_dates=min(30, ws.rq_panel.T)
+            )
+        cfg = DecoderConfig(
+            min_names=5,
+            min_valid_days=5,
+            date_chunk_size=min(args.date_chunk_size, 32),
+            candidate_batch_size=args.candidate_batch_size,
+            factor_chunk_size=args.factor_chunk_size,
+            cache_mb=args.cache_mb,
+            dev_end_date=args.dev_end_date or ws.dev_end_date,
+            fdr_alpha=args.fdr_alpha,
+            high_fidelity_threshold=args.high_fidelity_threshold,
+            partial_threshold=args.partial_threshold,
+        )
+        report = run_whitebox_decoder(
+            cube=ws.anon_cube,
+            panel=ws.rq_panel,
+            dictionary=dictionary,
+            dates=ws.dates,
+            symbols=ws.symbols,
+            factor_names=ws.factor_names,
+            config=cfg,
+            output_dir=out_dir,
+        )
+        fingerprint = ws.data_fingerprint
+        date_range = [ws.dates[0], ws.dates[-1]]
+    else:
+        cube_dir = args.cube_dir if args.cube_dir.is_absolute() else (root / args.cube_dir)
+        rq_dir = args.rq_panel if args.rq_panel.is_absolute() else (root / args.rq_panel)
+        cube = open_anon400_cube(cube_dir)
+        try:
+            rq_panel = load_pure_rq_panel(root=root, panel_dir=rq_dir)
+            assert_pure_rq_fields(list(rq_panel.fields.keys()))
+            dictionary = build_whitebox_dictionary(
+                allowed_fields=[f for f in PURE_RQ_CAUSAL_FIELDS if f in rq_panel.fields],
+                min_candidates=args.min_candidates,
+            )
+            if args.dedup_near_duplicates:
+                dictionary = deduplicate_numerical_near_duplicates(dictionary, rq_panel)
+            cfg = DecoderConfig(
+                date_chunk_size=args.date_chunk_size,
+                candidate_batch_size=args.candidate_batch_size,
+                factor_chunk_size=args.factor_chunk_size,
+                cache_mb=args.cache_mb,
+                dev_end_date=args.dev_end_date,
+                fdr_alpha=args.fdr_alpha,
+                high_fidelity_threshold=args.high_fidelity_threshold,
+                partial_threshold=args.partial_threshold,
+            )
+            report = run_whitebox_decoder(
+                cube=cube,
+                panel=rq_panel,
+                dictionary=dictionary,
+                config=cfg,
+                output_dir=out_dir,
+            )
+            fingerprint = cube.manifest_fingerprint
+            date_range = [cube.dates[0], cube.dates[-1]]
+        finally:
+            cube.close()
+
+    write_json_atomic(dict_manifest_path, to_json_safe(dictionary.to_manifest()), indent=2)
+    manifest = to_json_safe(
+        {
+            "command": "factor decode",
+            "exit_status": "completed",
+            "code_version": get_git_sha_lightweight(),
+            "data_fingerprint": fingerprint,
+            "calendar": {
+                "start": date_range[0],
+                "end": date_range[-1],
+                "n_dates_evaluated": report.n_dates_evaluated,
+                "dev_end_date": cfg.dev_end_date,
+            },
+            "seeds": [],
+            "params": {
+                "min_candidates": args.min_candidates,
+                "fdr_alpha": cfg.fdr_alpha,
+                "high_fidelity_threshold": cfg.high_fidelity_threshold,
+                "partial_threshold": cfg.partial_threshold,
+                "dictionary_effective_count": dictionary.stats.effective_count,
+                "dictionary_hash": dictionary.stats.dictionary_hash,
+            },
+            "actual_device": "cpu",
+            "peak_ram_mb": peak_rss_mb(),
+            "peak_vram_mb": 0.0,
+            "wrote_formal_registry": False,
+            "artifacts": {
+                "decode_parquet": str(out_dir / "anon400_decode.parquet"),
+                "decode_summary_json": str(out_dir / "anon400_decode_summary.json"),
+                "dictionary_manifest_json": str(dict_manifest_path),
+                "manifest_json": str(manifest_path),
+            },
+            "summary": report.summary,
+        }
+    )
+    write_json_atomic(manifest_path, manifest, indent=2)
+    print(json.dumps(manifest, ensure_ascii=False, allow_nan=False))
     return 0

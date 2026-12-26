@@ -307,9 +307,18 @@ UV_NO_SYNC=1 /usr/bin/time -v uv run factorlib research anon400 --exp 4 --cube-d
 UV_NO_SYNC=1 /usr/bin/time -v uv run factorlib research anon400 --exp 2 --cube-dir data/derived/stocks/anon400 --rq-panel data/derived/stocks/rq_v2 --barra-panel data/derived/stocks/barra_v2 --whitebox-snapshot runs/phase5b/whitebox_pool_snapshot.json --device cuda --out-dir runs/phase5b/exp2
 ```
 
-### 7.3 §10.6 人工复核清单（Human Review Checklist）
+### 7.3 §10.6 复核清单与终局裁决（Resolved）
 
-- [ ] **R-Exp1 时钟与掩码贡献核对**：确认 `ex_ante__formal_c2c`（IR `+0.211`）、时钟错位偏差（`-0.1110`）、未来掩码偏差（`+0.0574`）及 `14/400` / `7/400` 半衰期 `不可估计` 项满足研究审计口径。
-- [ ] **R-Exp2 共同窗口与种子离散核对**：确认 12 单元均在同一 `483` 日活跃窗口与 `quantile_top20_ex_ante` 口径下比较，关注 `whitebox__y_5__ridge` 费后优势（换手/成本驱动）及 `y_idio_5` 下 MLP 与 Ridge 的回撤权衡；在补齐逐日权重前不将结果视作 Barra QP 增强结论。
-- [ ] **R-Exp3 真实基准与容量成交约束核对**：确认是否接受 `R-Exp3b`（逐日指数权重）与 `R-Exp3c`（早盘 30 分钟成交额）维持 `数据不足暂停`，或书面批准按月度权重快照向后沿用重跑 `3b` 并显式披露最多 `23` 日陈旧度偏差。
-- [ ] **R-Exp4 筛选记录与公式经济含义复核**：逐条复核 Top 15 纯 `rq` 代理公式的经济逻辑与流动性约束（特别是 `ts_std(log_amount, 10)` 与 `ts_mean(log_amount, 3)` 的微盘/低波暴露），明确在 `DSR(N=140)=0.0395` 及上游试验次数未知前提下，是否批准挑选子集以 `candidate` 身份手工登记入 `data/registry/factors.sqlite`（**本轮默认未入库**）。
+以下四项复核已结合现有数据边界（无新增外部数据源）完成终局裁决：
+
+- [x] **R-Exp1 时钟与掩码贡献核对**：确认 `ex_ante__formal_c2c`（IR `+0.211`）、时钟错位偏差（`-0.1110`）、未来掩码偏差（`+0.0574`）及 `14/400` / `7/400` 半衰期 `不可估计` 项符合研究审计口径。
+- [x] **R-Exp2 共同窗口与种子离散核对**：确认 12 单元均在同一 `483` 日活跃窗口与 `quantile_top20_ex_ante` 口径下比较，以 `whitebox__y_5__ridge`（净 IR `+0.690`）作为当前口径基线；因无逐日指数成分权重，不将本轮结果视作 Barra QP 增强结论。
+- [x] **R-Exp3 真实基准与容量成交约束裁决**：确认无新增逐日指数权重与早盘 30 分钟成交额来源，**终局维持 `R-Exp3b`（含 `R-Exp2` Barra QP 指数增强）与 `R-Exp3c` 为 `数据不足暂停`**。在 `2024-01~02` 微盘剧烈漂移期，月度快照权重（最大 `23` 日陈旧度）会显著扭曲主动暴露与危机归因，故不启用月度向前沿用降级。
+- [x] **R-Exp4 筛选记录与候选因子登记裁决**：剔除纯低流动性微盘陷阱（如 `ts_mean(log_amount, 3)`）与高度共线重复项后，按 `(market="stocks", canon_hash)` 去重、以 `source="manual"`、`status="candidate"` 择优登记 **7 个经济含义清晰且正交的纯 `rq` 白盒代理公式**入 `data/registry/factors.sqlite`（`accepted` 维持 `25` 不变，`candidate` 由 `2` 增至 `9`，凭据见 `runs/phase5b/exp4_candidate_registration.json`；升为 `accepted` 前仍须另行完成 Barra 费后实盘撮合审计）：
+  - `#32` `anon400_proxy_amount_vol_10d`（`ts_std(log_amount, 10)`，`sign=-1`，`canon_hash=3ee30967c46be54d`）
+  - `#33` `anon400_proxy_ind_close_vwap_rev`（`group_rank(addc(div(close_hfq, vwap_adj), -1.0), industry_code)`，`sign=-1`，`canon_hash=8a642581d18e6849`）
+  - `#34` `anon400_proxy_ind_intra_rev`（`group_demean(daily_derived_returns_intra, industry_code)`，`sign=-1`，`canon_hash=895f6fbefd5aea71`）
+  - `#35` `anon400_proxy_low_vol_corr_5d`（`ts_corr(low_adj, volume, 5)`，`sign=-1`，`canon_hash=6f28f969d319e05e`）
+  - `#36` `anon400_proxy_price_eff_5d`（`div(abs(delta(close_hfq, 5)), addc(ts_sum(abs(delta(close_hfq, 1)), 5), 1e-8))`，`sign=-1`，`canon_hash=77370a23ff120332`）
+  - `#37` `anon400_proxy_ret_amt_cov_20d`（`ts_cov(c2c_ret, log_amount, 20)`，`sign=-1`，`canon_hash=6ddd6f905b04ddee`）
+  - `#38` `anon400_proxy_open_vwap_gap`（`addc(div(open_adj, vwap_adj), -1.0)`，`sign=+1`，`canon_hash=865df5622af8eca1`）

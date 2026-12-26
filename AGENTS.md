@@ -55,10 +55,12 @@
 
 1. **`python/factorlib/`**：主 Python 算法包
    - `core/`：面板数据抽象、DSL 语法糖、静态探针与 12 步后处理（`probe.py`）、评价体系与 Barra 归因（`evaluate.py`）、组合构建、因子库 ORM、运行追踪
+   - `research/`：跨市场与专题研究编排（含 `anon400_suite.py`，支持 `research anon400 --exp 1|2|3|4`）
    - `gp/`：强类型遗传规划（STGP）自动化因子挖掘系统（原语、变异交叉、多岛模型、准入管线）
    - `ml/` & `dl/`：Purged Walk-Forward 机器学习与 PyTorch 深度学习多因子合成管线（支持总收益 `y_h` 与纯特质收益 `y_idio_h` 双轨训练）
    - `markets/futures/`：期货市场适配层（ETL、主力映射、微结构特征提取、合约规格、费率模型）
-   - `markets/stocks/`：A 股双数据源市场适配层（米筐 `panel_loader.py`、`.ares` 转换 `ares_bridge.py`、跨源桥接 `bridge.py`、动态特质收益与风险库 `barra.py`、模块化融合凸优化器 `optimizer/`、回测执行 `backtest.py`）
+   - `markets/stocks/`：A 股双数据源市场适配层（米筐 `panel_loader.py`、`.ares` 转换 `ares_bridge.py`、跨源桥接 `bridge.py`、动态特质收益与风险库 `barra.py`、模块化融合凸优化器 `optimizer/`、回测执行 `backtest.py`、匿名因子独立剖析模块 `anon400/{cube,xray,decoder,models}.py`）
+   - Phase 5 新增 5 个 CLI 命令：`data build-anon400`、`factor xray`、`factor decode`、`train ridge-highdim`、`research anon400 --exp 1|2|3|4`（Phase 5B 实证与暂停项见 [匿名因子实证报告](docs/research/stocks_anon400_fusion_report.md)：`R-Exp1/3a/4` 与 `R-Exp2` 信号及 `quantile_top20_ex_ante` 组合 `已完成`，`R-Exp3b/3c` 及 Barra QP 真实成分权重指数增强 `数据不足暂停`）
 2. **`rust/factorlib_core/`**：Rust 原生计算内核（通过 PyO3 导出为 `factorlib_core`）
    - `panel.rs`：列优先 Fortran 矩阵与对齐掩码
    - `ops/`：向量化逐元素、时序滚动（$O(1)$ Welford / 单调队列）、横截面、多元回归残差与后处理算子（与 FactorLab MCP 1d 核心算子库及同名别名对齐）

@@ -293,6 +293,11 @@ Run `uv run factorlib --help` to list domains. Append `--help` to a subcommand t
 | `uv run factorlib audit overfitting` | Run DSR and CSCV/PBO checks with `--returns-csv`, `--returns-parquet` or `--runs`. |
 | `uv run factorlib research stocks` | Run the A-share research suite. |
 | `uv run factorlib research futures` | Run the futures CTA research suite. |
+| `uv run factorlib data build-anon400` | Build the read-only `(F, T, N)` float32 `anon400` memmap cube aligned by date and symbol keys. |
+| `uv run factorlib factor xray` | Run Barra CNE5 WLS style/industry XRay, lag decay, and spanning diagnostics on `anon400`. |
+| `uv run factorlib factor decode` | Match `anon400` factors against a pure-`rq` Level-1 whitebox dictionary (BH-FDR). |
+| `uv run factorlib train ridge-highdim` | Run chunked float64 `X^T X` high-dimensional Ridge training. |
+| `uv run factorlib research anon400` | Run Phase 5B empirical suite (`--exp 1|2|3|4`; `R-Exp3b/3c` paused for missing daily weights / 30m volume). |
 
 ---
 
@@ -430,6 +435,7 @@ Chinese A-share stock evaluation, PyTorch 1d DL Alpha, and cross-platform Factor
 - **A-share data** — The `stocks/rq` research panel and `stocks/barra` execution panel use separate clocks. Signals cross the two grids through `SignalBridge`.
 - **PyTorch 1d DL Alpha & 3-Gate Admission (`factorlib.dl`, `rust/factorlib_core/src/metrics/spanning.rs`)**: Supports `Gated-MLP`, `GRU`, `1D-TCN`, and `Spatio-Temporal Attention` ($O(N \cdot M)$ Market-Guided Routing for A-shares) with Purged Walk-Forward seed bagging, `.npz` OOS materialization, and 3-gate admission auditing (Corr < 0.60, Rust MGS2 Spanning orthogonal residual $t$-stat, and Layer-2 Walk-Forward synthesis ablation $\Delta\text{Sharpe}$);
 - **FactorLab reference** — Use `Volume_Price_2_H5_2` to check operator and postprocessing parity. Historical performance figures use different price clocks.
+- **Phase 5A/5B (`anon400` Empirical Fusion Study)** — Added standalone `markets/stocks/anon400/{cube,xray,decoder,models}.py` and `research/anon400_suite.py` with the 5 CLI commands above. See [stocks_anon400_fusion_report.md](docs/research/stocks_anon400_fusion_report.md) for verified receipts: `R-Exp1` (including `14/400` total and `7/400` idio half-lives marked unestimable), `R-Exp2` (signal + `quantile_top20_ex_ante` net IR), `R-Exp3a`, and `R-Exp4` (`wrote_formal_registry=false`, `2025–2026` historical holdout) are completed; `R-Exp3b` (plus Barra QP constituent-weight enhancement) and `R-Exp3c` (morning 30m capacity) are paused due to insufficient data.
 
 ---
 

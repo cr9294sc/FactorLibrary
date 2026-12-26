@@ -348,3 +348,41 @@ res = run_stock_backtest_pipeline(barra_panel, weights, config=bt_cfg, fees=fees
 print(res.summary())
 generate_html_report(res, Path("runs/sdk_demo/report.html"), v4_stats=v4_stats, probe_report=probe_rep)
 ```
+
+---
+
+## 7. 匿名因子库（`anon400`）剖析、融合建模与白盒代理工作流
+
+Phase 5A/5B 新增独立模块 `python/factorlib/markets/stocks/anon400/` 与编排器 `python/factorlib/research/anon400_suite.py`，支持在不污染主 `Panel` / Rust `Engine` 的前提下处理大规模外部匿名因子（只读 `(F, T, N)` float32 memmap）。默认诊断运行不写入正式 `FactorRegistry`。
+
+### 7.1 新增 5 个 CLI 命令
+
+```bash
+# 1. 构建按日期/证券键对齐的 anon400 只读 float32 立方体（约 16.34 GiB）
+uv run factorlib data build-anon400 \
+  --raw-dir data/raw/stocks/anon400 \
+  --output-dir data/derived/stocks/anon400 \
+  --rq-panel data/derived/stocks/rq_v2 \
+  --barra-panel data/derived/stocks/barra_v2
+
+# 2. 对匿名因子执行 Barra CNE5 XRay 风格/行业剥离、半衰期与 Spanning 剖析
+uv run factorlib factor xray --help
+
+# 3. 使用纯 rq 因果字典执行一级白盒代理匹配与 BH-FDR 检验（关闭自动 RiskView 挂载）
+uv run factorlib factor decode --help
+
+# 4. 高维分块 Ridge（float64 累加 X^T X）训练入口
+uv run factorlib train ridge-highdim --help
+
+# 5. 分项运行 Phase 5B 四组实证研究（1: 偏差与 XRay, 2: 12 单元融合对比, 3: 真实指数/摩擦/容量, 4: 白盒代理与历史留出）
+uv run factorlib research anon400 --exp 1 --cube-dir data/derived/stocks/anon400 --rq-panel data/derived/stocks/rq_v2 --barra-panel data/derived/stocks/barra_v2 --raw-anon-dir data/raw/stocks/anon400 --whitebox-snapshot runs/phase5b/whitebox_pool_snapshot.json --dev-end-date 2021-12-31 --out-dir runs/phase5b/exp1
+uv run factorlib research anon400 --exp 2 --cube-dir data/derived/stocks/anon400 --rq-panel data/derived/stocks/rq_v2 --barra-panel data/derived/stocks/barra_v2 --whitebox-snapshot runs/phase5b/whitebox_pool_snapshot.json --device cuda --out-dir runs/phase5b/exp2
+uv run factorlib research anon400 --exp 3 --cube-dir data/derived/stocks/anon400 --rq-panel data/derived/stocks/rq_v2 --barra-panel data/derived/stocks/barra_v2 --index-bar data/raw/stocks/rq/benchmark/index_bar_1d.parquet --out-dir runs/phase5b/exp3
+uv run factorlib research anon400 --exp 4 --cube-dir data/derived/stocks/anon400 --rq-panel data/derived/stocks/rq_v2 --barra-panel data/derived/stocks/barra_v2 --dev-end-date 2021-12-31 --holdout-start-date 2025-01-02 --out-dir runs/phase5b/exp4
+```
+
+### 7.2 实证报告与当前边界
+
+- 完整实证结果、口径声明与人工复核清单见 **[《A 股匿名因子库（`anon400`）剖析、融合建模与白盒代理实证研究报告》](research/stocks_anon400_fusion_report.md)**。
+- **状态边界**：`R-Exp1`（含 `14/400` 总收益及 `7/400` 特质收益半衰期 `不可估计`）、`R-Exp2` 信号与 `quantile_top20_ex_ante` 组合、`R-Exp3a` 与 `R-Exp4`（`wrote_formal_registry=false`）为 `已完成`；`R-Exp3b`（及依赖逐日真实成分权重的 Barra QP 指数增强）与 `R-Exp3c`（早盘 30 分钟容量）因真实数据缺失为 `数据不足暂停`。
+- `2017–2024` 匿名数据仅作相对对照（上游筛选偏差未知）；`2025–2026` 纯 `rq` 评估为历史留出检验（非前瞻样本外）。

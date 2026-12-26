@@ -433,7 +433,16 @@ uv run factorlib backtest stocks --signal data/raw/stocks/barra/combo/signal/sig
 # 5. 黄金因子 Volume_Price_2_H5_2 静态探针与回测
 uv run factorlib factor probe --fixture Volume_Price_2_H5_2
 uv run factorlib backtest stocks --fixture Volume_Price_2_H5_2
+
+# 6. Phase 5 匿名因子库 (anon400) 工程管线与实证研究入口
+uv run factorlib data build-anon400 --help
+uv run factorlib factor xray --help
+uv run factorlib factor decode --help
+uv run factorlib train ridge-highdim --help
+uv run factorlib research anon400 --exp 1  # 可选 1|2|3|4；需显式传入面板/快照路径
 ```
+
+> Phase 5B 实证归档见 [《A 股匿名因子库实证研究报告》](docs/research/stocks_anon400_fusion_report.md)（`R-Exp1` / `R-Exp2` 信号及 `quantile_top20_ex_ante` 组合 / `R-Exp3a` / `R-Exp4` `已完成`；`R-Exp3b` 与 `R-Exp3c` 及 Barra QP 真实成分权重指数增强因数据缺失 `数据不足暂停`）。
 
 ---
 
@@ -656,14 +665,14 @@ Rust 内核原生注册 **128 项**向量化与时序算子（完整覆盖 Facto
 FactorLibrary/
 ├── python/factorlib/                      # 主 Python 算法包
 │   ├── cli/                               # 统一六域 CLI 入口
-│   ├── research/                          # 跨市场研究编排
+│   ├── research/                          # 跨市场研究编排 (含 anon400_suite.py)
 │   ├── core/                              # 面板容器、DSL、评估体系、组合优化、三关准入审计 (admission_audit)
 │   ├── dl/                                # PyTorch 1d 深度学习因子管线 (Dataset、Gated-MLP/GRU/TCN/ST-Attention、IC Loss、Walk-Forward Trainer)
 │   ├── gp/                                # 强类型遗传规划自动化因子挖掘系统 (原语、变异、多岛拓扑、准入漏斗)
 │   ├── ml/                                # Purged Walk-Forward 机器学习多因子合成 (预处理、切分、LGBM、Ridge)
 │   └── markets/                           # 双市场 Profile 适配层 (MarketProfile 协议与注册中心)
 │       ├── futures/                       # 期货 Profile、实盘回测、Ledoit-Wolf 组合、1m 扩展包与 ETL 清洗流
-│       └── stocks/                        # A 股双源适配层 (panel_loader, ares_bridge, bridge, barra, optimizer, backtest)
+│       └── stocks/                        # A 股双源适配层 (panel_loader, ares_bridge, bridge, barra, optimizer, backtest, anon400/)
 ├── rust/factorlib_core/                   # Rust 极速计算内核
 │   ├── src/ops/                           # 128 项向量化、逐元素、Welford/单调队列、多元 WLS 残差算子 + 12 项后处理算子
 │   ├── src/expr/                          # AST 语法树、词法语法分析、静态类型检查、代数规范化、分片 LRU 缓存

@@ -1354,3 +1354,25 @@ rq 存放研究特征，Barra 存放风险与执行数据。交易日与证券�
 
 3. **风险与组合**　期货保留 14 因子风险模型、共享塑形和求解工具、规则组合、跨期规划、QP 与自定义 StrategyBase。会员持仓扩展由 `scripts/build_member_extension.py` 构建，策略模板在 `configs/futures/member_crowd_consist_strategy.py`。
 4. **回归验收**　保留独立账本及 `test_futures_closed_loop_full_pipeline_perturbation`，覆盖 ETL、风险暴露、优化权重与逐日撮合。历史研究结果见[期货 CTA 报告](research/futures_cta_research_report.md)。
+
+---
+
+## 23. Phase 5A / 5B：匿名因子（`anon400`）工程化与实证归档
+
+依据 [v3.1 执行计划](../quantenv_factorlibrary_fusion_blueprint.md) 第 9–10 节，平台已独立落地匿名 400 因子工程管线（不污染主 `Panel` 或 Rust `Engine`）并完成 Phase 5B 实证归档：
+
+1. **核心模块**：
+   - `python/factorlib/markets/stocks/anon400/cube.py`：`(F, T, N)` float32 只读内存映射立方体（`400 × 1,943 × 5,642`，约 `16.34 GiB`）、清单 SHA256 校验与按键对齐；
+   - `python/factorlib/markets/stocks/anon400/xray.py`：Barra CNE5 行业零和约束 WLS 剖析、开发期冻结方向、持有期/滞后衰减半衰期与 Spanning 正交检验；
+   - `python/factorlib/markets/stocks/anon400/decoder.py`：零 `RiskView` 纯 `rq` 一级白盒字典匹配（BH-FDR、时间分块稳定性与 DSR/CSCV 审计接口）；
+   - `python/factorlib/markets/stocks/anon400/models.py`：分块 float64 累加 Ridge 与 5 种子 `ResidualMLP`（逐日截面 IC 损失）；
+   - `python/factorlib/research/anon400_suite.py`：统一编排 `R-Exp1`–`R-Exp4` 并落盘清单、指标与资源账。
+2. **新增 5 个 CLI 入口**：
+   - `uv run factorlib data build-anon400`
+   - `uv run factorlib factor xray`
+   - `uv run factorlib factor decode`
+   - `uv run factorlib train ridge-highdim`
+   - `uv run factorlib research anon400 --exp 1|2|3|4`
+3. **Phase 5B 实证状态摘要**（完整数据、偏差声明与复核清单见 [A 股匿名因子实证报告](research/stocks_anon400_fusion_report.md)）：
+   - `WO-5B.1` 预检冻结、`R-Exp1`（2×2 偏差诊断 + `400/400` XRay，含 `14/400` 总收益与 `7/400` 特质收益半衰期 `不可估计`）、`R-Exp2`（12 单元信号 + `quantile_top20_ex_ante` 组合净 IR）、`R-Exp3a`（`000905`/`000852` 真实日收益）及 `R-Exp4`（497 纯 `rq` 字典匹配 + DSR/CSCV + `2025–2026` 历史留出，`wrote_formal_registry=false`）均为 `已完成`；
+   - `R-Exp3b`（双指数增强五阶摩擦与 2024-01~02 危机归因，及随其暂停的 `R-Exp2` Barra QP 真实成分权重指数增强）与 `R-Exp3c`（早盘 30 分钟容量实验）因缺少逐日真实指数成分权重与真实早盘 30 分钟成交额/成交量数据，标注为 `数据不足暂停`。

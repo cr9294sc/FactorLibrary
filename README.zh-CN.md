@@ -209,6 +209,13 @@ bash scripts/verify.sh --all
 # 7. A 股黄金因子静态探针与回测
 uv run factorlib factor probe --fixture Volume_Price_2_H5_2
 uv run factorlib backtest stocks --fixture Volume_Price_2_H5_2
+
+# 8. Phase 5 匿名因子库 (anon400) 工程管线与实证研究入口
+uv run factorlib data build-anon400 --help
+uv run factorlib factor xray --help
+uv run factorlib factor decode --help
+uv run factorlib train ridge-highdim --help
+uv run factorlib research anon400 --help  # 支持 --exp 1|2|3|4
 ```
 
 ---
@@ -254,5 +261,6 @@ generate_html_report(result, output_path="runs/my_report.html", title="量化因
 - [English Documentation (README.en.md)](README.en.md)
 - [期货量化平台技术白皮书 (docs/futures_platform_plan.md)](docs/futures_platform_plan.md)
 - [QuantENV × FactorLibrary v3.1 执行计划](quantenv_factorlibrary_fusion_blueprint.md)
+- [A 股匿名因子实证研究报告 (docs/research/stocks_anon400_fusion_report.md)](docs/research/stocks_anon400_fusion_report.md)（`R-Exp1/3a/4` 与 `R-Exp2` 信号及 `quantile_top20_ex_ante` 组合已完成；`R-Exp3b/3c` 数据不足暂停）
 - [平台全模块 API 参考手册 (docs/api_reference.md)](docs/api_reference.md)
 - [米筐数据资产字典与规范 (DATA_DOCUMENTATION.md)](DATA_DOCUMENTATION.md)

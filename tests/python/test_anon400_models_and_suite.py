@@ -1673,3 +1673,168 @@ def test_key_aligned_cube_adapter_and_suite_chunk_cap_clamping() -> None:
     assert sl.shape == (n_f, 2, sub_s.size)
     assert seen_factor_chunks
     assert all(c <= 2 for c in seen_factor_chunks)
+
+
+def test_exp4_workspace_rq_panel_dir_loads_labels_without_barra_leak(tmp_path: Path) -> None:
+    """回归: run_anon400_exp4 从磁盘 rq_panel_dir 加载时显式传 load_labels=True 且隔离 Barra。"""
+    import polars as pl
+    from factorlib.markets.stocks.config import StockDataConfig
+    from factorlib.markets.stocks.panel_loader import benchmark_metadata, write_stock_panel
+
+    ws = build_synthetic_anon400_workspace(n_days=75, n_stocks=32, n_anon_factors=5, seed=79)
+    n_days, n_syms = len(ws.dates), len(ws.symbols)
+    t_dates = np.repeat(np.array(ws.dates, dtype=object), n_syms)
+    syms = np.tile(np.array(ws.symbols, dtype=object), n_days)
+
+    rq_dir = tmp_path / "data" / "derived" / "stocks" / "rq"
+    barra_dir = tmp_path / "data" / "derived" / "stocks" / "barra"
+    rq_dir.mkdir(parents=True)
+    barra_dir.mkdir(parents=True)
+
+    rq_cols: dict[str, object] = {
+        "trading_date": t_dates,
+        "symbol": syms,
+        "in_universe": ws.rq_panel.mask.reshape(-1, order="C"),
+    }
+    for fname, mat in ws.rq_panel.fields.items():
+        rq_cols[fname] = mat.reshape(-1, order="C")
+    rq_lbl_cols: dict[str, object] = {"trading_date": t_dates, "symbol": syms}
+    for lname, lmat in ws.rq_panel.labels.items():
+        rq_lbl_cols[lname] = lmat.reshape(-1, order="C")
+    if "r_exec_next" not in rq_lbl_cols:
+        rq_lbl_cols["r_exec_next"] = ws.rq_panel.labels["y_1"].reshape(-1, order="C")
+
+    rq_cfg = StockDataConfig(
+        raw_dir=tmp_path / "raw_rq",
+        derived_dir=rq_dir.parent,
+        panel_version="rq",
+        start_date=date.fromisoformat(ws.dates[0]),
+        end_date=date.fromisoformat(ws.dates[-1]),
+    )
+    rq_fields_doc = {
+        "market": "stocks",
+        "panel_version": "rq",
+        "fields": [{"name": k, "role": "dsl"} for k in ws.rq_panel.fields],
+    }
+    rq_meta = {
+        **benchmark_metadata(rq_cfg.benchmark_id, rq_cfg.exec_price_mode),
+        "market": "stocks",
+        "dataset_id": "rq",
+        "source": "ricequant",
+        "panel_version": "rq",
+        "capabilities": {"has_barra_exposures": False},
+    }
+    write_stock_panel(
+        rq_dir,
+        rq_cfg,
+        pl.DataFrame(rq_cols),
+        pl.DataFrame(rq_lbl_cols),
+        rq_fields_doc,
+        rq_meta,
+    )
+
+    # 同级放置含 barra_beta 与 y_idio_* 的 barra 面板，确保 Exp4 绝不误挂 RiskView
+    barra_cols: dict[str, object] = {
+        "trading_date": t_dates,
+        "symbol": syms,
+        "in_universe": ws.rq_panel.mask.reshape(-1, order="C"),
+        "vwap_open_30m_adj": ws.rq_panel.fields["open_adj"].reshape(-1, order="C"),
+        "barra_beta": np.ones(n_days * n_syms, dtype=np.float64),
+    }
+    barra_lbl_cols: dict[str, object] = {
+        "trading_date": t_dates,
+        "symbol": syms,
+        "y_1": np.full(n_days * n_syms, 99.0),
+        "y_2": np.full(n_days * n_syms, 99.0),
+        "y_5": np.full(n_days * n_syms, 99.0),
+        "y_10": np.full(n_days * n_syms, 99.0),
+        "y_20": np.full(n_days * n_syms, 99.0),
+        "r_exec_next": np.full(n_days * n_syms, 99.0),
+        "y_idio_1": np.full(n_days * n_syms, -99.0),
+        "y_idio_2": np.full(n_days * n_syms, -99.0),
+        "y_idio_5": np.full(n_days * n_syms, -99.0),
+        "y_idio_10": np.full(n_days * n_syms, -99.0),
+        "y_idio_20": np.full(n_days * n_syms, -99.0),
+    }
+    barra_cfg = StockDataConfig(
+        raw_dir=tmp_path / "raw_barra",
+        derived_dir=barra_dir.parent,
+        panel_version="barra",
+        source="barra",
+        exec_price_mode="vwap_open_30m_adj",
+        include_idiosyncratic_labels=True,
+        start_date=date.fromisoformat(ws.dates[0]),
+        end_date=date.fromisoformat(ws.dates[-1]),
+    )
+    barra_fields_doc = {
+        "market": "stocks",
+        "panel_version": "barra",
+        "fields": [{"name": k, "role": "dsl"} for k in ("vwap_open_30m_adj", "barra_beta")],
+    }
+    barra_meta = {
+        **benchmark_metadata(barra_cfg.benchmark_id, "vwap_open_30m"),
+        "market": "stocks",
+        "dataset_id": "barra",
+        "source": "barra",
+        "panel_version": "barra",
+    }
+    write_stock_panel(
+        barra_dir,
+        barra_cfg,
+        pl.DataFrame(barra_cols),
+        pl.DataFrame(barra_lbl_cols),
+        barra_fields_doc,
+        barra_meta,
+    )
+
+    small_dict = build_whitebox_dictionary(
+        candidates=[
+            ("momentum", "c2c_ret"),
+            ("reversal_intraday", "daily_derived_returns_intra"),
+            ("liquidity", "log_amount"),
+            ("liquidity", "turnover_rate"),
+            ("momentum", "ts_mean(c2c_ret, 5)"),
+        ],
+        min_candidates=1,
+    )
+    dec_cfg = DecoderConfig(
+        min_names=5,
+        min_valid_days=5,
+        date_chunk_size=32,
+        candidate_batch_size=8,
+        factor_chunk_size=8,
+        dev_end_date=ws.dev_end_date,
+    )
+
+    res_disk = run_anon400_exp4(
+        out_dir=tmp_path / "exp4_disk",
+        cube=ws.anon_cube,
+        rq_panel_dir=rq_dir,
+        dictionary=small_dict,
+        dates=ws.dates,
+        symbols=ws.symbols,
+        factor_names=ws.factor_names,
+        dev_end_date=ws.dev_end_date,
+        holdout_start_date=ws.holdout_start_date,
+        decoder_config=dec_cfg,
+        cscv_n_splits=4,
+        root=tmp_path,
+    )
+    res_mem = run_anon400_exp4(
+        out_dir=tmp_path / "exp4_mem",
+        cube=ws.anon_cube,
+        rq_panel=ws.rq_panel,
+        dictionary=small_dict,
+        dates=ws.dates,
+        symbols=ws.symbols,
+        factor_names=ws.factor_names,
+        dev_end_date=ws.dev_end_date,
+        holdout_start_date=ws.holdout_start_date,
+        decoder_config=dec_cfg,
+        cscv_n_splits=4,
+    )
+    assert res_disk["exit_status"] == res_mem["exit_status"]
+    assert res_disk["dev_frozen_shortlist"] == res_mem["dev_frozen_shortlist"]
+    assert res_disk["holdout_evaluation"] == res_mem["holdout_evaluation"]
+    assert (tmp_path / "exp4_disk" / "exp4_result.json").is_file()
+    assert (tmp_path / "exp4_disk" / "manifest.json").is_file()

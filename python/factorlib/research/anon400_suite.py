@@ -3743,8 +3743,10 @@ def run_anon400_exp4(
                 if data_fingerprint == "unspecified":
                     data_fingerprint = opened_cube.manifest_fingerprint
             if rq_panel is None and rq_panel_dir is not None:
-                # 严格关闭 RiskView 自动挂载
-                rq_panel = load_pure_rq_panel(root=root, panel_dir=Path(rq_panel_dir))
+                # 严格关闭 RiskView 自动挂载，仅加载纯 rq labels.parquet 收益标签
+                rq_panel = load_pure_rq_panel(
+                    root=root, panel_dir=Path(rq_panel_dir), load_labels=True
+                )
 
         if cube is None or rq_panel is None:
             raise ConfigError(

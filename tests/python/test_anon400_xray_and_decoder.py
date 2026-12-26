@@ -20,6 +20,7 @@ from factorlib.markets.stocks.anon400.decoder import (
     daily_spearman_accelerated,
     daily_spearman_exact,
     deduplicate_numerical_near_duplicates,
+    load_pure_rq_panel,
     run_whitebox_decoder,
 )
 from factorlib.markets.stocks.anon400.xray import (
@@ -1334,3 +1335,142 @@ def test_chunk_size_auto_clamp_real_dimensions_and_xray_decoder() -> None:
     assert seen_factor_chunks == []
     assert seen_date_spans
     assert all(span <= 3 for span in seen_date_spans)
+
+
+def test_load_pure_rq_panel_load_labels_and_blocks_barra_risk_view(tmp_path: Path) -> None:
+    """回归: load_pure_rq_panel 支持 load_labels=True 且严格保持 attach_risk_view=False。"""
+    from datetime import date
+
+    from factorlib.markets.stocks.config import StockDataConfig
+    from factorlib.markets.stocks.panel_loader import benchmark_metadata, write_stock_panel
+
+    n_days, n_syms = 12, 8
+    panel = _make_synthetic_pure_rq_panel(n_days=n_days, n_syms=n_syms, seed=707)
+    dates_list = [str(d)[:10] for d in panel.dates]
+    t_dates = np.repeat(np.array(dates_list, dtype=object), n_syms)
+    syms = np.tile(np.array(panel.symbols, dtype=object), n_days)
+
+    rq_dir = tmp_path / "data" / "derived" / "stocks" / "rq"
+    barra_dir = tmp_path / "data" / "derived" / "stocks" / "barra"
+    rq_dir.mkdir(parents=True)
+    barra_dir.mkdir(parents=True)
+
+    # 写入纯 rq 面板 (含 y_1, y_2, y_5, y_10, y_20, r_exec_next)
+    rq_cols: dict[str, object] = {
+        "trading_date": t_dates,
+        "symbol": syms,
+        "in_universe": panel.mask.reshape(-1, order="C"),
+    }
+    for fname, mat in panel.fields.items():
+        rq_cols[fname] = mat.reshape(-1, order="C")
+    rng = np.random.default_rng(708)
+    rq_y1 = rng.normal(0.0, 0.01, size=(n_days, n_syms))
+    rq_y5 = rng.normal(0.0, 0.02, size=(n_days, n_syms))
+    rq_lbl_cols: dict[str, object] = {
+        "trading_date": t_dates,
+        "symbol": syms,
+        "y_1": rq_y1.reshape(-1, order="C"),
+        "y_2": rng.normal(0.0, 0.015, size=n_days * n_syms),
+        "y_5": rq_y5.reshape(-1, order="C"),
+        "y_10": rng.normal(0.0, 0.03, size=n_days * n_syms),
+        "y_20": rng.normal(0.0, 0.04, size=n_days * n_syms),
+        "r_exec_next": rq_y1.reshape(-1, order="C"),
+    }
+    rq_cfg = StockDataConfig(
+        raw_dir=tmp_path / "raw_rq",
+        derived_dir=rq_dir.parent,
+        panel_version="rq",
+        start_date=date.fromisoformat(dates_list[0]),
+        end_date=date.fromisoformat(dates_list[-1]),
+    )
+    rq_fields_doc = {
+        "market": "stocks",
+        "panel_version": "rq",
+        "fields": [{"name": k, "role": "dsl"} for k in panel.fields],
+    }
+    rq_meta = {
+        **benchmark_metadata(rq_cfg.benchmark_id, rq_cfg.exec_price_mode),
+        "market": "stocks",
+        "dataset_id": "rq",
+        "source": "ricequant",
+        "panel_version": "rq",
+        "capabilities": {"has_barra_exposures": False},
+    }
+    write_stock_panel(
+        rq_dir, rq_cfg, pl.DataFrame(rq_cols), pl.DataFrame(rq_lbl_cols), rq_fields_doc, rq_meta
+    )
+
+    # 写入同级 barra 面板（用于验证 attach_risk_view=False 绝不挂载 barra 字段或 y_idio_*）
+    barra_cols: dict[str, object] = {
+        "trading_date": t_dates,
+        "symbol": syms,
+        "in_universe": panel.mask.reshape(-1, order="C"),
+        "vwap_open_30m_adj": panel.fields["open_adj"].reshape(-1, order="C"),
+        "barra_beta": rng.normal(0.0, 1.0, size=n_days * n_syms),
+        "mkt_cap": panel.fields["mkt_cap"].reshape(-1, order="C"),
+    }
+    barra_lbl_cols: dict[str, object] = {
+        "trading_date": t_dates,
+        "symbol": syms,
+        "y_1": np.full(n_days * n_syms, 99.0),
+        "y_2": np.full(n_days * n_syms, 99.0),
+        "y_5": np.full(n_days * n_syms, 99.0),
+        "y_10": np.full(n_days * n_syms, 99.0),
+        "y_20": np.full(n_days * n_syms, 99.0),
+        "r_exec_next": np.full(n_days * n_syms, 99.0),
+        "y_idio_1": np.full(n_days * n_syms, -99.0),
+        "y_idio_2": np.full(n_days * n_syms, -99.0),
+        "y_idio_5": np.full(n_days * n_syms, -99.0),
+        "y_idio_10": np.full(n_days * n_syms, -99.0),
+        "y_idio_20": np.full(n_days * n_syms, -99.0),
+    }
+    barra_cfg = StockDataConfig(
+        raw_dir=tmp_path / "raw_barra",
+        derived_dir=barra_dir.parent,
+        panel_version="barra",
+        source="barra",
+        exec_price_mode="vwap_open_30m_adj",
+        include_idiosyncratic_labels=True,
+        start_date=date.fromisoformat(dates_list[0]),
+        end_date=date.fromisoformat(dates_list[-1]),
+    )
+    barra_fields_doc = {
+        "market": "stocks",
+        "panel_version": "barra",
+        "fields": [
+            {"name": k, "role": "dsl"} for k in ("vwap_open_30m_adj", "barra_beta", "mkt_cap")
+        ],
+    }
+    barra_meta = {
+        **benchmark_metadata(barra_cfg.benchmark_id, "vwap_open_30m"),
+        "market": "stocks",
+        "dataset_id": "barra",
+        "source": "barra",
+        "panel_version": "barra",
+    }
+    write_stock_panel(
+        barra_dir,
+        barra_cfg,
+        pl.DataFrame(barra_cols),
+        pl.DataFrame(barra_lbl_cols),
+        barra_fields_doc,
+        barra_meta,
+    )
+
+    # 1) 默认 load_labels=False：不加载标签且不挂载 Barra 字段
+    p_no_lbl = load_pure_rq_panel(root=tmp_path, panel_dir=rq_dir)
+    assert p_no_lbl.labels == {}
+    assert_pure_rq_fields(list(p_no_lbl.fields.keys()))
+    assert "barra_beta" not in p_no_lbl.fields
+    assert p_no_lbl.meta.get("capabilities", {}).get("has_barra_exposures") is False
+
+    # 2) load_labels=True：仅加载纯 rq 标签，严禁同级 barra 的字段或 y_idio_* 污染
+    p_with_lbl = load_pure_rq_panel(root=tmp_path, panel_dir=rq_dir, load_labels=True)
+    assert_pure_rq_fields(list(p_with_lbl.fields.keys()))
+    assert "barra_beta" not in p_with_lbl.fields
+    assert p_with_lbl.meta.get("capabilities", {}).get("has_barra_exposures") is False
+    assert {"y_1", "y_5", "r_exec_next"}.issubset(p_with_lbl.labels.keys())
+    assert not any(k.startswith("y_idio_") for k in p_with_lbl.labels)
+    assert np.allclose(p_with_lbl.labels["y_1"], rq_y1, equal_nan=True)
+    assert np.allclose(p_with_lbl.labels["y_5"], rq_y5, equal_nan=True)
+    assert p_with_lbl.meta.get("labels_clock") == "open_adj"

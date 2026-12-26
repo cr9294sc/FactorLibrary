@@ -171,6 +171,7 @@ def load_pure_rq_panel(
     end_date: str | None = None,
     panel_dir: Path | None = None,
     validate_cache: bool = True,
+    load_labels: bool = False,
 ) -> Panel:
     """加载纯 `rq` 面板并显式禁用 `RiskView` 自动挂载，防止 Barra 字段泄漏。"""
     profile = StocksProfile(root=root)
@@ -179,7 +180,7 @@ def load_pure_rq_panel(
     spec = PanelSpec(
         version=version,
         fields_subset=req_fields,
-        load_labels=False,
+        load_labels=load_labels,
         start_date=start_date,
         end_date=end_date,
         panel_dir=panel_dir,

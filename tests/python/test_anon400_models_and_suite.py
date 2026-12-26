@@ -1838,3 +1838,193 @@ def test_exp4_workspace_rq_panel_dir_loads_labels_without_barra_leak(tmp_path: P
     assert res_disk["holdout_evaluation"] == res_mem["holdout_evaluation"]
     assert (tmp_path / "exp4_disk" / "exp4_result.json").is_file()
     assert (tmp_path / "exp4_disk" / "manifest.json").is_file()
+
+
+def test_residual_mlp_bounded_chunked_eval_parity_and_cache_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归测试: 有界子批推理与全块推理严格等价、无外积 bmm 前向/反传等价于单种子 ResidualMLP、缓存关闭释放缓冲。"""
+    from factorlib.markets.stocks.anon400 import models as models_mod
+
+    ws = build_synthetic_anon400_workspace(n_days=48, n_stocks=20, n_anon_factors=8, seed=97)
+    x_tnf = np.transpose(ws.anon_cube, (1, 2, 0)).astype(np.float32)
+    sig_mask = ws.barra_panel.mask
+    device = torch.device("cpu")
+
+    # 1) 验证 _BatchedResidualMLP (无尺寸为 1 的 bmm 外积) 与独立 ResidualMLP 前向和梯度严格一致
+    seeds = (42, 101)
+    batched = models_mod._BatchedResidualMLP(
+        seeds=seeds,
+        n_features=8,
+        hidden_dim=16,
+        n_blocks=2,
+        dropout=0.0,
+        deterministic=True,
+        device=device,
+    )
+    x_sample = torch.randn(23, 8, dtype=torch.float32)
+    out_batched = batched(x_sample, generators=None)
+    out_batched.sum().backward()
+
+    for s_idx, seed in enumerate(seeds):
+        models_mod._seed_everything(seed, deterministic=True)
+        single = models_mod.ResidualMLP(n_features=8, hidden_dim=16, n_blocks=2, dropout=0.0)
+        out_single = single(x_sample)
+        out_single.sum().backward()
+        assert torch.allclose(out_batched[s_idx], out_single, atol=1e-5, rtol=1e-5)
+        assert batched.head_w.grad is not None
+        assert single.head.weight.grad is not None
+        assert torch.allclose(
+            batched.head_w.grad[s_idx],
+            single.head.weight.grad.T,
+            atol=1e-5,
+            rtol=1e-5,
+        )
+        assert batched.in_norm_b.grad is not None
+        assert single.in_norm.bias.grad is not None
+        assert torch.allclose(
+            batched.in_norm_b.grad[s_idx].squeeze(0),
+            single.in_norm.bias.grad,
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+    # 2) 验证 _bounded_cache_chunk_days 在 425f × 5298 股高维场景下夹紧单块天数，避免双缓冲 RAM 膨胀
+    clamped = models_mod._bounded_cache_chunk_days(
+        chunk_days=64, batch_days=4, n_stocks=5298, n_features=425
+    )
+    assert 4 <= clamped <= 16
+    assert clamped * 5298 * 425 * 4 <= models_mod._MAX_SPLIT_CACHE_CHUNK_BYTES
+
+    # 3) 验证 _predict_batched_on_cache 与 _predict_batched_on_provider 在极小 max_eval_rows=7 下与全块逐比特一致
+    monkeypatch.setattr(models_mod, "_IN_MEMORY_SPLIT_CACHE_BYTES", 1)
+    provider = array_chunk_provider(x_tnf, sig_mask, chunk_days=12)
+    days = np.arange(0, 18, dtype=np.int64)
+    cache = models_mod._PreparedSplitCache.build(
+        provider=provider,
+        days=days,
+        n_stocks=20,
+        n_features=8,
+        chunk_days=9,
+        feat_mean=None,
+        feat_std=None,
+        non_finite_fill=0.0,
+        target_raw=None,
+        target_transform="none",
+        target_clip=None,
+        target_eps=None,
+        min_names=5,
+        ic_eps=1e-8,
+    )
+    with cache:
+        assert cache.is_disk_backed
+        assert cache._bufs is not None
+        preds_small = models_mod._predict_batched_on_cache(
+            batched, [0, 1], cache, device=device, max_eval_rows=7
+        )
+        preds_full = models_mod._predict_batched_on_cache(
+            batched, [0, 1], cache, device=device, max_eval_rows=100_000
+        )
+        for idx in (0, 1):
+            assert np.allclose(
+                preds_small[idx], preds_full[idx], atol=1e-6, rtol=1e-6, equal_nan=True
+            )
+
+    # 退出上下文后必须清空缓冲区与分块清单
+    assert cache._bufs is None
+    assert len(cache.specs) == 0
+
+    prov_small, sig_small = models_mod._predict_batched_on_provider(
+        batched,
+        provider,
+        days,
+        n_stocks=20,
+        n_features=8,
+        feat_mean=None,
+        feat_std=None,
+        non_finite_fill=0.0,
+        device=device,
+        max_eval_rows=7,
+    )
+    prov_full, sig_full = models_mod._predict_batched_on_provider(
+        batched,
+        provider,
+        days,
+        n_stocks=20,
+        n_features=8,
+        feat_mean=None,
+        feat_std=None,
+        non_finite_fill=0.0,
+        device=device,
+        max_eval_rows=100_000,
+    )
+    assert np.array_equal(sig_small, sig_full)
+    for idx in (0, 1):
+        assert np.allclose(prov_small[idx], prov_full[idx], atol=1e-6, rtol=1e-6, equal_nan=True)
+        assert np.allclose(prov_small[idx], preds_full[idx], atol=1e-6, rtol=1e-6, equal_nan=True)
+
+
+def test_exp2_unit_progress_logging_to_stderr_and_clean_json_stdout(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """回归测试: R-Exp2 每个单元起止均记录单行进度日志，且 CLI stdout 保持纯净 JSON。"""
+    import logging
+
+    from factorlib.research.anon400_suite import run_anon400_suite_cli
+
+    ws = build_synthetic_anon400_workspace(n_days=60, n_stocks=24, n_anon_factors=4, seed=98)
+    anon_tnf = np.transpose(ws.anon_cube, (1, 2, 0))
+    ridge_cfg = StreamingRidgeConfig(alphas=(1.0, 10.0), chunk_days=16, min_names_per_day=5)
+    mlp_cfg = ResidualMLPConfig(
+        seeds=(42, 101),
+        hidden_dim=12,
+        n_blocks=1,
+        dropout=0.1,
+        epochs=2,
+        patience=2,
+        batch_days=8,
+        chunk_days=16,
+        min_names_per_day=5,
+        device="cpu",
+    )
+
+    with caplog.at_level(logging.INFO, logger="factorlib.research.anon400_suite"):
+        res = run_anon400_exp2(
+            out_dir=tmp_path / "exp2_log",
+            whitebox_features=ws.whitebox_features,
+            anon_features=anon_tnf,
+            labels=ws.labels,
+            dates=ws.dates,
+            symbols=ws.symbols,
+            base_mask=ws.barra_panel.mask,
+            barra_panel=ws.barra_panel,
+            split=ws.split,
+            feature_groups=("whitebox", "anon"),
+            targets=("y_5",),
+            models=("ridge", "mlp"),
+            ridge_config=ridge_cfg,
+            mlp_config=mlp_cfg,
+            device="cpu",
+        )
+    assert res["exit_status"] == "completed"
+    msgs = [rec.getMessage() for rec in caplog.records if "[R-Exp2 " in rec.getMessage()]
+    starts = [m for m in msgs if "] start unit=" in m]
+    dones = [m for m in msgs if "] done unit=" in m]
+    assert len(starts) == 4
+    assert len(dones) == 4
+    for msg in dones:
+        assert "elapsed=" in msg
+        assert "peak_vram_mb=" in msg
+        assert "val_rank_ic=" in msg
+
+    # CLI 端到端冒烟：stdout 必须是可解析的单段 JSON，不得混入进度日志
+    rc = run_anon400_suite_cli(
+        ["--exp", "2", "--synthetic", "--device", "cpu", "--out-dir", str(tmp_path / "cli_out")]
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    parsed = json.loads(captured.out)
+    assert parsed["experiment"] == "exp2"
+    assert parsed["exit_status"] == "completed"

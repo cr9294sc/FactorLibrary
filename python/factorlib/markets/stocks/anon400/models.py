@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import gc
 import math
 import random
 import subprocess
@@ -469,6 +470,9 @@ class StreamingRidgeModel:
         self.train_n_samples_: int = 0
         self.train_zero_variance_days_: int = 0
         self.train_insufficient_sample_days_: int = 0
+        self._cached_val_indices_: np.ndarray | None = None
+        self._cached_val_preds_: np.ndarray | None = None
+        self._cached_val_sig_mask_: np.ndarray | None = None
 
     def _ensure_fitted(self) -> tuple[np.ndarray, float]:
         if self.coef_ is None or self.best_alpha_ is None:
@@ -656,6 +660,9 @@ class StreamingRidgeModel:
         self.condition_number_ = float(winner.condition_number)
         self.relative_residual_ = float(winner.relative_residual)
         self.alpha_table_ = alpha_table
+        self._cached_val_indices_ = va.copy()
+        self._cached_val_preds_ = val_preds_per_alpha[best_idx].copy()
+        self._cached_val_sig_mask_ = val_signal_mask.copy()
         return self
 
     def predict_chunk(self, X_chunk: np.ndarray, signal_mask_chunk: np.ndarray) -> np.ndarray:
@@ -782,6 +789,7 @@ def fit_predict_streaming_ridge(
     signal_mask: np.ndarray | None = None,
     feature_names: Sequence[str] | None = None,
     code_version: str | None = None,
+    compute_train_metrics: bool = True,
 ) -> StreamingRidgeResult:
     """运行流式 float64 高维 Ridge 拟合、验证集选 `alpha` 与样本外推理。"""
     cfg = StreamingRidgeConfig() if config is None else config
@@ -809,7 +817,19 @@ def fit_predict_streaming_ridge(
         purge_days=split.purge_days,
     )
 
-    val_preds, val_sig = model.predict_days(provider, split.val_indices, n_stocks=n_stocks)
+    if (
+        model._cached_val_indices_ is not None
+        and model._cached_val_preds_ is not None
+        and model._cached_val_sig_mask_ is not None
+        and np.array_equal(model._cached_val_indices_, split.val_indices)
+    ):
+        val_preds = model._cached_val_preds_
+        val_sig = model._cached_val_sig_mask_
+        model._cached_val_indices_ = None
+        model._cached_val_preds_ = None
+        model._cached_val_sig_mask_ = None
+    else:
+        val_preds, val_sig = model.predict_days(provider, split.val_indices, n_stocks=n_stocks)
     test_preds, test_sig = model.predict_days(provider, split.test_indices, n_stocks=n_stocks)
 
     # 事后指标评估: test_target 仅在预测与参数完全冻结后读取。
@@ -825,8 +845,12 @@ def fit_predict_streaming_ridge(
         test_sig,
         min_names=cfg.min_names_per_day,
     )
-    train_metrics = _streaming_ridge_train_metrics(
-        model, provider, target_mat, split.train_indices, min_names=cfg.min_names_per_day
+    train_metrics = (
+        _streaming_ridge_train_metrics(
+            model, provider, target_mat, split.train_indices, min_names=cfg.min_names_per_day
+        )
+        if compute_train_metrics
+        else {}
     )
 
     names = (
@@ -1354,129 +1378,145 @@ def fit_predict_residual_mlp_ensemble(
     val_target_raw = np.asarray(target_mat[split.val_indices], dtype=np.float64)
 
     # 单次顺序流式扫描构建标准化/清理后的 train & val 紧凑缓存并同步收集 signal_mask（严禁触碰 test / holdout）。
-    eff_chunk_days = max(cfg.chunk_days, cfg.batch_days)
-    with (
-        _PreparedSplitCache.build(
-            provider=provider,
-            days=split.train_indices,
-            n_stocks=n_stocks,
-            n_features=n_features,
-            chunk_days=eff_chunk_days,
-            feat_mean=feat_mean,
-            feat_std=feat_std,
-            non_finite_fill=cfg.non_finite_fill,
-            target_raw=train_target_raw,
-            target_transform=cfg.target_transform,
-            target_clip=cfg.target_clip,
-            target_eps=cfg.target_eps,
-            min_names=cfg.min_names_per_day,
-            ic_eps=cfg.ic_eps,
-        ) as train_cache,
-        _PreparedSplitCache.build(
-            provider=provider,
-            days=split.val_indices,
-            n_stocks=n_stocks,
-            n_features=n_features,
-            chunk_days=eff_chunk_days,
-            feat_mean=feat_mean,
-            feat_std=feat_std,
-            non_finite_fill=cfg.non_finite_fill,
-            target_raw=None,
-            target_transform="none",
-            target_clip=None,
-            target_eps=None,
-            min_names=cfg.min_names_per_day,
-            ic_eps=cfg.ic_eps,
-        ) as val_cache,
-    ):
-        if train_cache.total_valid_rows == 0:
-            raise DataAlignmentError("训练期 loss_mask 上没有任何有效监督样本")
-        val_sig_mask = val_cache.signal_mask
-        precomp_val = _PrecomputedValTargets(
-            val_target_raw=val_target_raw,
-            val_sig_mask=val_sig_mask,
-            min_names=cfg.min_names_per_day,
-        )
-
-        # 可选超参网格搜索: 严格使用 train/val 平均验证指标，绝不触碰 test。
-        base_hp: dict[str, Any] = {
-            "hidden_dim": cfg.hidden_dim,
-            "n_blocks": cfg.n_blocks,
-            "dropout": cfg.dropout,
-            "lr": cfg.lr,
-            "weight_decay": cfg.weight_decay,
-        }
-        candidates = _resolve_mlp_hp_candidates(base_hp, cfg.hyperparam_grid)
-        hyperparam_table: list[dict[str, Any]] = []
-        best_hp = dict(base_hp)
-        best_seed_results: list[SeedRunResult] | None = None
-        best_test_sig_mask: np.ndarray | None = None
-        best_grid_score = -float("inf")
-
-        for cand_idx, hp in enumerate(candidates):
-            cand_seeds = cfg.seeds if len(candidates) == 1 else cfg.seeds[:1]
-            want_test = len(cand_seeds) == len(cfg.seeds)
-            cand_runs, cand_test_sig = _train_mlp_seeds_shared(
-                seeds=cand_seeds,
-                hp=hp,
-                cfg=cfg,
+    train_chunk_days = _bounded_cache_chunk_days(
+        cfg.chunk_days,
+        cfg.batch_days,
+        n_stocks=n_stocks,
+        n_features=n_features,
+        max_chunk_bytes=_MAX_SPLIT_CACHE_CHUNK_BYTES,
+    )
+    val_chunk_days = _bounded_cache_chunk_days(
+        cfg.chunk_days,
+        cfg.batch_days,
+        n_stocks=n_stocks,
+        n_features=n_features,
+        max_chunk_bytes=_MAX_SPLIT_CACHE_CHUNK_BYTES // 2,
+    )
+    try:
+        with (
+            _PreparedSplitCache.build(
                 provider=provider,
-                train_cache=train_cache,
-                val_cache=val_cache,
-                precomp_val=precomp_val,
+                days=split.train_indices,
                 n_stocks=n_stocks,
                 n_features=n_features,
-                split=split,
-                val_target_raw=val_target_raw,
-                val_sig_mask=val_sig_mask,
+                chunk_days=train_chunk_days,
                 feat_mean=feat_mean,
                 feat_std=feat_std,
-                device=device,
-                predict_test=want_test,
-            )
-
-            mean_val_score = float(np.mean([r.best_val_score for r in cand_runs]))
-            hyperparam_table.append(
-                {
-                    "candidate_idx": cand_idx,
-                    **hp,
-                    "evaluated_seeds": list(cand_seeds),
-                    "mean_val_score": mean_val_score,
-                }
-            )
-            if mean_val_score > best_grid_score:
-                best_grid_score = mean_val_score
-                best_hp = dict(hp)
-                if want_test:
-                    best_seed_results = cand_runs
-                    best_test_sig_mask = cand_test_sig
-
-        # 使用最优超参训练完整 5 种子集合（单配置时不重复训练）。
-        if best_seed_results is None:
-            seed_results, test_sig_mask_opt = _train_mlp_seeds_shared(
-                seeds=cfg.seeds,
-                hp=best_hp,
-                cfg=cfg,
+                non_finite_fill=cfg.non_finite_fill,
+                target_raw=train_target_raw,
+                target_transform=cfg.target_transform,
+                target_clip=cfg.target_clip,
+                target_eps=cfg.target_eps,
+                min_names=cfg.min_names_per_day,
+                ic_eps=cfg.ic_eps,
+            ) as train_cache,
+            _PreparedSplitCache.build(
                 provider=provider,
-                train_cache=train_cache,
-                val_cache=val_cache,
-                precomp_val=precomp_val,
+                days=split.val_indices,
                 n_stocks=n_stocks,
                 n_features=n_features,
-                split=split,
-                val_target_raw=val_target_raw,
-                val_sig_mask=val_sig_mask,
+                chunk_days=val_chunk_days,
                 feat_mean=feat_mean,
                 feat_std=feat_std,
-                device=device,
-                predict_test=True,
+                non_finite_fill=cfg.non_finite_fill,
+                target_raw=None,
+                target_transform="none",
+                target_clip=None,
+                target_eps=None,
+                min_names=cfg.min_names_per_day,
+                ic_eps=cfg.ic_eps,
+            ) as val_cache,
+        ):
+            if train_cache.total_valid_rows == 0:
+                raise DataAlignmentError("训练期 loss_mask 上没有任何有效监督样本")
+            val_sig_mask = val_cache.signal_mask
+            precomp_val = _PrecomputedValTargets(
+                val_target_raw=val_target_raw,
+                val_sig_mask=val_sig_mask,
+                min_names=cfg.min_names_per_day,
             )
-            assert test_sig_mask_opt is not None
-            test_sig_mask = test_sig_mask_opt
-        else:
-            seed_results = best_seed_results
-            assert best_test_sig_mask is not None
-            test_sig_mask = best_test_sig_mask
+
+            # 可选超参网格搜索: 严格使用 train/val 平均验证指标，绝不触碰 test。
+            base_hp: dict[str, Any] = {
+                "hidden_dim": cfg.hidden_dim,
+                "n_blocks": cfg.n_blocks,
+                "dropout": cfg.dropout,
+                "lr": cfg.lr,
+                "weight_decay": cfg.weight_decay,
+            }
+            candidates = _resolve_mlp_hp_candidates(base_hp, cfg.hyperparam_grid)
+            hyperparam_table: list[dict[str, Any]] = []
+            best_hp = dict(base_hp)
+            best_seed_results: list[SeedRunResult] | None = None
+            best_test_sig_mask: np.ndarray | None = None
+            best_grid_score = -float("inf")
+
+            for cand_idx, hp in enumerate(candidates):
+                cand_seeds = cfg.seeds if len(candidates) == 1 else cfg.seeds[:1]
+                want_test = len(cand_seeds) == len(cfg.seeds)
+                cand_runs, cand_test_sig = _train_mlp_seeds_shared(
+                    seeds=cand_seeds,
+                    hp=hp,
+                    cfg=cfg,
+                    provider=provider,
+                    train_cache=train_cache,
+                    val_cache=val_cache,
+                    precomp_val=precomp_val,
+                    n_stocks=n_stocks,
+                    n_features=n_features,
+                    split=split,
+                    val_target_raw=val_target_raw,
+                    val_sig_mask=val_sig_mask,
+                    feat_mean=feat_mean,
+                    feat_std=feat_std,
+                    device=device,
+                    predict_test=want_test,
+                )
+
+                mean_val_score = float(np.mean([r.best_val_score for r in cand_runs]))
+                hyperparam_table.append(
+                    {
+                        "candidate_idx": cand_idx,
+                        **hp,
+                        "evaluated_seeds": list(cand_seeds),
+                        "mean_val_score": mean_val_score,
+                    }
+                )
+                if mean_val_score > best_grid_score:
+                    best_grid_score = mean_val_score
+                    best_hp = dict(hp)
+                    if want_test:
+                        best_seed_results = cand_runs
+                        best_test_sig_mask = cand_test_sig
+
+            # 使用最优超参训练完整 5 种子集合（单配置时不重复训练）。
+            if best_seed_results is None:
+                seed_results, test_sig_mask_opt = _train_mlp_seeds_shared(
+                    seeds=cfg.seeds,
+                    hp=best_hp,
+                    cfg=cfg,
+                    provider=provider,
+                    train_cache=train_cache,
+                    val_cache=val_cache,
+                    precomp_val=precomp_val,
+                    n_stocks=n_stocks,
+                    n_features=n_features,
+                    split=split,
+                    val_target_raw=val_target_raw,
+                    val_sig_mask=val_sig_mask,
+                    feat_mean=feat_mean,
+                    feat_std=feat_std,
+                    device=device,
+                    predict_test=True,
+                )
+                assert test_sig_mask_opt is not None
+                test_sig_mask = test_sig_mask_opt
+            else:
+                seed_results = best_seed_results
+                assert best_test_sig_mask is not None
+                test_sig_mask = best_test_sig_mask
+    finally:
+        _release_device_memory(device)
 
     # 等权融合: 先保留每个种子的独立预测，再融合。
     ens_val_preds = _fuse_seed_predictions(
@@ -1552,6 +1592,7 @@ def fit_predict_residual_mlp_ensemble(
     )
 
     vram_mb = _peak_vram_mb(device)
+    vram_reserved_mb = _peak_vram_reserved_mb(device)
     metadata = RunAuditMetadata(
         model_name="residual_mlp_ensemble",
         code_version=get_git_sha() if code_version is None else code_version,
@@ -1613,6 +1654,7 @@ def fit_predict_residual_mlp_ensemble(
             "n_features": n_features,
             "n_seeds": len(cfg.seeds),
             "split_name": split.name,
+            "peak_vram_reserved_mb": vram_reserved_mb,
             "val_seed_dispersion": val_dispersion,
             "test_seed_dispersion": test_dispersion,
         },
@@ -2246,6 +2288,19 @@ def _peak_vram_mb(device: torch.device) -> float:
     return float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0)
 
 
+def _peak_vram_reserved_mb(device: torch.device) -> float:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return 0.0
+    return float(torch.cuda.max_memory_reserved(device)) / (1024.0 * 1024.0)
+
+
+def _release_device_memory(device: torch.device) -> None:
+    """显式回收 CPU/CUDA 临时缓存，杜绝跨种子或跨单元显存/内存累积。"""
+    gc.collect()
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def _assert_purge_gap(prev_max: int, next_min: int, purge_days: int, boundary: str) -> None:
     actual_gap = next_min - prev_max - 1
     if actual_gap < purge_days:
@@ -2296,7 +2351,23 @@ def _resolve_mlp_hp_candidates(
     return out
 
 
-_IN_MEMORY_SPLIT_CACHE_BYTES = 512 * 1024 * 1024
+_IN_MEMORY_SPLIT_CACHE_BYTES = 256 * 1024 * 1024
+_MAX_SPLIT_CACHE_CHUNK_BYTES = 128 * 1024 * 1024
+_DEFAULT_EVAL_BATCH_ROWS = 32_768
+
+
+def _bounded_cache_chunk_days(
+    chunk_days: int,
+    batch_days: int,
+    *,
+    n_stocks: int,
+    n_features: int,
+    max_chunk_bytes: int = _MAX_SPLIT_CACHE_CHUNK_BYTES,
+) -> int:
+    """按单块字节上限夹紧缓存分块天数，防止高维特征下双缓冲常驻 RAM 膨胀。"""
+    est_day_bytes = max(1, int(n_stocks) * int(n_features) * 4)
+    max_days_for_bytes = max(int(batch_days), int(max_chunk_bytes) // est_day_bytes)
+    return min(max(int(chunk_days), int(batch_days)), max_days_for_bytes)
 
 
 def _clean_and_standardize_f32(
@@ -2398,6 +2469,8 @@ class _PreparedSplitCache:
                 self._fh.close()
             finally:
                 self._fh = None
+        self._bufs = None
+        self.specs.clear()
         if self._tmp_dir is not None:
             self._tmp_dir.cleanup()
             self._tmp_dir = None
@@ -2935,13 +3008,14 @@ class _BatchedResidualMLP(nn.Module):
     ) -> torch.Tensor:
         """前向传播: `x_2d` 形状 `(M, F)` -> 返回 `(S, M)`。"""
         xn = F.layer_norm(x_2d, (self.n_features,))
-        # 精确代数合并: (xn * in_norm_w + in_norm_b) @ in_w + in_b，避免物化 (S, M, F)
+        # 精确代数合并: (xn * in_norm_w + in_norm_b) @ in_w + in_b，避免物化 (S, M, F)；
+        # 同时避开尺寸为 1 的 aten::bmm 外积，防止 PyTorch 2.15+ CUDA 隐式触发 Triton driver.c 编译
         w_eff = (
             (self.in_norm_w.transpose(1, 2) * self.in_w)
             .permute(1, 0, 2)
             .reshape(self.n_features, self.n_seeds * self.hidden_dim)
         )
-        b_eff = torch.bmm(self.in_norm_b, self.in_w) + self.in_b
+        b_eff = (self.in_norm_b.transpose(1, 2) * self.in_w).sum(dim=1, keepdim=True) + self.in_b
         h = torch.matmul(xn, w_eff).view(-1, self.n_seeds, self.hidden_dim).transpose(0, 1) + b_eff
         h = self._seeded_dropout(F.gelu(h), self.dropout, generators, self.training)
         for bi in range(self.n_blocks):
@@ -2960,7 +3034,7 @@ class _BatchedResidualMLP(nn.Module):
             )
             h = h + r
         h = F.layer_norm(h, (self.hidden_dim,)) * self.out_nw + self.out_nb
-        return (torch.bmm(h, self.head_w) + self.head_b).squeeze(-1)
+        return (h * self.head_w.transpose(1, 2)).sum(dim=-1) + self.head_b.squeeze(-1)
 
     def snapshot_seed_state_cpu(self, seed_idx: int) -> dict[str, torch.Tensor]:
         return {
@@ -3065,15 +3139,17 @@ def _make_adamw(
     return torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def _predict_batched_on_cache(
     batched_model: _BatchedResidualMLP,
     active_indices: Sequence[int],
     cache: _PreparedSplitCache,
     *,
     device: torch.device,
+    max_eval_rows: int = _DEFAULT_EVAL_BATCH_ROWS,
 ) -> dict[int, np.ndarray]:
-    """共享单次压缩有效行顺序读取与单次融合前向传播，并行产出全部活跃种子的验证预测。"""
+    """共享单次压缩有效行顺序读取与有界子批融合推理，严格限制 GPU 推理峰值显存。"""
+    _validate_positive_int("max_eval_rows", max_eval_rows)
     preds_map = {
         idx: np.full((cache.n_days, cache.n_stocks), np.nan, dtype=np.float64)
         for idx in active_indices
@@ -3085,24 +3161,30 @@ def _predict_batched_on_cache(
     non_blocking = device.type == "cuda"
     order = list(range(len(cache.specs)))
     for _, spec, x_np in cache.iter_chunks_prefetched(order):
-        if spec.n_valid_rows == 0:
+        n_rows = int(spec.n_valid_rows)
+        if n_rows == 0:
             continue
-        x_t = torch.from_numpy(x_np).to(device, non_blocking=non_blocking)
-        out_all = (
-            batched_model(x_t, generators=None)
-            .detach()
-            .cpu()
-            .numpy()
-            .astype(np.float64, copy=False)
-        )
         global_rows = spec.day_ids_flat + spec.local_start
         cols = spec.valid_cols_flat
-        for idx in active_indices:
-            preds_map[idx][global_rows, cols] = out_all[idx]
+        for row_start in range(0, n_rows, max_eval_rows):
+            row_stop = min(row_start + max_eval_rows, n_rows)
+            x_t = torch.from_numpy(x_np[row_start:row_stop]).to(device, non_blocking=non_blocking)
+            out_all = (
+                batched_model(x_t, generators=None)
+                .detach()
+                .cpu()
+                .numpy()
+                .astype(np.float64, copy=False)
+            )
+            del x_t
+            sub_rows = global_rows[row_start:row_stop]
+            sub_cols = cols[row_start:row_stop]
+            for idx in active_indices:
+                preds_map[idx][sub_rows, sub_cols] = out_all[idx]
     return preds_map
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def _predict_batched_on_provider(
     batched_model: _BatchedResidualMLP,
     provider: FeatureChunkProvider,
@@ -3114,8 +3196,10 @@ def _predict_batched_on_provider(
     feat_std: np.ndarray | None,
     non_finite_fill: float,
     device: torch.device,
+    max_eval_rows: int = _DEFAULT_EVAL_BATCH_ROWS,
 ) -> tuple[list[np.ndarray], np.ndarray]:
-    """共享单次顺序流式读取与融合前向传播，同步返回全部种子样本外预测与 signal_mask。"""
+    """共享单次顺序流式读取与有界子批融合推理，同步返回全部种子样本外预测与 signal_mask。"""
+    _validate_positive_int("max_eval_rows", max_eval_rows)
     n_seeds = batched_model.n_seeds
     preds_list = [np.full((days.size, n_stocks), np.nan, dtype=np.float64) for _ in range(n_seeds)]
     sig_out = np.zeros((days.size, n_stocks), dtype=bool)
@@ -3136,20 +3220,26 @@ def _predict_batched_on_provider(
         sig_out[cursor : cursor + b_size] = chunk.signal_mask
         if np.any(chunk.signal_mask):
             d_loc, c_loc = np.nonzero(chunk.signal_mask)
-            x_clean = _clean_and_standardize_f32(
-                chunk.X[chunk.signal_mask], mean32, inv_std32, fill32
-            )
-            x_t = torch.from_numpy(x_clean).to(device, non_blocking=non_blocking)
-            out_all = (
-                batched_model(x_t, generators=None)
-                .detach()
-                .cpu()
-                .numpy()
-                .astype(np.float64, copy=False)
-            )
-            g_rows = d_loc + cursor
-            for s_idx in range(n_seeds):
-                preds_list[s_idx][g_rows, c_loc] = out_all[s_idx]
+            n_valid = int(d_loc.size)
+            for row_start in range(0, n_valid, max_eval_rows):
+                row_stop = min(row_start + max_eval_rows, n_valid)
+                sub_d = d_loc[row_start:row_stop]
+                sub_c = c_loc[row_start:row_stop]
+                x_clean = _clean_and_standardize_f32(
+                    chunk.X[sub_d, sub_c, :], mean32, inv_std32, fill32
+                )
+                x_t = torch.from_numpy(x_clean).to(device, non_blocking=non_blocking)
+                out_all = (
+                    batched_model(x_t, generators=None)
+                    .detach()
+                    .cpu()
+                    .numpy()
+                    .astype(np.float64, copy=False)
+                )
+                del x_t
+                g_rows = sub_d + cursor
+                for s_idx in range(n_seeds):
+                    preds_list[s_idx][g_rows, sub_c] = out_all[s_idx]
         cursor += b_size
     return preds_list, sig_out
 
@@ -3175,254 +3265,274 @@ def _train_mlp_seeds_shared(
 ) -> tuple[list[SeedRunResult], np.ndarray | None]:
     """多种子融合批处理训练：共享压缩有效行缓存与双缓冲预取，同时保持每个种子的独立权重、独立 RNG、独立裁剪与独立早停。"""
     n_seeds = len(seeds)
-    batched_model = _BatchedResidualMLP(
-        seeds=seeds,
-        n_features=n_features,
-        hidden_dim=int(hp["hidden_dim"]),
-        n_blocks=int(hp["n_blocks"]),
-        dropout=float(hp["dropout"]),
-        deterministic=cfg.deterministic,
-        device=device,
-    )
-    params_list = list(batched_model.parameters())
-    optimizer = _make_adamw(
-        params_list,
-        lr=float(hp["lr"]),
-        weight_decay=float(hp["weight_decay"]),
-        device=device,
-    )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=max(1, cfg.epochs), eta_min=float(hp["lr"]) * 0.1
-    )
-
-    best_scores: list[float] = [-float("inf")] * n_seeds
-    best_epochs: list[int] = [0] * n_seeds
-    best_states: list[dict[str, torch.Tensor]] = [
-        batched_model.snapshot_seed_state_cpu(i) for i in range(n_seeds)
-    ]
-    no_improve: list[int] = [0] * n_seeds
-    early_stopped: list[bool] = [False] * n_seeds
-    histories: list[list[dict[str, float]]] = [[] for _ in range(n_seeds)]
-
-    total_tr_zv = [0] * n_seeds
-    total_tr_zv_y = [0] * n_seeds
-    total_tr_zv_p = [0] * n_seeds
-    total_tr_insuff = [0] * n_seeds
-
-    n_chunks = len(train_cache.specs)
-    non_blocking = device.type == "cuda"
-
-    for epoch in range(1, cfg.epochs + 1):
-        active = [i for i in range(n_seeds) if not early_stopped[i]]
-        if not active:
-            break
-
-        batched_model.train()
-        active_mask_t = torch.tensor(
-            [0.0 if early_stopped[i] else 1.0 for i in range(n_seeds)],
-            dtype=torch.float32,
+    batched_model: _BatchedResidualMLP | None = None
+    params_list: list[nn.Parameter] | None = None
+    optimizer: torch.optim.AdamW | None = None
+    scheduler: torch.optim.lr_scheduler.CosineAnnealingLR | None = None
+    best_states: list[dict[str, torch.Tensor]] | None = None
+    try:
+        batched_model = _BatchedResidualMLP(
+            seeds=seeds,
+            n_features=n_features,
+            hidden_dim=int(hp["hidden_dim"]),
+            n_blocks=int(hp["n_blocks"]),
+            dropout=float(hp["dropout"]),
+            deterministic=cfg.deterministic,
             device=device,
         )
+        params_list = list(batched_model.parameters())
+        optimizer = _make_adamw(
+            params_list,
+            lr=float(hp["lr"]),
+            weight_decay=float(hp["weight_decay"]),
+            device=device,
+        )
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=max(1, cfg.epochs), eta_min=float(hp["lr"]) * 0.1
+        )
 
-        # 块序、批序与融合 Dropout RNG 仅由确定性种子与 epoch 决定（各独立种子获得独立 Bernoulli 掩码且全链路可复现）。
-        _seed_everything(int(seeds[0]) ^ (epoch * 1_000_003), deterministic=cfg.deterministic)
-        ep_rng = np.random.default_rng(epoch)
-        chunk_order = ep_rng.permutation(n_chunks).tolist() if n_chunks > 1 else [0]
+        best_scores: list[float] = [-float("inf")] * n_seeds
+        best_epochs: list[int] = [0] * n_seeds
+        best_states = [batched_model.snapshot_seed_state_cpu(i) for i in range(n_seeds)]
+        no_improve: list[int] = [0] * n_seeds
+        early_stopped: list[bool] = [False] * n_seeds
+        histories: list[list[dict[str, float]]] = [[] for _ in range(n_seeds)]
 
-        ep_loss_sum_t = torch.zeros(n_seeds, dtype=torch.float64, device=device)
-        ep_valid_days_t = torch.zeros(n_seeds, dtype=torch.int64, device=device)
-        ep_zv_t = torch.zeros(n_seeds, dtype=torch.int64, device=device)
-        ep_zv_y_t = torch.zeros(n_seeds, dtype=torch.int64, device=device)
-        ep_zv_p_t = torch.zeros(n_seeds, dtype=torch.int64, device=device)
-        ep_insuff_t = torch.zeros(n_seeds, dtype=torch.int64, device=device)
-        ep_non_finite_t = torch.zeros(n_seeds, dtype=torch.bool, device=device)
+        total_tr_zv = [0] * n_seeds
+        total_tr_zv_y = [0] * n_seeds
+        total_tr_zv_p = [0] * n_seeds
+        total_tr_insuff = [0] * n_seeds
 
-        for _, spec, x_np in train_cache.iter_chunks_prefetched(chunk_order):
-            b_chunk = spec.local_stop - spec.local_start
-            if spec.n_valid_rows == 0:
-                ep_insuff_t += b_chunk
-                continue
+        n_chunks = len(train_cache.specs)
+        non_blocking = device.type == "cuda"
 
-            assert spec.y_flat is not None
-            assert spec.day_trainable is not None
-            x_c = torch.from_numpy(x_np).to(device, non_blocking=non_blocking)
-            y_c = torch.from_numpy(spec.y_flat).to(device, non_blocking=non_blocking)
-            d_ids_c = torch.from_numpy(spec.day_ids_flat).to(device, non_blocking=non_blocking)
-            offsets = spec.day_offsets
-            trainable_cpu = spec.day_trainable
+        for epoch in range(1, cfg.epochs + 1):
+            active = [i for i in range(n_seeds) if not early_stopped[i]]
+            if not active:
+                break
 
-            # 按连续 batch_days 窗口零拷贝切片，完全避免随机索引 gather 复制。
-            batch_starts = list(range(0, b_chunk, cfg.batch_days))
-            if len(batch_starts) > 1:
-                batch_starts = [batch_starts[k] for k in ep_rng.permutation(len(batch_starts))]
+            batched_model.train()
+            active_mask_t = torch.tensor(
+                [0.0 if early_stopped[i] else 1.0 for i in range(n_seeds)],
+                dtype=torch.float32,
+                device=device,
+            )
 
-            for b_start in batch_starts:
-                b_stop = min(b_start + cfg.batch_days, b_chunk)
-                n_b_days = b_stop - b_start
-                o0 = int(offsets[b_start])
-                o1 = int(offsets[b_stop])
-                if o1 == o0:
-                    ep_insuff_t += n_b_days
+            # 块序、批序与融合 Dropout RNG 仅由确定性种子与 epoch 决定（各独立种子获得独立 Bernoulli 掩码且全链路可复现）。
+            _seed_everything(int(seeds[0]) ^ (epoch * 1_000_003), deterministic=cfg.deterministic)
+            ep_rng = np.random.default_rng(epoch)
+            chunk_order = ep_rng.permutation(n_chunks).tolist() if n_chunks > 1 else [0]
+
+            ep_loss_sum_t = torch.zeros(n_seeds, dtype=torch.float64, device=device)
+            ep_valid_days_t = torch.zeros(n_seeds, dtype=torch.int64, device=device)
+            ep_zv_t = torch.zeros(n_seeds, dtype=torch.int64, device=device)
+            ep_zv_y_t = torch.zeros(n_seeds, dtype=torch.int64, device=device)
+            ep_zv_p_t = torch.zeros(n_seeds, dtype=torch.int64, device=device)
+            ep_insuff_t = torch.zeros(n_seeds, dtype=torch.int64, device=device)
+            ep_non_finite_t = torch.zeros(n_seeds, dtype=torch.bool, device=device)
+
+            for _, spec, x_np in train_cache.iter_chunks_prefetched(chunk_order):
+                b_chunk = spec.local_stop - spec.local_start
+                if spec.n_valid_rows == 0:
+                    ep_insuff_t += b_chunk
                     continue
 
-                x_b = x_c[o0:o1]
-                y_b = y_c[o0:o1]
-                d_b = d_ids_c[o0:o1] - b_start
-                has_valid = bool(trainable_cpu[b_start:b_stop].any())
+                assert spec.y_flat is not None
+                assert spec.day_trainable is not None
+                # 整块张量严格驻留 CPU，仅将当前 batch_days 小批搬运至 GPU，彻底杜绝大块显存驻留与碎片膨胀。
+                y_flat_cpu = spec.y_flat
+                day_ids_cpu = spec.day_ids_flat
+                offsets = spec.day_offsets
+                trainable_cpu = spec.day_trainable
 
-                if has_valid:
-                    optimizer.zero_grad(set_to_none=True)
-                    pred_b = batched_model(x_b, generators=None)
-                else:
-                    with torch.no_grad():
-                        pred_b = batched_model(x_b, generators=None)
+                # 按连续 batch_days 窗口零拷贝切片，完全避免随机索引 gather 复制。
+                batch_starts = list(range(0, b_chunk, cfg.batch_days))
+                if len(batch_starts) > 1:
+                    batch_starts = [batch_starts[k] for k in ep_rng.permutation(len(batch_starts))]
 
-                loss_s, n_ok_s, n_insuff_s, n_zv_y_s, n_zv_p_s, n_zv_any_s, non_fin_s = (
-                    _packed_batched_cs_ic_loss_tensors(
-                        pred_b,
-                        y_b,
-                        d_b,
-                        n_b_days,
-                        min_names=cfg.min_names_per_day,
-                        eps=cfg.ic_eps,
+                for b_start in batch_starts:
+                    b_stop = min(b_start + cfg.batch_days, b_chunk)
+                    n_b_days = b_stop - b_start
+                    o0 = int(offsets[b_start])
+                    o1 = int(offsets[b_stop])
+                    if o1 == o0:
+                        ep_insuff_t += n_b_days
+                        continue
+
+                    x_b = torch.from_numpy(x_np[o0:o1]).to(device, non_blocking=non_blocking)
+                    y_b = torch.from_numpy(y_flat_cpu[o0:o1]).to(device, non_blocking=non_blocking)
+                    d_b = torch.from_numpy(day_ids_cpu[o0:o1] - b_start).to(
+                        device, non_blocking=non_blocking
                     )
+                    has_valid = bool(trainable_cpu[b_start:b_stop].any())
+
+                    if has_valid:
+                        optimizer.zero_grad(set_to_none=True)
+                        pred_b = batched_model(x_b, generators=None)
+                    else:
+                        with torch.inference_mode():
+                            pred_b = batched_model(x_b, generators=None)
+
+                    loss_s, n_ok_s, n_insuff_s, n_zv_y_s, n_zv_p_s, n_zv_any_s, non_fin_s = (
+                        _packed_batched_cs_ic_loss_tensors(
+                            pred_b,
+                            y_b,
+                            d_b,
+                            n_b_days,
+                            min_names=cfg.min_names_per_day,
+                            eps=cfg.ic_eps,
+                        )
+                    )
+                    ep_valid_days_t += n_ok_s
+                    ep_insuff_t += n_insuff_s
+                    ep_zv_t += n_zv_any_s
+                    ep_zv_y_t += n_zv_y_s
+                    ep_zv_p_t += n_zv_p_s
+                    ep_non_finite_t |= non_fin_s
+
+                    if has_valid:
+                        # 仅对未早停的活跃种子反传，各独立种子梯度彼此完全解耦。
+                        total_loss = (loss_s * active_mask_t).sum()
+                        total_loss.backward()
+                        # 精确逐种子 L2 梯度范数裁剪（保持与单种子 clip_grad_norm_ 数学一致）
+                        sq_norms = torch.zeros(n_seeds, dtype=torch.float32, device=device)
+                        for param in params_list:
+                            g = param.grad
+                            if g is not None:
+                                sq_norms += g.reshape(n_seeds, -1).pow(2).sum(dim=1)
+                        scales = (float(cfg.grad_clip_norm) / (sq_norms.sqrt() + 1e-6)).clamp(
+                            max=1.0
+                        )
+                        for param in params_list:
+                            g = param.grad
+                            if g is not None:
+                                g.mul_(scales.view(n_seeds, *([1] * (g.ndim - 1))))
+                        optimizer.step()
+                        ep_loss_sum_t += loss_s.detach().to(torch.float64) * n_ok_s.to(
+                            torch.float64
+                        )
+                    del x_b, y_b, d_b, pred_b, loss_s
+
+            # 每 epoch 仅同步一次统计计数并共享验证集有界子批融合前向传播。
+            val_preds_map = _predict_batched_on_cache(
+                batched_model, active, val_cache, device=device
+            )
+            scheduler.step()
+
+            non_fin_cpu = ep_non_finite_t.cpu().tolist()
+            valid_cpu = ep_valid_days_t.cpu().tolist()
+            zv_cpu = ep_zv_t.cpu().tolist()
+            zv_y_cpu = ep_zv_y_t.cpu().tolist()
+            zv_p_cpu = ep_zv_p_t.cpu().tolist()
+            insuff_cpu = ep_insuff_t.cpu().tolist()
+            loss_sum_cpu = ep_loss_sum_t.cpu().tolist()
+
+            for i in active:
+                if non_fin_cpu[i]:
+                    raise SolverError(
+                        f"ResidualMLP seed={seeds[i]} epoch={epoch} 出现非有限预测或损失"
+                    )
+                ep_valid = int(valid_cpu[i])
+                ep_zv = int(zv_cpu[i])
+                ep_zv_y = int(zv_y_cpu[i])
+                ep_zv_p = int(zv_p_cpu[i])
+                ep_insuff = int(insuff_cpu[i])
+                ep_loss = float(loss_sum_cpu[i]) / ep_valid if ep_valid > 0 else 0.0
+
+                total_tr_zv[i] += ep_zv
+                total_tr_zv_y[i] += ep_zv_y
+                total_tr_zv_p[i] += ep_zv_p
+                total_tr_insuff[i] += ep_insuff
+
+                vm = precomp_val.evaluate(val_preds_map[i], val_target_raw, val_sig_mask)
+                if cfg.checkpoint_metric == "val_rank_ic":
+                    score = vm["ic_mean"] if vm["valid_days"] > 0 else -float("inf")
+                elif cfg.checkpoint_metric == "val_pearson_ic":
+                    score = vm["pearson_ic_mean"] if vm["valid_days"] > 0 else -float("inf")
+                else:
+                    score = (vm["pearson_ic_mean"] - 1.0) if vm["valid_days"] > 0 else -float("inf")
+
+                histories[i].append(
+                    {
+                        "epoch": float(epoch),
+                        "train_loss": ep_loss,
+                        "train_valid_days": float(ep_valid),
+                        "train_zero_variance_days": float(ep_zv),
+                        "train_insufficient_sample_days": float(ep_insuff),
+                        "val_rank_ic": vm["ic_mean"],
+                        "val_pearson_ic": vm["pearson_ic_mean"],
+                        "val_valid_days": vm["valid_days"],
+                        "val_zero_variance_days": vm["zero_variance_days"],
+                        "val_insufficient_sample_days": vm["insufficient_sample_days"],
+                    }
                 )
-                ep_valid_days_t += n_ok_s
-                ep_insuff_t += n_insuff_s
-                ep_zv_t += n_zv_any_s
-                ep_zv_y_t += n_zv_y_s
-                ep_zv_p_t += n_zv_p_s
-                ep_non_finite_t |= non_fin_s
 
-                if has_valid:
-                    # 仅对未早停的活跃种子反传，各独立种子梯度彼此完全解耦。
-                    total_loss = (loss_s * active_mask_t).sum()
-                    total_loss.backward()
-                    # 精确逐种子 L2 梯度范数裁剪（保持与单种子 clip_grad_norm_ 数学一致）
-                    sq_norms = torch.zeros(n_seeds, dtype=torch.float32, device=device)
-                    for param in params_list:
-                        g = param.grad
-                        if g is not None:
-                            sq_norms += g.reshape(n_seeds, -1).pow(2).sum(dim=1)
-                    scales = (float(cfg.grad_clip_norm) / (sq_norms.sqrt() + 1e-6)).clamp(max=1.0)
-                    for param in params_list:
-                        g = param.grad
-                        if g is not None:
-                            g.mul_(scales.view(n_seeds, *([1] * (g.ndim - 1))))
-                    optimizer.step()
-                    ep_loss_sum_t += loss_s.detach().to(torch.float64) * n_ok_s.to(torch.float64)
+                if score > best_scores[i]:
+                    best_scores[i] = score
+                    best_epochs[i] = epoch
+                    best_states[i] = batched_model.snapshot_seed_state_cpu(i)
+                    no_improve[i] = 0
+                else:
+                    no_improve[i] += 1
+                    if no_improve[i] >= cfg.patience:
+                        early_stopped[i] = True
 
-        # 每 epoch 仅同步一次统计计数并共享验证集单次融合前向传播。
-        val_preds_map = _predict_batched_on_cache(batched_model, active, val_cache, device=device)
-        scheduler.step()
-
-        non_fin_cpu = ep_non_finite_t.cpu().tolist()
-        valid_cpu = ep_valid_days_t.cpu().tolist()
-        zv_cpu = ep_zv_t.cpu().tolist()
-        zv_y_cpu = ep_zv_y_t.cpu().tolist()
-        zv_p_cpu = ep_zv_p_t.cpu().tolist()
-        insuff_cpu = ep_insuff_t.cpu().tolist()
-        loss_sum_cpu = ep_loss_sum_t.cpu().tolist()
-
-        for i in active:
-            if non_fin_cpu[i]:
-                raise SolverError(f"ResidualMLP seed={seeds[i]} epoch={epoch} 出现非有限预测或损失")
-            ep_valid = int(valid_cpu[i])
-            ep_zv = int(zv_cpu[i])
-            ep_zv_y = int(zv_y_cpu[i])
-            ep_zv_p = int(zv_p_cpu[i])
-            ep_insuff = int(insuff_cpu[i])
-            ep_loss = float(loss_sum_cpu[i]) / ep_valid if ep_valid > 0 else 0.0
-
-            total_tr_zv[i] += ep_zv
-            total_tr_zv_y[i] += ep_zv_y
-            total_tr_zv_p[i] += ep_zv_p
-            total_tr_insuff[i] += ep_insuff
-
-            vm = precomp_val.evaluate(val_preds_map[i], val_target_raw, val_sig_mask)
-            if cfg.checkpoint_metric == "val_rank_ic":
-                score = vm["ic_mean"] if vm["valid_days"] > 0 else -float("inf")
-            elif cfg.checkpoint_metric == "val_pearson_ic":
-                score = vm["pearson_ic_mean"] if vm["valid_days"] > 0 else -float("inf")
-            else:
-                score = (vm["pearson_ic_mean"] - 1.0) if vm["valid_days"] > 0 else -float("inf")
-
-            histories[i].append(
-                {
-                    "epoch": float(epoch),
-                    "train_loss": ep_loss,
-                    "train_valid_days": float(ep_valid),
-                    "train_zero_variance_days": float(ep_zv),
-                    "train_insufficient_sample_days": float(ep_insuff),
-                    "val_rank_ic": vm["ic_mean"],
-                    "val_pearson_ic": vm["pearson_ic_mean"],
-                    "val_valid_days": vm["valid_days"],
-                    "val_zero_variance_days": vm["zero_variance_days"],
-                    "val_insufficient_sample_days": vm["insufficient_sample_days"],
-                }
+        # 恢复各独立种子的最优验证检查点并一次性完成验证与样本外推理。
+        batched_model.load_seed_states(best_states)
+        final_val_map = _predict_batched_on_cache(
+            batched_model, list(range(n_seeds)), val_cache, device=device
+        )
+        test_sig_out: np.ndarray | None = None
+        if predict_test:
+            final_test_list, test_sig_out = _predict_batched_on_provider(
+                batched_model,
+                provider,
+                split.test_indices,
+                n_stocks=n_stocks,
+                n_features=n_features,
+                feat_mean=feat_mean,
+                feat_std=feat_std,
+                non_finite_fill=cfg.non_finite_fill,
+                device=device,
             )
+        else:
+            final_test_list = [np.empty((0, n_stocks), dtype=np.float64) for _ in range(n_seeds)]
 
-            if score > best_scores[i]:
-                best_scores[i] = score
-                best_epochs[i] = epoch
-                best_states[i] = batched_model.snapshot_seed_state_cpu(i)
-                no_improve[i] = 0
-            else:
-                no_improve[i] += 1
-                if no_improve[i] >= cfg.patience:
-                    early_stopped[i] = True
-
-    # 恢复各独立种子的最优验证检查点并一次性完成验证与样本外推理。
-    batched_model.load_seed_states(best_states)
-    final_val_map = _predict_batched_on_cache(
-        batched_model, list(range(n_seeds)), val_cache, device=device
-    )
-    test_sig_out: np.ndarray | None = None
-    if predict_test:
-        final_test_list, test_sig_out = _predict_batched_on_provider(
-            batched_model,
-            provider,
-            split.test_indices,
-            n_stocks=n_stocks,
-            n_features=n_features,
-            feat_mean=feat_mean,
-            feat_std=feat_std,
-            non_finite_fill=cfg.non_finite_fill,
-            device=device,
-        )
-    else:
-        final_test_list = [np.empty((0, n_stocks), dtype=np.float64) for _ in range(n_seeds)]
-
-    results: list[SeedRunResult] = []
-    for i, seed in enumerate(seeds):
-        final_val_preds = final_val_map[i]
-        final_val_metrics = compute_cross_sectional_metrics(
-            final_val_preds,
-            val_target_raw,
-            val_sig_mask,
-            min_names=cfg.min_names_per_day,
-        )
-        results.append(
-            SeedRunResult(
-                seed=int(seed),
-                best_epoch=best_epochs[i],
-                best_val_score=0.0 if not math.isfinite(best_scores[i]) else float(best_scores[i]),
-                val_predictions=final_val_preds,
-                test_predictions=final_test_list[i],
-                val_metrics=final_val_metrics,
-                test_metrics={},
-                train_zero_variance_days=total_tr_zv[i],
-                train_zero_variance_target_days=total_tr_zv_y[i],
-                train_zero_variance_pred_days=total_tr_zv_p[i],
-                train_insufficient_sample_days=total_tr_insuff[i],
-                val_zero_variance_days=int(final_val_metrics["zero_variance_days"]),
-                val_insufficient_sample_days=int(final_val_metrics["insufficient_sample_days"]),
-                test_zero_variance_days=0,
-                test_insufficient_sample_days=0,
-                history=histories[i],
+        results: list[SeedRunResult] = []
+        for i, seed in enumerate(seeds):
+            final_val_preds = final_val_map[i]
+            final_val_metrics = compute_cross_sectional_metrics(
+                final_val_preds,
+                val_target_raw,
+                val_sig_mask,
+                min_names=cfg.min_names_per_day,
             )
-        )
-    return results, test_sig_out
+            results.append(
+                SeedRunResult(
+                    seed=int(seed),
+                    best_epoch=best_epochs[i],
+                    best_val_score=0.0
+                    if not math.isfinite(best_scores[i])
+                    else float(best_scores[i]),
+                    val_predictions=final_val_preds,
+                    test_predictions=final_test_list[i],
+                    val_metrics=final_val_metrics,
+                    test_metrics={},
+                    train_zero_variance_days=total_tr_zv[i],
+                    train_zero_variance_target_days=total_tr_zv_y[i],
+                    train_zero_variance_pred_days=total_tr_zv_p[i],
+                    train_insufficient_sample_days=total_tr_insuff[i],
+                    val_zero_variance_days=int(final_val_metrics["zero_variance_days"]),
+                    val_insufficient_sample_days=int(final_val_metrics["insufficient_sample_days"]),
+                    test_zero_variance_days=0,
+                    test_insufficient_sample_days=0,
+                    history=histories[i],
+                )
+            )
+        return results, test_sig_out
+    finally:
+        del batched_model, params_list, optimizer, scheduler, best_states
+        _release_device_memory(device)
 
 
 def _fuse_seed_predictions(

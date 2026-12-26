@@ -18,14 +18,18 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import hashlib
 import json
 import logging
 import math
+import mmap
+import os
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import date, timedelta
@@ -920,6 +924,37 @@ def _peak_vram_mb(device_name: str = "cpu") -> float:
         return float(torch.cuda.max_memory_allocated()) / (1024.0 * 1024.0)
     except RuntimeError:
         return 0.0
+
+
+def _release_cuda_cache(device_name: str) -> None:
+    """在 CUDA 单元结束后释放缓存块，防止跨单元显存碎片累积。"""
+    if not str(device_name).startswith("cuda"):
+        return
+    import torch
+
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _release_cube_mmap_pages(cube: Any, *, drop_os_cache: bool = False) -> None:
+    """提示操作系统回收只读 memmap 进程页表映射，并在需要时同步释放内核页缓存以杜绝 Swap。"""
+    values = getattr(cube, "_values", None)
+    mm = getattr(values, "_mmap", None)
+    if mm is not None and hasattr(mm, "madvise") and hasattr(mmap, "MADV_DONTNEED"):
+        with contextlib.suppress(OSError):
+            mm.madvise(mmap.MADV_DONTNEED)
+    if not drop_os_cache:
+        return
+    filename = getattr(values, "filename", None)
+    posix_fadvise = getattr(os, "posix_fadvise", None)
+    fadv_dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if filename is not None and posix_fadvise is not None and fadv_dontneed is not None:
+        with contextlib.suppress(OSError):
+            fd = os.open(os.fspath(filename), os.O_RDONLY)
+            try:
+                posix_fadvise(fd, 0, 0, fadv_dontneed)
+            finally:
+                os.close(fd)
 
 
 def _resolve_device_name(device: str) -> str:
@@ -2006,31 +2041,51 @@ def _make_streaming_group_provider(
             is_full_stocks = bool(
                 n_syms == anon_cube.n_stocks and np.array_equal(c_si, np.arange(n_syms))
             )
-            for start in range(0, days.size, eff_chunk_days):
-                sub = days[start : start + eff_chunk_days]
-                raw_dates = c_di[sub]
-                if raw_dates.size > 0 and int(raw_dates[-1] - raw_dates[0]) == raw_dates.size - 1:
-                    raw_slice = anon_cube.read_date_slice(int(raw_dates[0]), int(raw_dates[-1]) + 1)
-                    if not is_full_stocks:
-                        raw_slice = raw_slice[:, :, c_si]
-                    anon_blk = np.ascontiguousarray(
-                        np.transpose(raw_slice, (1, 2, 0)), dtype=np.float32
+            n_wb_cols = int(whitebox.shape[-1]) if group_name == "fused" else 0
+            n_out_cols = n_wb_cols + n_anon
+            days_since_os_drop = 0
+            try:
+                for start in range(0, days.size, eff_chunk_days):
+                    sub = days[start : start + eff_chunk_days]
+                    raw_dates = c_di[sub]
+                    x_blk = np.empty((sub.size, n_syms, n_out_cols), dtype=np.float32)
+                    if n_wb_cols > 0:
+                        x_blk[:, :, :n_wb_cols] = whitebox[sub]
+                    if (
+                        raw_dates.size > 0
+                        and int(raw_dates[-1] - raw_dates[0]) == raw_dates.size - 1
+                    ):
+                        raw_slice = anon_cube.read_date_slice(
+                            int(raw_dates[0]), int(raw_dates[-1]) + 1
+                        )
+                        # 按单日二维切片转置（~8 MiB，常驻 L3 缓存），较整块三维花式索引快 ~8x 且零额外拷贝
+                        for loc_i in range(sub.size):
+                            day_2d = (
+                                raw_slice[:, loc_i, :]
+                                if is_full_stocks
+                                else raw_slice[:, loc_i, c_si]
+                            )
+                            x_blk[loc_i, :, n_wb_cols:] = day_2d.T
+                        del raw_slice
+                    else:
+                        for loc_i, raw_t in enumerate(raw_dates.tolist()):
+                            day_view = anon_cube.read_date(raw_t)
+                            x_blk[loc_i, :, n_wb_cols:] = (
+                                day_view if is_full_stocks else day_view[:, c_si]
+                            ).T
+                    days_since_os_drop += int(sub.size)
+                    should_drop_os = days_since_os_drop >= 256
+                    _release_cube_mmap_pages(anon_cube, drop_os_cache=should_drop_os)
+                    if should_drop_os:
+                        days_since_os_drop = 0
+                    yield DateFeatureChunk(
+                        day_indices=sub,
+                        X=x_blk,
+                        signal_mask=signal_mask[sub],
                     )
-                else:
-                    anon_blk = np.empty((sub.size, n_syms, n_anon), dtype=np.float32)
-                    for loc_i, raw_t in enumerate(raw_dates.tolist()):
-                        day_view = anon_cube.read_date(raw_t)
-                        anon_blk[loc_i] = (day_view if is_full_stocks else day_view[:, c_si]).T
-                if group_name == "anon":
-                    x_blk = anon_blk
-                else:
-                    wb_blk = np.asarray(whitebox[sub], dtype=np.float32)
-                    x_blk = np.concatenate([wb_blk, anon_blk], axis=-1)
-                yield DateFeatureChunk(
-                    day_indices=sub,
-                    X=x_blk,
-                    signal_mask=signal_mask[sub],
-                )
+            finally:
+                if days_since_os_drop > 0:
+                    _release_cube_mmap_pages(anon_cube, drop_os_cache=True)
 
         return _cube_provider
 
@@ -2337,6 +2392,9 @@ def run_anon400_exp2(
     projected_signals: dict[str, np.ndarray] = {}
     bridge_audits: dict[str, dict[str, Any]] = {}
     seeds_used: set[int] = set()
+    overall_peak_vram_mb = 0.0
+    total_units = len(feature_groups) * len(targets) * len(models)
+    unit_idx = 0
 
     for g_name in feature_groups:
         g_feat_names = group_feat_names[g_name]
@@ -2367,7 +2425,19 @@ def run_anon400_exp2(
         for tgt in targets:
             tgt_mat = np.asarray(labels[tgt], dtype=np.float64)
             for m_name in models:
+                unit_idx += 1
                 cell_id = f"{g_name}__{tgt}__{m_name}"
+                unit_device = "cpu" if m_name == "ridge" else eff_device
+                unit_t0 = time.perf_counter()
+                _LOGGER.info(
+                    "[R-Exp2 %d/%d] start unit=%s device=%s",
+                    unit_idx,
+                    total_units,
+                    cell_id,
+                    unit_device,
+                )
+                unit_peak_vram_mb = 0.0
+                unit_val_rank_ic = float("nan")
                 if m_name == "ridge":
                     r_cfg = StreamingRidgeConfig(
                         alphas=base_ridge_cfg.alphas,
@@ -2396,8 +2466,10 @@ def run_anon400_exp2(
                         split,
                         config=r_cfg,
                         feature_names=g_feat_names,
+                        compute_train_metrics=False,
                     )
                     test_pred = res.test_predictions
+                    unit_val_rank_ic = float(res.val_metrics.get("ic_mean", float("nan")))
                     cell_rec: dict[str, Any] = {
                         "cell_id": cell_id,
                         "feature_group": g_name,
@@ -2413,6 +2485,7 @@ def run_anon400_exp2(
                         "natural_coverage": natural_coverage_report[g_name],
                         "unified_coverage": unified_coverage_report,
                     }
+                    del res
                 elif m_name == "mlp":
                     m_cfg = ResidualMLPConfig(
                         seeds=base_mlp_cfg.seeds,
@@ -2455,6 +2528,11 @@ def run_anon400_exp2(
                         feature_names=g_feat_names,
                     )
                     test_pred = m_res.ensemble_test_predictions
+                    unit_peak_vram_mb = float(m_res.metadata.peak_vram_mb)
+                    overall_peak_vram_mb = max(overall_peak_vram_mb, unit_peak_vram_mb)
+                    unit_val_rank_ic = float(
+                        m_res.ensemble_val_metrics.get("ic_mean", float("nan"))
+                    )
                     cell_rec = {
                         "cell_id": cell_id,
                         "feature_group": g_name,
@@ -2471,6 +2549,7 @@ def run_anon400_exp2(
                         "natural_coverage": natural_coverage_report[g_name],
                         "unified_coverage": unified_coverage_report,
                     }
+                    del m_res
                 else:
                     raise ConfigError(f"不支持的模型 {m_name!r}，期望 'ridge' 或 'mlp'")
 
@@ -2491,6 +2570,25 @@ def run_anon400_exp2(
                     cell_rec["bridge_audit"] = audit.to_dict()
 
                 cells.append(cell_rec)
+                del test_pred
+                gc.collect()
+                if m_name == "mlp":
+                    _release_cuda_cache(eff_device)
+                _LOGGER.info(
+                    "[R-Exp2 %d/%d] done unit=%s elapsed=%.2fs peak_vram_mb=%.1f rss_mb=%.1f val_rank_ic=%.5f",
+                    unit_idx,
+                    total_units,
+                    cell_id,
+                    time.perf_counter() - unit_t0,
+                    unit_peak_vram_mb,
+                    peak_rss_mb(),
+                    unit_val_rank_ic,
+                )
+            del tgt_mat
+        if anon_cube is not None:
+            _release_cube_mmap_pages(anon_cube, drop_os_cache=True)
+        del ridge_provider, mlp_provider
+        gc.collect()
 
     subtasks: dict[str, SubtaskOutcome] = {
         "signal_evaluation": SubtaskOutcome(
@@ -2673,7 +2771,7 @@ def run_anon400_exp2(
         },
         actual_device=eff_device,
         peak_ram_mb=peak_rss_mb(),
-        peak_vram_mb=_peak_vram_mb(eff_device),
+        peak_vram_mb=max(overall_peak_vram_mb, _peak_vram_mb(eff_device)),
         exit_status=exit_status,
         subtasks={k: v.to_manifest_entry() for k, v in subtasks.items()},
         wrote_formal_registry=False,
@@ -4608,6 +4706,17 @@ def _run_exp2_from_workspace(
         )
         del barra_panel
         gc.collect()
+        _LOGGER.info(
+            "[R-Exp2] workspace ready dates=%d stocks=%d train=%d val=%d test=%d wb=%d anon=%d rss_mb=%.1f",
+            len(date_set),
+            len(common_syms),
+            int(split.train_indices.size),
+            int(split.val_indices.size),
+            int(split.test_indices.size),
+            len(wb_names),
+            cube.n_factors,
+            peak_rss_mb(),
+        )
 
         return run_anon400_exp2(
             out_dir=out_dir,
